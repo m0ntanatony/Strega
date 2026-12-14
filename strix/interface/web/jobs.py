@@ -592,6 +592,9 @@ class JobManager:
             # Labels the scan's sandbox container, which is the only way the
             # Files and Terminal tabs ever locate it (see ``sandbox``).
             env["STRIX_RUN_ID"] = run_name_env
+        # Where the CVE tracker's local database lives, so the agents'
+        # ``cve_search`` can answer from it instead of hitting NVD per scan.
+        env["STRIX_WEB_DATA"] = str(self.data_dir)
         # Never leak the web password into scan processes (and their sandbox).
         for key in ("STRIX_WEB_PASSWORD", "STRIX_WEB_PASSWORD_HASH"):
             env.pop(key, None)

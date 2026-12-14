@@ -64,15 +64,16 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _get(url: str, *, timeout: float = _TIMEOUT) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310
+def _get(url: str, *, timeout: float = _TIMEOUT, headers: dict[str, str] | None = None) -> bytes:
+    sending = {"User-Agent": USER_AGENT, **(headers or {})}
+    request = urllib.request.Request(url, headers=sending)  # noqa: S310
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
         body: bytes = response.read(_MAX_BYTES)
     return body
 
 
-def _get_json(url: str, *, timeout: float = _TIMEOUT) -> Any:
-    return json.loads(_get(url, timeout=timeout).decode("utf-8", "replace"))
+def _get_json(url: str, *, timeout: float = _TIMEOUT, headers: dict[str, str] | None = None) -> Any:
+    return json.loads(_get(url, timeout=timeout, headers=headers).decode("utf-8", "replace"))
 
 
 def _severity(value: Any) -> str:
@@ -252,9 +253,13 @@ def build() -> dict[str, Any]:
     counts = run("nvd", fetch_nvd_counts, {"last_7_days": 0, "last_30_days": 0})
 
     items = _merge(kev, pocs, nuclei)
+    for item in items:
+        item["where"] = _where(item)
     cutoff = _since(30)
     recent_kev = [e for e in kev["entries"] if str(e["added"]) >= cutoff]
     return {
+        # Popped by FeedService before the panel is written; see _sync_tracker.
+        "_index": {"kev": kev, "nuclei": nuclei},
         "updated_at": _now(),
         "counts": {
             **counts,
@@ -266,6 +271,18 @@ def build() -> dict[str, Any]:
         "items": items,
         "sources": sources,
     }
+
+
+def _where(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Where the vendor is headquartered, when we know -- nothing when not.
+
+    This is the only position the globe ever plots by. It is a fact about the
+    organisation, not about the vulnerability: nothing in these feeds says
+    where anything is happening.
+    """
+    from strix.interface.web import vendors  # noqa: PLC0415 - avoids a cycle
+
+    return vendors.locate(str(item.get("vendor") or ""))
 
 
 def _since(days: int) -> str:
@@ -281,7 +298,11 @@ class FeedService:
         *,
         builder: Any = None,
         refresh_seconds: float = REFRESH_SECONDS,
+        tracker: Any = None,
     ) -> None:
+        # Set by WebState once the tracker exists; the feed's fetch is what
+        # keeps its local database current.
+        self.tracker = tracker
         self.path = data_dir / ".web" / "feeds" / "exploit-feed.json"
         self._build = builder or build
         self._refresh = refresh_seconds
@@ -338,8 +359,25 @@ class FeedService:
     def refresh(self) -> dict[str, Any]:
         """Fetch now and store the result. Used by the timer and by tests."""
         data = self._build()
+        # Hand the lookup side to the CVE tracker BEFORE the panel is written:
+        # it is the raw KEV catalogue and nuclei list, which the browser must
+        # never be sent, and the panel payload goes out on every poll.
+        self._sync_tracker(data.pop("_index", None))
         self._write(data)
         return data
+
+    def _sync_tracker(self, index: Any) -> None:
+        """Feed the local CVE database from the same fetch as the panel.
+
+        Doing it here means the tracker never asks CISA or GitHub for anything
+        of its own, and the local corpus is refreshed on the feed's cycle.
+        """
+        if self.tracker is None or not isinstance(index, dict):
+            return
+        try:
+            self.tracker.sync(kev=index["kev"], nuclei=index["nuclei"])
+        except Exception:
+            logger.exception("Could not refresh the local CVE database")
 
     def start(self) -> None:
         if self._thread is None and enabled():

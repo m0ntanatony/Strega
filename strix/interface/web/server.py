@@ -49,6 +49,8 @@ from strix.interface.viewer.transcript import (
 )
 from strix.interface.web import (
     analytics,
+    cve_lab,
+    cves,
     extensions,
     feeds,
     goals,
@@ -62,6 +64,7 @@ from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAut
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
 from strix.interface.web.lab import Lab
+from strix.interface.web.lab_projects import LabError
 from strix.interface.web.lab_watch import Watcher
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
@@ -183,6 +186,9 @@ class WebState:
         self.feeds = feeds.FeedService(data_dir)
         # Shells opened into running scans' sandboxes, one set per run.
         self.shells = sandbox.Shells()
+        # The CVE tracker, over a local database the feed's cycle keeps fed.
+        self.cves = cves.CveTracker(data_dir)
+        self.feeds.tracker = self.cves
 
     # -- run helpers -----------------------------------------------------------
 
@@ -644,7 +650,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
 
         # -- GET -------------------------------------------------------------------
 
-        def _get_api(self, path: str, query: dict[str, list[str]]) -> None:  # noqa: PLR0912
+        def _get_api(  # noqa: PLR0912, PLR0915 - a route table
+            self, path: str, query: dict[str, list[str]]
+        ) -> None:
             if path == "/api/web/session":
                 authed = self._authenticated()
                 self._send_json(
@@ -663,6 +671,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"verified": True, "email": None})
             elif path == "/api/runs":
                 self._send_json(HTTPStatus.OK, state.runs_payload())
+            elif path in {"/api/cve", "/api/cve/search", "/api/cve/lab"}:
+                self._cve_get(path, query)
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
             elif path == "/api/dashboard":
@@ -929,6 +939,15 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
                           "/api/goals/waive"}:  # fmt: skip
                 self._goal_action(path.rsplit("/", 1)[1], body)
+            elif path == "/api/cve/launch":
+                try:
+                    run = cve_lab.launch(state.lab, state.cves, str(body.get("cve") or ""), body)
+                except cves.NotFoundError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (LabError, LaunchError, ValueError) as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                else:
+                    self._send_json(HTTPStatus.OK, {"ok": True, "run": run})
             elif path in {"/api/terminal/open", "/api/terminal/input", "/api/terminal/close"}:
                 self._terminal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
@@ -1015,6 +1034,53 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid parameters"})
                 return
             self._send_json(HTTPStatus.OK, result)
+
+        def _cve_get(self, path: str, query: dict[str, list[str]]) -> None:
+            """Look a CVE up, search for one, or ask what a 1-day would be."""
+            def first(key: str, default: str = "") -> str:
+                return (query.get(key) or [default])[0]
+
+            try:
+                if path == "/api/cve/search":
+                    wanted = cves.Query(
+                        first("q"),
+                        vendor=first("vendor"),
+                        product=first("product"),
+                        version=first("version"),
+                        severity=first("severity"),
+                        cwe=first("cwe"),
+                        days=int(first("days", "0") or 0),
+                        kev=first("kev") == "1",
+                        ransomware=first("ransomware") == "1",
+                        nuclei=first("nuclei") == "1",
+                        since=first("since"),
+                        min_score=float(first("min_score", "0") or 0),
+                        min_epss=float(first("min_epss", "0") or 0),
+                        exact=first("exact") == "1",
+                    )
+                    found = state.cves.search(wanted, start=int(first("start", "0") or 0))
+                    if first("nuclei") == "1" and found["source"] != "local":
+                        # Local searches filter on nuclei in SQL; a live one
+                        # can only narrow the page NVD just handed back.
+                        found["rows"] = [row for row in found["rows"] if row["nuclei"]]
+                    self._send_json(HTTPStatus.OK, found)
+                elif path == "/api/cve/lab":
+                    self._send_json(
+                        HTTPStatus.OK, cve_lab.prepare(state.lab, state.cves, first("cve"))
+                    )
+                else:
+                    self._send_json(HTTPStatus.OK, state.cves.detail(first("cve")))
+            except cves.NotFoundError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except (LabError, LaunchError) as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except OSError as exc:
+                self._send_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": f"Could not reach the vulnerability databases: {exc}"},
+                )
 
         def _workspace_get(self, path: str, run: str, query: dict[str, list[str]]) -> None:
             """Files and shells for one run, inside that run's own sandbox."""

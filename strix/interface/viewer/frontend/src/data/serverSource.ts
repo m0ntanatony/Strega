@@ -291,6 +291,8 @@ export interface FeedItem {
   pocs: FeedPoc[];
   poc_count: number;
   severity: string;
+  /** The vendor's headquarters, when known — the globe plots by this. */
+  where?: { place: string; lat: number; lon: number } | null;
   /** KEV only: the US federal remediation deadline. */
   due?: string;
 }
@@ -720,6 +722,144 @@ export async function writeShell(run: string, shell: string, data: string): Prom
 
 export async function closeShell(run: string, shell: string): Promise<void> {
   await sandboxPost("/api/terminal/close", { run, shell });
+}
+
+// -- The CVE tracker --------------------------------------------------------------
+
+export interface CveAffected {
+  vendor: string;
+  product: string;
+  versions: string;
+}
+
+export interface CveEpss {
+  /** Probability of exploitation in the next 30 days, 0-1. */
+  score: number;
+  percentile: number;
+}
+
+export interface CveKev {
+  added: string;
+  due: string;
+  vendor: string;
+  product: string;
+  title: string;
+  ransomware: boolean;
+}
+
+export interface CvePlace {
+  /** The vendor's headquarters, never where anything happened. */
+  place: string;
+  lat: number;
+  lon: number;
+}
+
+export interface CveRow {
+  cve: string;
+  published: string;
+  severity: string;
+  score: number | null;
+  description: string;
+  vendor: string;
+  kev: boolean;
+  nuclei: boolean;
+  epss: CveEpss | null;
+}
+
+export interface CveOneDay {
+  repo: string;
+  fix: string;
+  advisory: string;
+  alternatives: { repo: string; fix: string }[];
+}
+
+export interface CveDetail extends Omit<CveRow, "kev"> {
+  modified: string;
+  status: string;
+  vector: string;
+  weaknesses: string[];
+  affected: CveAffected[];
+  references: { url: string; tags: string[] }[];
+  osv: { id: string; aliases: string[]; packages: { ecosystem: string; name: string }[] } | null;
+  kev: CveKev | null;
+  one_day: CveOneDay | null;
+  where: CvePlace | null;
+}
+
+export interface CveLabPlan {
+  cve: string;
+  repo: string;
+  fix: string;
+  advisory: string;
+  project_id: string;
+  project_name: string;
+  state: string;
+  created: boolean;
+  ready: boolean;
+  error: string | null;
+}
+
+/** Every filter the tracker offers. All optional, and they compose. */
+export interface CveFilters {
+  q?: string;
+  vendor?: string;
+  product?: string;
+  version?: string;
+  severity?: string;
+  cwe?: string;
+  days?: number;
+  kev?: boolean;
+  ransomware?: boolean;
+  nuclei?: boolean;
+  since?: string;
+  minScore?: number;
+  minEpss?: number;
+  start?: number;
+}
+
+export async function searchCves(
+  f: CveFilters
+): Promise<{ total: number; rows: CveRow[]; source: string }> {
+  const qs = new URLSearchParams();
+  const put = (key: string, value: string | number | boolean | undefined) => {
+    if (value === undefined || value === "" || value === false || value === 0) return;
+    qs.set(key, value === true ? "1" : String(value));
+  };
+  put("q", f.q);
+  put("vendor", f.vendor);
+  put("product", f.product);
+  put("version", f.version);
+  put("severity", f.severity);
+  put("cwe", f.cwe);
+  put("days", f.days);
+  put("kev", f.kev);
+  put("ransomware", f.ransomware);
+  put("nuclei", f.nuclei);
+  put("since", f.since);
+  put("min_score", f.minScore);
+  put("min_epss", f.minEpss);
+  put("start", f.start);
+  const data = (await sandboxGet(`/api/cve/search?${qs}`)) as unknown as {
+    total: number;
+    rows: CveRow[];
+    source: string;
+  };
+  return { total: data.total ?? 0, rows: data.rows ?? [], source: data.source ?? "nvd" };
+}
+
+export async function fetchCve(cve: string): Promise<CveDetail> {
+  return (await sandboxGet(`/api/cve?cve=${encodeURIComponent(cve)}`)) as unknown as CveDetail;
+}
+
+/** What a 1-day on this CVE would be, and whether the repo is cloned yet. */
+export async function planCveLab(cve: string): Promise<CveLabPlan> {
+  return (await sandboxGet(
+    `/api/cve/lab?cve=${encodeURIComponent(cve)}`
+  )) as unknown as CveLabPlan;
+}
+
+export async function launchCveLab(cve: string): Promise<{ run: string }> {
+  return (await sandboxPost("/api/cve/launch", { cve })) as unknown as { run: string };
 }
 
 // -- Goals (what the scan must reach before it may stop) ------------------------

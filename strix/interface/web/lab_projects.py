@@ -122,7 +122,12 @@ def normalize_repo_url(raw: str, *, allow_local: bool) -> str:
 
 def same_repo(a: str, b: str) -> bool:
     def key(url: str) -> str:
-        return re.sub(r"\.git$", "", url.strip().rstrip("/")).lower().removeprefix("https://")
+        text = re.sub(r"\.git$", "", url.strip().rstrip("/")).lower()
+        # ``git@github.com:owner/repo`` and ``https://github.com/owner/repo``
+        # are the same repository, and someone who added one should not get a
+        # second project when something else asks for the other.
+        text = re.sub(r"^(?:ssh://)?(?:[^@/]+@)([^:/]+)[:/]", r"\1/", text)
+        return text.removeprefix("https://").removeprefix("http://")
 
     return key(a) == key(b)
 

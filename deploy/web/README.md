@@ -203,9 +203,71 @@ load never waits on the network and a source being down only costs its own row.
 Set `STRIX_WEB_FEEDS=0` in `deploy/web/.env` to turn it off; the UI then makes
 no outbound requests at all.
 
-The globe is scenery. Nothing on it is positioned by where anything happened --
-the feeds say nothing about that, and a globe that implied otherwise would be
-inventing it.
+## The CVE tracker
+
+A full page for the world's vulnerabilities, and a way to turn one into work.
+
+**Search.** Free text, or a CPE product match -- `product=struts` finds
+vulnerabilities *in* Struts rather than everything that mentions it. Narrow by
+vendor, version, severity, weakness class, publication window, minimum CVSS,
+minimum EPSS, whether CISA lists it as exploited, whether it is used in
+ransomware, and whether a nuclei template exists. Results are newest first,
+which NVD's own API cannot do -- it indexes oldest-first with no sort
+parameter, so the tracker reads the total and pages in from the far end.
+
+**One CVE.** Description, CVSS score and vector, weakness classes, EPSS, the
+affected version ranges with the advisory's own vendor first, KEV status with
+the federal remediation deadline, nuclei coverage, and the references.
+
+**Build a 1-day.** For open-source software, OSV publishes the commit that
+fixed the bug. Where it does, the tracker offers to set the research lab on it:
+clone the repository, check out that commit and its parent, and hunt the diff.
+Where it does not -- which is usual for closed-source products -- it says so
+rather than offering a button that cannot work.
+
+### The local database
+
+`<data>/.web/cves/cves.db` holds the whole CISA known-exploited catalogue
+(about 1,800 CVEs, ~8 MB) plus every CVE anyone has looked up. The exploit
+feed's half-hourly cycle keeps it current, and it only re-pulls from NVD when
+CISA's catalogue version actually changes.
+
+It exists because NVD allows five requests per thirty seconds without an API
+key and every search costs two of them -- fine for one person clicking around,
+useless for an agent mid-scan, and dead when NVD is. A search confined to the
+known-exploited catalogue is answered by SQL in single-digit milliseconds, with
+filters composed in ways NVD's REST API cannot express ("known exploited, used
+in ransomware, in this vendor's product, above this CVSS"). Anything wider goes
+to NVD live, and whatever comes back is written down on the way through, so the
+corpus grows as the instance is used. The page says which of the two answered.
+
+Set `NVD_API_KEY` (free from nvd.nist.gov) to raise the rate limit tenfold.
+Without one everything still works, just more slowly on live searches.
+
+### The agents can use it too
+
+Two tools are available to every scan agent, in every mode:
+
+- `cve_search` -- find published CVEs by product, vendor, version, severity,
+  weakness or free text. The moment an agent fingerprints a banner, a framework
+  version or a lockfile entry, it can ask what is already known to be wrong
+  with it instead of guessing from a training cutoff.
+- `cve_lookup` -- the full record for one CVE, including the fixing commit
+  where one exists, which is the most useful thing there is for building a
+  working exploit.
+
+Both read the same local database, so a known-exploited search costs nothing
+and keeps working when NVD does not. Neither will ever return a CVE that does
+not exist: an unknown id comes back as an error, not an invention.
+
+### The globe
+
+Each dot is a vulnerability from the feed, placed at its **vendor's
+headquarters** -- the only location these sources actually publish. It is not
+where anything is being exploited; CISA does not say that and NVD does not
+either. Vendors whose headquarters we do not know get no dot rather than an
+invented one, and the panel says how many that leaves out. Hover to hold the
+globe still, click to open the CVE.
 
 ## Traffic and evidence
 

@@ -22,8 +22,8 @@ from pypdf import PdfReader
 from strix.config import loader
 from strix.core.agents import AgentCoordinator
 from strix.interface.scan_setup import _requested_run_name
+from strix.interface.web import cves, settings_store, transcripts, versions
 from strix.interface.web import scope as scope_module
-from strix.interface.web import settings_store, transcripts, versions
 from strix.interface.web.auth import WebAuth, hash_password
 from strix.interface.web.control import (
     ControlUnavailableError,
@@ -1696,3 +1696,132 @@ def test_the_exploit_feed_can_be_switched_off_entirely(
     assert payload["enabled"] is False
     # Even with a cache sitting on disk, nothing is served.
     assert payload["items"] == []
+
+
+def test_the_cve_tracker_needs_a_login_and_refuses_a_bad_id(
+    web: tuple[Client, WebState],
+) -> None:
+    client, _ = web
+
+    # The tracker reaches outside, so it must not answer an anonymous caller.
+    status, _, _ = client.request("/api/cve?cve=CVE-2021-44228")
+    assert status == 401
+
+    client.login()
+    status, payload, _ = client.request("/api/cve?cve=../../etc/passwd")
+    assert status == 400
+    assert "not a CVE id" in payload["error"]
+
+
+def test_the_cve_tracker_reports_a_source_outage_instead_of_hanging(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _ = web
+    client.login()
+
+    def unreachable(*_a: object, **_k: object) -> object:
+        raise OSError("name or service not known")
+
+    monkeypatch.setattr(cves, "fetch_nvd", unreachable)
+    status, payload, _ = client.request("/api/cve?cve=CVE-2021-44228")
+    assert status == 502
+    assert "Could not reach the vulnerability databases" in payload["error"]
+
+
+def test_a_cve_search_is_enriched_from_the_feeds_cached_indexes(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Search hits NVD; KEV and nuclei come from what the feed already has."""
+    client, state = web
+    client.login()
+    state.cves.db.store_kev([{"cve": "CVE-2026-0001", "due": "2026-01-01"}])
+    state.cves.db.store_nuclei(["CVE-2026-0002"])
+    monkeypatch.setattr(
+        cves,
+        "search_nvd",
+        lambda *_a, **_k: {
+            "total": 2,
+            "rows": [
+                {"cve": "CVE-2026-0001", "severity": "high"},
+                {"cve": "CVE-2026-0002", "severity": "low"},
+            ],
+        },
+    )
+    monkeypatch.setattr(cves, "fetch_epss", lambda _ids: {})
+
+    status, payload, _ = client.request("/api/cve/search?q=strapi")
+    assert status == 200, payload
+    assert payload["total"] == 2
+    assert payload["source"] == "nvd"
+    assert [row["kev"] for row in payload["rows"]] == [True, False]
+    assert [row["nuclei"] for row in payload["rows"]] == [False, True]
+
+    # What NVD handed back is now in the local database.
+    assert state.cves.db.get("CVE-2026-0001") is not None
+
+    # "KEV only" is answered from the local corpus, which holds all of KEV.
+    status, filtered, _ = client.request("/api/cve/search?kev=1")
+    assert filtered["source"] == "local"
+    assert [row["cve"] for row in filtered["rows"]] == ["CVE-2026-0001"]
+
+
+def test_a_cve_with_no_fixing_commit_offers_no_lab_run(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _ = web
+    client.login()
+    monkeypatch.setattr(
+        cves,
+        "fetch_nvd",
+        lambda cve: {"cve": cve, "vendor": "Microsoft", "description": "", "severity": "high"},
+    )
+    monkeypatch.setattr(cves, "fetch_epss", lambda _ids: {})
+    monkeypatch.setattr(cves, "fetch_osv", lambda _cve: None)
+
+    status, payload, _ = client.request("/api/cve/lab?cve=CVE-2026-1234")
+    assert status == 404
+    assert "no public fixing commit" in payload["error"]
+
+    status, payload = client.post("/api/cve/launch", {"cve": "CVE-2026-1234"})
+    assert status == 404
+
+
+def test_a_cve_with_a_fixing_commit_prepares_a_lab_project(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state = web
+    client.login()
+    monkeypatch.setattr(
+        cves,
+        "fetch_nvd",
+        lambda cve: {"cve": cve, "vendor": "Apache", "description": "RCE", "severity": "critical"},
+    )
+    monkeypatch.setattr(cves, "fetch_epss", lambda _ids: {})
+    monkeypatch.setattr(
+        cves,
+        "fetch_osv",
+        lambda cve: {
+            "id": cve,
+            "aliases": [],
+            "summary": "",
+            "packages": [],
+            "fixes": [{"repo": "https://github.com/apache/logging-log4j2", "fix": "38513a7d"}],
+        },
+    )
+
+    status, payload, _ = client.request("/api/cve/lab?cve=CVE-2021-44228")
+    assert status == 200, payload
+    assert payload["repo"] == "https://github.com/apache/logging-log4j2"
+    assert payload["fix"] == "38513a7d"
+    assert payload["created"] is True
+    # Cloning takes a while, so the hunt cannot start yet and says so.
+    assert payload["ready"] is False
+    status, launched = client.post("/api/cve/launch", {"cve": "CVE-2021-44228"})
+    assert status == 409
+    assert "cloning" in launched["error"]
+
+    # Asking again reuses the project rather than making a second one.
+    status, again, _ = client.request("/api/cve/lab?cve=CVE-2021-44228")
+    assert again["project_id"] == payload["project_id"]
+    assert again["created"] is False
+    assert len(state.lab.projects.all()) == 1

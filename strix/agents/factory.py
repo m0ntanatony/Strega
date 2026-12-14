@@ -31,6 +31,7 @@ from strix.tools.agents_graph.tools import (
     wait_for_agents,
 )
 from strix.tools.coverage.tools import list_coverage, record_coverage, update_coverage
+from strix.tools.cve.tool import cve_lookup, cve_search
 from strix.tools.finish.tool import finish_scan
 from strix.tools.load_skill.tool import load_skill
 from strix.tools.mcp import (
@@ -737,6 +738,8 @@ _BASE_TOOLS: tuple[Tool, ...] = (
     amend_threat_model,
     web_search,
     web_get_contents,
+    cve_search,
+    cve_lookup,
     create_vulnerability_report,
     create_dependency_report,
     update_vulnerability_report,
