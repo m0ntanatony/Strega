@@ -674,7 +674,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path == "/api/runs":
                 self._send_json(HTTPStatus.OK, state.runs_payload())
             elif path in {"/api/cve", "/api/cve/search", "/api/cve/status", "/api/cve/osv",
-                          "/api/cve/hunt"}:  # fmt: skip
+                          "/api/cve/hunt", "/api/cve/hunts"}:  # fmt: skip
                 self._cve_get(path, query)
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
@@ -1072,6 +1072,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, state.cves.one_day(first("cve")))
                 elif path == "/api/cve/hunt":
                     self._send_json(HTTPStatus.OK, {"hunt": state.hunts.get(first("cve"))})
+                elif path == "/api/cve/hunts":
+                    self._send_json(HTTPStatus.OK, {"hunts": state.hunts.active()})
                 else:
                     self._send_json(HTTPStatus.OK, state.cves.detail(first("cve")))
             except cves.NotFoundError as exc:

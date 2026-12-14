@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -41,6 +42,15 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+def _deploy_slots() -> int:
+    """How many hunts may have the setup agent building at the same time."""
+    raw = os.environ.get("STRIX_WEB_HUNT_DEPLOYS", "").strip()
+    try:
+        return max(1, min(16, int(raw))) if raw else 2
+    except ValueError:
+        return 2
+
 
 CLONE_TIMEOUT = 30 * 60
 SETUP_TIMEOUT = 45 * 60
@@ -139,6 +149,7 @@ class Hunts:
         tracker: CveTracker,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        slots: int | None = None,
     ) -> None:
         self.dir = data_dir / ".web" / "cves" / "hunts"
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -147,6 +158,10 @@ class Hunts:
         self._sleep = sleep
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
+        # Hunts run side by side, but a deployment builds images and starts
+        # containers: too many at once and the machine running the lab, not the
+        # hunt, is what gives out.
+        self._deploys = threading.BoundedSemaphore(slots or _deploy_slots())
 
     # -- state on disk ---------------------------------------------------------
 
@@ -160,10 +175,47 @@ class Hunts:
         except (OSError, ValueError):
             return None
         if hunt.get("state") == "working" and cve not in self._threads:
-            # The server restarted under it.
+            # The server stopped under it and resume() did not pick it up.
             hunt["state"] = "failed"
             hunt["error"] = "The server restarted while this hunt was being set up. Start it again."
+        return self._with_progress(hunt)
+
+    def _with_progress(self, hunt: dict[str, Any]) -> dict[str, Any]:
+        """The hunt, plus what the setup agent is doing right now.
+
+        A deployment can take half an hour. Without this the card shows a
+        spinner on "Deploy vulnerable build" and nothing else, which looks
+        exactly like a hunt that has died.
+        """
+        pid = hunt.get("project_id")
+        if hunt.get("stage") != "deploying" or not pid:
+            return hunt
+        try:
+            status = self.lab.setup.status(str(pid))
+        except (LabError, OSError, KeyError):
+            return hunt
+        log = str(status.get("log") or "")
+        hunt["setup"] = {
+            "state": status.get("state"),
+            "attempts": status.get("attempts"),
+            "started_at": status.get("started_at"),
+            "log": log[-4000:],
+        }
         return hunt
+
+    def all(self) -> list[dict[str, Any]]:
+        """Every hunt on disk, newest first."""
+        found = []
+        for path in self.dir.glob("*.json"):
+            hunt = self.get(path.stem)
+            if hunt:
+                found.append(hunt)
+        found.sort(key=lambda h: str(h.get("started_at") or ""), reverse=True)
+        return found
+
+    def active(self) -> list[dict[str, Any]]:
+        """The hunts still going, for a page that was not open when they started."""
+        return [h for h in self.all() if h.get("state") in {"working", "running"}]
 
     def _save(self, hunt: dict[str, Any], **changes: Any) -> dict[str, Any]:
         hunt.update(changes)
@@ -205,12 +257,67 @@ class Hunts:
                     "notes": [],
                 }
             )
-            thread = threading.Thread(
-                target=self._run, args=(hunt, wanted), name=f"hunt-{cve}", daemon=True
-            )
-            self._threads[cve] = thread
-            thread.start()
+            self._spawn(hunt, wanted)
             return hunt
+
+    def resume(self) -> list[str]:
+        """Pick up the hunts a previous run of the server left in the middle.
+
+        A hunt is work the operator asked for, not a page they had open. The
+        browser can be closed, the laptop shut; when the server comes back the
+        hunt carries on from the stage it reached.
+        """
+        resumed = []
+        for hunt in sorted(self._on_disk(), key=lambda h: str(h.get("started_at") or "")):
+            cve = str(hunt.get("cve") or "")
+            if hunt.get("state") != "working" or hunt.get("run") or not cve:
+                continue
+            with self._lock:
+                if cve in self._threads:
+                    continue
+                self._note(hunt, "The server restarted: picking this hunt up again.")
+                self._spawn(hunt, self._wanted(hunt))
+            resumed.append(cve)
+        if resumed:
+            logger.info("resumed %d 1-day hunt(s): %s", len(resumed), ", ".join(resumed))
+        return resumed
+
+    def _on_disk(self) -> list[dict[str, Any]]:
+        found = []
+        for path in self.dir.glob("*.json"):
+            try:
+                found.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                continue
+        return found
+
+    def _wanted(self, hunt: dict[str, Any]) -> dict[str, Any]:
+        """What the hunt was started with, asked for again or read back off disk."""
+        cve = str(hunt.get("cve") or "")
+        try:
+            return plan(self.tracker, cve)
+        except (NotFoundError, LabError, OSError):
+            return {
+                "cve": cve,
+                "repo": str(hunt.get("repo") or ""),
+                "fix": str(hunt.get("fix") or ""),
+                "advisory": str(hunt.get("advisory") or cve),
+                "aliases": [],
+                "cwes": [],
+                "summary": "",
+                "details": "",
+                "severity": "unknown",
+                "alternatives": [],
+            }
+
+    def _spawn(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> threading.Thread:
+        """Start the pipeline thread. The caller holds the lock."""
+        thread = threading.Thread(
+            target=self._run, args=(hunt, wanted), name=f"hunt-{hunt['cve']}", daemon=True
+        )
+        self._threads[str(hunt["cve"])] = thread
+        thread.start()
+        return thread
 
     def wait(self, raw: Any, timeout: float | None = None) -> None:
         thread = self._threads.get(clean_cve(raw))
@@ -293,6 +400,15 @@ class Hunts:
         if not needs_deploy(project):
             self._note(hunt, "Using the project's existing deployment.")
             return True
+        if not self._deploys.acquire(blocking=False):
+            self._note(hunt, "Waiting: another hunt is building its deployment.")
+            self._deploys.acquire()
+        try:
+            return self._deploy_now(hunt, pid, vulnerable)
+        finally:
+            self._deploys.release()
+
+    def _deploy_now(self, hunt: dict[str, Any], pid: str, vulnerable: str) -> bool:
         self._note(hunt, "The setup agent is working out how to run the vulnerable build.")
         try:
             self.lab.setup.start(pid, {"ref": vulnerable})
@@ -310,6 +426,11 @@ class Hunts:
             if time.monotonic() > deadline:
                 self.lab.setup.stop(pid)
                 return self._source_only(hunt, pid, "it ran for more than 45 minutes")
+            attempts = status.get("attempts")
+            if attempts and attempts != hunt.get("attempts"):
+                # Something moved: worth recording, so a long deploy does not
+                # look like a dead one.
+                self._save(hunt, attempts=attempts)
             self._sleep(POLL)
 
     def _source_only(self, hunt: dict[str, Any], pid: str, why: str) -> bool:

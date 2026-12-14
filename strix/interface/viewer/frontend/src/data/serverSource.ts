@@ -818,6 +818,13 @@ export interface CveHunt {
   notes: { at: string; text: string }[];
   started_at: string;
   updated_at: string;
+  /** What the setup agent is doing, while a deployment is being built. */
+  setup?: {
+    state?: string | null;
+    attempts?: number | null;
+    started_at?: string | null;
+    log?: string | null;
+  } | null;
 }
 
 /** Every filter the tracker offers. All optional, and they compose. */
@@ -891,6 +898,12 @@ export async function fetchCveHunt(cve: string): Promise<CveHunt | null> {
     hunt: CveHunt | null;
   };
   return data.hunt ?? null;
+}
+
+/** Every hunt still going, whoever started it and whenever. */
+export async function fetchCveHunts(): Promise<CveHunt[]> {
+  const data = (await sandboxGet("/api/cve/hunts")) as unknown as { hunts?: CveHunt[] };
+  return data.hunts ?? [];
 }
 
 export async function startCveHunt(cve: string): Promise<CveHunt> {

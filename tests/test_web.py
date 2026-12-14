@@ -1838,3 +1838,7 @@ def test_one_click_starts_a_hunt_and_a_second_click_finds_it(
     status, payload, _ = client.request("/api/cve/hunt?cve=CVE-2021-44228")
     assert payload["hunt"]["state"] == "running"
     assert payload["hunt"]["run"] == "run-9"
+    # And it is listed, so a page that never saw it start can still find it.
+    status, listed, _ = client.request("/api/cve/hunts")
+    assert status == 200, listed
+    assert [h["cve"] for h in listed["hunts"]] == ["CVE-2021-44228"]

@@ -130,6 +130,8 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.feeds.start()
     # The CVE tracker's local copy of NVD: built once, then kept current.
     state.cves.start()
+    # Hunts outlive the page that started them, and the server too.
+    state.hunts.resume()
     # Version checks (Settings -> Version) and the optional install-when-idle.
     state.versions.on_tick = state.updater.maybe_auto
     state.versions.start()

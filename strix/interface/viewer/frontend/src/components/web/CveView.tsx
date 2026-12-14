@@ -19,6 +19,7 @@ import {
   CVE_PAGE,
   fetchCve,
   fetchCveHunt,
+  fetchCveHunts,
   fetchCveOneDay,
   fetchCveStatus,
   fetchFeed,
@@ -189,6 +190,7 @@ function Browse({
       </header>
 
       <SyncBanner status={status} />
+      <RunningHunts onOpenCve={onOpenCve} />
 
       <Watchtower feed={feed} onOpenCve={onOpenCve} />
 
@@ -1269,6 +1271,12 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
               triggers the bug at the vulnerable commit and not at the fix.
             </p>
           )}
+          {hunt.setup?.log ? <SetupLog setup={hunt.setup} /> : null}
+          {working && (
+            <p className="mt-1.5 text-[10px] text-[#666]">
+              This runs on the server: you can close the tab, it carries on.
+            </p>
+          )}
         </>
       ) : (
         <p className="mt-2.5 text-[11px] leading-relaxed text-[#777]">
@@ -1279,6 +1287,94 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
       )}
       {error && <p className="mt-2 text-[11px] text-rose-300">{error}</p>}
     </section>
+  );
+}
+
+/** Hunts still going, so they are findable from a page that never saw them start. */
+function RunningHunts({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
+  const [hunts, setHunts] = useState<CveHunt[]>([]);
+
+  useEffect(() => {
+    let live = true;
+    const tick = () => {
+      void fetchCveHunts()
+        .then((found) => live && setHunts(found))
+        .catch(() => undefined);
+    };
+    tick();
+    const timer = window.setInterval(tick, 10_000);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  if (!hunts.length) return null;
+  return (
+    <section className="rounded-lg border border-[#222] bg-[#0d0d0d] px-4 py-3">
+      <h2 className="text-[11px] uppercase tracking-wider text-[#777]">
+        1-day hunts under way ({hunts.length})
+      </h2>
+      <ul className="mt-2 grid gap-1.5 sm:grid-cols-2">
+        {hunts.map((hunt) => {
+          const stage = STAGES.find((s) => s.key === hunt.stage);
+          return (
+            <li key={hunt.cve}>
+              <button
+                onClick={() => onOpenCve(hunt.cve)}
+                className="flex w-full items-center gap-2 rounded-md border border-[#222] px-2.5 py-1.5 text-left text-[11px] hover:border-[#333] hover:bg-white/[0.03]"
+              >
+                {hunt.state === "running" ? (
+                  <Check className="h-3 w-3 shrink-0 text-emerald-400" aria-hidden="true" />
+                ) : (
+                  <Loader2
+                    className="h-3 w-3 shrink-0 animate-spin text-sky-300"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="shrink-0 font-mono text-[#ccc]">{hunt.cve}</span>
+                <span className="truncate text-[#777]">
+                  {hunt.project_name ?? repoName(hunt.repo)} ·{" "}
+                  {hunt.state === "running" ? "agents running" : (stage?.label ?? hunt.stage)}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function repoName(repo: string): string {
+  return repo.replace(/\/+$/, "").split("/").slice(-1)[0] ?? repo;
+}
+
+function SetupLog({ setup }: { setup: NonNullable<CveHunt["setup"]> }) {
+  const [open, setOpen] = useState(false);
+  const lines = (setup.log ?? "").trimEnd().split("\n");
+  const last = lines[lines.length - 1] ?? "";
+  return (
+    <div className="mt-2 rounded-md border border-[#222] bg-black/30">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-[11px] text-[#888] hover:text-white"
+      >
+        <ChevronRight
+          className={cn("h-3 w-3 shrink-0 transition-transform", open && "rotate-90")}
+          aria-hidden="true"
+        />
+        <span className="shrink-0">
+          Setup agent{setup.attempts ? ` · try ${setup.attempts}` : ""}
+        </span>
+        {!open && <span className="truncate font-mono text-[10px] text-[#666]">{last}</span>}
+      </button>
+      {open && (
+        <pre className="max-h-56 overflow-auto border-t border-[#222] px-2 py-1.5 font-mono text-[10px] leading-relaxed text-[#999]">
+          {lines.join("\n")}
+        </pre>
+      )}
+    </div>
   );
 }
 

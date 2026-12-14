@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import threading
+import time
 import urllib.error
 from typing import TYPE_CHECKING, Any
 
@@ -634,6 +637,10 @@ class _Setup:
     def __init__(self, outcome: str = "done") -> None:
         self.outcome = outcome
         self.started: list[tuple[str, dict[str, Any]]] = []
+        self.release = threading.Event()
+        self.release.set()
+        self.log = "building the image\n"
+        self.attempts = 1
 
     def start(self, pid: str, body: dict[str, Any]) -> dict[str, Any]:
         self.started.append((pid, body))
@@ -642,7 +649,10 @@ class _Setup:
         return {}
 
     def status(self, _pid: str) -> dict[str, Any]:
-        return {"state": self.outcome, "error": "compose never came up"}
+        if not self.release.is_set():
+            return {"state": "running", "log": self.log, "attempts": self.attempts}
+        return {"state": self.outcome, "error": "compose never came up",
+                "log": self.log, "attempts": self.attempts}  # fmt: skip
 
     def stop(self, _pid: str) -> None:
         pass
@@ -993,3 +1003,134 @@ def test_the_advisory_ids_are_offered_for_finding_the_real_fix(tmp_path: Path) -
     _finish(hunts)
     assert "CVE-2021-44228" in projects.asked_with
     assert "GHSA-jfh8-c2jp-5v3q" in projects.asked_with
+
+
+# -- a hunt outlives the page that started it ------------------------------------
+
+
+def test_a_hunt_left_in_the_middle_is_picked_up_when_the_server_comes_back(
+    tmp_path: Path,
+) -> None:
+    """The work was asked for; closing the browser or the server does not undo it."""
+    lab = _Lab(_Projects())
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    _finish(hunts)
+    # Rewind to what the file looks like mid-deploy, then start a fresh server
+    # over the same data directory, as a restart would.
+    path = tmp_path / ".web" / "cves" / "hunts" / "CVE-2021-44228.json"
+    hunt = json.loads(path.read_text(encoding="utf-8"))
+    hunt.update(state="working", stage="deploying", run=None)
+    path.write_text(json.dumps(hunt), encoding="utf-8")
+
+    again = _hunts(tmp_path, _Lab(_Projects()))
+    # Before resuming, a hunt with no thread reads as lost.
+    assert (again.get("CVE-2021-44228") or {})["state"] == "failed"
+    assert again.resume() == ["CVE-2021-44228"]
+    done = _finish(again)
+    assert done["state"] == "running"
+    assert done["run"] == "run-1"
+    notes = " ".join(n["text"] for n in done["notes"])
+    assert "picking this hunt up again" in notes
+
+
+def test_a_hunt_that_already_launched_is_not_started_twice(tmp_path: Path) -> None:
+    lab = _Lab(_Projects())
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    _finish(hunts)
+    path = tmp_path / ".web" / "cves" / "hunts" / "CVE-2021-44228.json"
+    hunt = json.loads(path.read_text(encoding="utf-8"))
+    hunt["state"] = "working"  # stopped after the launch, before the last save
+    path.write_text(json.dumps(hunt), encoding="utf-8")
+
+    again_lab = _Lab(_Projects())
+    again = _hunts(tmp_path, again_lab)
+    assert again.resume() == []
+    assert again_lab.launched == []
+
+
+def test_hunts_run_side_by_side_and_are_listed_for_a_page_that_missed_them(
+    tmp_path: Path,
+) -> None:
+    other = dict(_READY, cve="CVE-2021-45046")
+    projects = _Projects()
+    lab = _Lab(projects)
+    hunts = cve_lab.Hunts(
+        tmp_path,
+        lab,  # type: ignore[arg-type]
+        _TwoCves({"CVE-2021-44228": _READY, "CVE-2021-45046": other}),  # type: ignore[arg-type]
+        sleep=lambda _s: None,
+    )
+    hunts.start("CVE-2021-44228")
+    hunts.start("CVE-2021-45046")
+    hunts.wait("CVE-2021-44228", 10)
+    hunts.wait("CVE-2021-45046", 10)
+
+    assert len(lab.launched) == 2
+    listed = {h["cve"]: h for h in hunts.active()}
+    assert set(listed) == {"CVE-2021-44228", "CVE-2021-45046"}
+    assert all(h["state"] == "running" for h in listed.values())
+
+
+def test_only_so_many_deployments_build_at_once(tmp_path: Path) -> None:
+    """Parallel hunts, but not parallel enough to flatten the machine."""
+    setup = _Setup()
+    setup.release.clear()  # the first deployment stays busy
+    lab = _Lab(_Projects(), setup)
+    hunts = cve_lab.Hunts(
+        tmp_path,
+        lab,  # type: ignore[arg-type]
+        _TwoCves({"CVE-2021-44228": _READY, "CVE-2021-45046": dict(_READY, cve="CVE-2021-45046")}),  # type: ignore[arg-type]
+        sleep=lambda _s: None,
+        slots=1,
+    )
+    hunts.start("CVE-2021-44228")
+    hunts.start("CVE-2021-45046")
+    waiting = _wait_for(
+        lambda: [
+            h for h in hunts.all()
+            if any("Waiting: another hunt" in n["text"] for n in h.get("notes") or [])
+        ]
+    )
+    assert len(waiting) == 1, "the second hunt should be queued behind the first"
+    assert len(setup.started) == 1
+    setup.release.set()
+    hunts.wait("CVE-2021-44228", 10)
+    hunts.wait("CVE-2021-45046", 10)
+    assert len(lab.launched) == 2
+
+
+def test_a_long_deployment_shows_what_the_setup_agent_is_doing(tmp_path: Path) -> None:
+    setup = _Setup()
+    setup.release.clear()
+    setup.log = "== reading logging-log4j2\ndocker build step 3/9\n"
+    lab = _Lab(_Projects(), setup)
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    live = _wait_for(lambda: (hunts.get("CVE-2021-44228") or {}).get("setup"))
+
+    assert live["state"] == "running"
+    assert "docker build step 3/9" in live["log"]
+    setup.release.set()
+    hunts.wait("CVE-2021-44228", 10)
+    # Once it is deployed the card is past that stage, so the log goes away.
+    assert "setup" not in (hunts.get("CVE-2021-44228") or {})
+
+
+class _TwoCves:
+    def __init__(self, details: dict[str, dict[str, Any]]) -> None:
+        self._details = details
+
+    def detail(self, cve: Any, **_k: Any) -> dict[str, Any]:
+        return self._details[str(cve)]
+
+
+def _wait_for(predicate: Any, timeout: float = 10.0) -> Any:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting")

@@ -236,6 +236,18 @@ the bug at the vulnerable commit and not at the fix. Where there is no public
 fixing commit -- usual for closed-source products -- it says so rather than
 offering a button that cannot work.
 
+A hunt belongs to the server, not to the page that started it. Close the tab,
+shut the laptop, restart the container: the hunt carries on, and one left in
+the middle is picked up again when the server comes back. Hunts under way are
+listed at the top of the tracker, so one started an hour ago from another
+machine is still a click away, and while a deployment is being built the card
+shows the setup agent's log -- which attempt it is on, which build step --
+because a deployment can take half an hour and a spinner alone looks exactly
+like something that has died. Several hunts run at once; the number that may
+be *building* at the same time is capped, at two by default, so a handful of
+clicks cannot bury the machine under parallel docker builds. Set
+`STRIX_WEB_HUNT_DEPLOYS` to change it. A hunt waiting its turn says so.
+
 Which version is the vulnerable one takes a little care. An advisory names
 "the commit that fixed it", but for a great many of them that commit is the
 release -- *Bump to v4.17.21*, *[maven-release-plugin] prepare release
