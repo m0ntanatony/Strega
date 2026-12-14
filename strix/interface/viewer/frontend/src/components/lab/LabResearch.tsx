@@ -215,9 +215,16 @@ function CandidateCard({
             {typeof candidate.epss === "number" && candidate.epss > 0 && (
               <Chip>EPSS {Math.round(candidate.epss * 100)}%</Chip>
             )}
+            {(candidate.classes ?? []).map((name) => (
+              <Chip key={name}>{name}</Chip>
+            ))}
             {candidate.bounty && <Chip tone="emerald">pays a bounty</Chip>}
             {candidate.in_lab && <Chip tone="emerald">in the lab</Chip>}
+            {typeof candidate.stars === "number" && candidate.stars >= 3000 && (
+              <Chip>{candidate.stars >= 1000 ? `${Math.round(candidate.stars / 1000)}k` : candidate.stars} stars</Chip>
+            )}
           </div>
+          {candidate.testing && <Plan testing={candidate.testing} />}
           {oneDay && candidate.title && <p className="mt-1 text-[13px] leading-relaxed text-[#aaa]">{candidate.title}</p>}
           {candidate.repo && (
             <a
@@ -410,6 +417,33 @@ function PocRow({ entry }: { entry: PocEntry }) {
         <span className="text-[#555]">{entry.path}</span>
       </p>
       {entry.status_detail ? <p className="mt-1 text-[12px] text-[#888]">{entry.status_detail}</p> : null}
+    </div>
+  );
+}
+
+/** What the lab suggests doing with this one, and how often.
+ *
+ * The suggestion is the useful half. "GeoServer is worth hunting" is an
+ * opinion; "watch its commits every six hours, because a silent fix there is
+ * a 1-day nobody has published yet" is a thing to act on.
+ */
+function Plan({ testing }: { testing: NonNullable<TargetCandidate["testing"]> }) {
+  const label =
+    testing.mode === "watch"
+      ? testing.every_hours && testing.every_hours > 6
+        ? `Watch its commits, every ${testing.every_hours}h`
+        : "Watch every commit"
+      : testing.mode === "timer"
+        ? `Re-run every ${Math.round((testing.every_hours ?? 24) / 24)} days`
+        : "One pass";
+  const urgent = testing.priority === "now";
+  return (
+    <div className="mt-2 flex flex-wrap items-baseline gap-x-2 text-[12px]">
+      <span className={cn("rounded px-1.5 py-0.5 font-medium", urgent ? "bg-red-500/[0.12] text-red-300" : "bg-white/[0.06] text-[#ccc]")}>
+        {label}
+        {testing.priority ? ` — ${testing.priority}` : ""}
+      </span>
+      <span className="text-[#777]">{testing.why}</span>
     </div>
   );
 }

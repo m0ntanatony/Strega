@@ -57,6 +57,10 @@ FAILED = "failed"
 
 #: Bug classes worth separating, with the words that give each one away.
 #: Deliberately server-side and high-impact: that is the work this lab is for.
+#: A trailing ``*`` marks a stem; everything else matches whole words only.
+#: Substring matching was tried first and read "source" as an RCE and a path
+#: called admin/install.php as a file inclusion, which turned a reflected XSS
+#: into the lab's top suggestion.
 CLASSES: dict[str, tuple[str, ...]] = {
     "rce": (
         "remote code execution",
@@ -70,7 +74,7 @@ CLASSES: dict[str, tuple[str, ...]] = {
     ),
     "ssrf": ("ssrf", "server-side request forgery", "request forgery"),
     "sqli": ("sql injection", "sqli", "sqlmap", "union select", "blind sql"),
-    "lfi": ("local file inclusion", "lfi", "arbitrary file read", "include"),
+    "lfi": ("local file inclusion", "file inclusion", "lfi", "arbitrary file read"),
     "traversal": (
         "path traversal",
         "directory traversal",
@@ -79,12 +83,54 @@ CLASSES: dict[str, tuple[str, ...]] = {
         "arbitrary file write",
         "writes outside",
     ),
-    "deserialization": ("deserializ", "pickle", "unmarshal", "objectinputstream", "yaml.load"),
+    "deserialization": (
+        "deserializ*",
+        "unserializ*",
+        "pickle",
+        "unmarshal*",
+        "objectinputstream",
+        "yaml.load",
+    ),
     "xxe": ("xxe", "xml external entity"),
     "ssti": ("ssti", "template injection"),
     "auth": ("authentication bypass", "auth bypass", "privilege escalation", "idor"),
-    "upload": ("file upload", "unrestricted upload"),
+    # "file upload" alone catches every form that has one; the words that
+    # matter are the ones that say nothing stops you putting code there.
+    "upload": (
+        "unrestricted file upload",
+        "arbitrary file upload",
+        "unrestricted upload",
+        "upload of a web shell",
+        "upload arbitrary files",
+    ),
+    # Not what this lab hunts, but worth recognising: knowing a CVE is an XSS
+    # is how the scout leaves it alone, and silence would leave it guessing.
+    "xss": ("cross-site scripting", "xss", "html injection"),
+    "csrf": ("cross-site request forgery", "csrf"),
+    "dos": ("denial of service", "dos", "crash", "infinite loop", "memory exhaustion"),
+    "disclosure": ("information disclosure", "information leak", "exposes", "leaks"),
 }
+
+#: The classes this lab is for: server-side, and the sort of thing that ends
+#: with code running or a database read. The frontier seeds its risk areas
+#: from a near-identical list for a different purpose -- what a scan owes --
+#: and the two are deliberately separate: this one decides what is worth
+#: starting, that one what has to be finished.
+SERVER_SIDE = frozenset({
+    "rce",
+    "sqli",
+    "ssrf",
+    "ssrf2rce",
+    "lfi",
+    "lfi2rce",
+    "pt2rce",
+    "deserialization",
+    "xxe",
+    "ssti",
+    # An unrestricted upload on a web application is a webshell away from
+    # being an rce, which is why the advisories rate them critical.
+    "upload",
+})
 
 #: A chain is its two ends. The one on the left plus evidence of execution is
 #: what the chain names mean, which is also how the write-ups name them: a
@@ -95,6 +141,17 @@ CHAINS: tuple[tuple[str, str, str], ...] = (
     ("lfi", "rce", "lfi2rce"),
     ("traversal", "rce", "pt2rce"),
 )
+
+def _pattern(word: str) -> re.Pattern[str]:
+    """One keyword as a whole word, or as a stem when it ends in ``*``."""
+    stem = word.endswith("*")
+    body = re.escape(word[:-1] if stem else word)
+    return re.compile(r"\b" + body + ("" if stem else r"\b"))
+
+
+_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    name: tuple(_pattern(word) for word in words) for name, words in CLASSES.items()
+}
 
 _lock = threading.RLock()
 
@@ -107,7 +164,7 @@ def classify(*texts: str) -> list[str]:
     agent that wrote the finding already said what the bug is.
     """
     blob = " ".join(t for t in texts if t).lower()
-    found = [name for name, words in CLASSES.items() if any(w in blob for w in words)]
+    found = [name for name, words in _PATTERNS.items() if any(w.search(blob) for w in words)]
     for left, right, chain in CHAINS:
         if left in found and right in found:
             found = [name for name in found if name not in (left, right)]
@@ -304,6 +361,7 @@ __all__ = [
     "PAGE",
     "PREFIX",
     "REPRODUCED",
+    "SERVER_SIDE",
     "UNVERIFIED",
     "Pocs",
     "classify",

@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 from strix.interface.web import research_sources as sources
 from strix.interface.web.cves import Query
+from strix.interface.web.research_pocs import SERVER_SIDE, classify
 
 
 if TYPE_CHECKING:
@@ -69,6 +70,18 @@ _BOUNTY = re.compile(
     re.IGNORECASE,
 )
 _GITHUB = re.compile(r"github\.com[/:]([^/]+)/([^/.]+)", re.IGNORECASE)
+_REPO_API = "https://api.github.com/repos/{owner}/{repo}"
+#: Stars are a poor measure of anything except how many people have heard of
+#: a project -- which is the thing we want. A server-side bug in something
+#: deployed in ten thousand places is worth more work than the same bug in
+#: something deployed in ten.
+_WIDELY_DEPLOYED = 3_000
+_VERY_WIDELY_DEPLOYED = 20_000
+#: Above these, a published vulnerability is being used against people and
+#: reproducing its exploit is the most useful thing the lab can do today.
+_KEV_EPSS = 0.3
+#: A repository that has not moved in this long is not worth watching commits.
+_STALE_DAYS = 120
 
 
 def _interval_hours() -> float:
@@ -213,12 +226,24 @@ class Scout:
             # both there is nothing to diff and nothing to deploy.
             if not (plan.get("repo") and plan.get("fix")):
                 continue
+            classes, verdict = _worth_hunting(row)
+            if not verdict:
+                continue
             score, reasons = _one_day_score(row)
+            if classes:
+                reasons.insert(0, f"Server-side: this reads as {', '.join(classes)}.")
+            else:
+                reasons.insert(
+                    0,
+                    "The advisory does not say what class of bug this is, but it is being "
+                    "exploited: worth reading the write-ups to find out.",
+                )
             found.append(
                 {
                     "id": cve,
                     "kind": "one_day",
                     "cve": cve,
+                    "classes": classes,
                     "title": _summary(row),
                     "repo": str(plan.get("repo") or ""),
                     "fix": str(plan.get("fix") or ""),
@@ -231,6 +256,8 @@ class Scout:
                     "reasons": reasons,
                 }
             )
+        for candidate in found:
+            candidate["testing"] = _one_day_testing(candidate)
         found.sort(key=lambda c: -c["score"])
         return found[:MAX_ONE_DAY]
 
@@ -289,7 +316,16 @@ class Scout:
             if history.get(repo):
                 score += 25
                 reasons.append(f"Recent CVEs here: {', '.join(history[repo][:4])}.")
-            found.append(_zero_day_entry(repo, project.get("name"), score, reasons, known=True))
+            found.append(
+                _zero_day_entry(
+                    repo,
+                    project.get("name"),
+                    score,
+                    reasons,
+                    known=True,
+                    history=history.get(repo) or [],
+                )
+            )
 
         known = {c["repo"] for c in found}
         for repo, cves in sorted(history.items(), key=lambda kv: -len(kv[1])):
@@ -301,26 +337,35 @@ class Scout:
                 "that has produced bugs recently tends to hold more.",
                 "Not in the lab yet; hunting it starts with a clone.",
             ]
-            found.append(_zero_day_entry(repo, None, score, reasons, known=False))
+            found.append(_zero_day_entry(repo, None, score, reasons, known=False, history=cves))
 
         found.sort(key=lambda c: -c["score"])
-        return self._add_bounty_signal(found[:MAX_ZERO_DAY])
+        return self._add_project_signals(found[:MAX_ZERO_DAY])
 
-    def _add_bounty_signal(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Does this project pay? SECURITY.md usually says so."""
-        if not sources.enabled():
-            return candidates
+    def _add_project_signals(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """What the world knows about this project: how widely used, how alive, who pays.
+
+        Two requests per candidate and only for the top few, because the
+        ranking has already been done locally and this only reorders the
+        shortlist.
+        """
         for candidate in candidates[:MAX_SECURITY_CHECKS]:
+            facts = _repo_facts(candidate["repo"])
+            candidate["stars"] = int(facts.get("stars") or 0)
+            candidate["archived"] = bool(facts.get("archived"))
+            _weigh_deployment(candidate, facts)
             text = _security_policy(candidate["repo"])
-            if not text:
-                continue
-            candidate["security_policy"] = True
-            if _BOUNTY.search(text):
-                candidate["bounty"] = True
-                candidate["score"] += 30
-                candidate["reasons"].insert(
-                    0, "Its security policy mentions a bounty: the work can pay."
-                )
+            if text:
+                candidate["security_policy"] = True
+                if _BOUNTY.search(text):
+                    candidate["bounty"] = True
+                    candidate["score"] += 30
+                    candidate["reasons"].insert(
+                        0, "Its security policy mentions a bounty: the work can pay."
+                    )
+            candidate["testing"] = _zero_day_testing(candidate, facts)
+        for candidate in candidates[MAX_SECURITY_CHECKS:]:
+            candidate["testing"] = _zero_day_testing(candidate, {})
         candidates.sort(key=lambda c: -c["score"])
         return candidates
 
@@ -335,8 +380,162 @@ class Scout:
             logger.info("scout: could not write the readable list", exc_info=True)
 
 
+def _worth_hunting(row: dict[str, Any]) -> tuple[list[str], bool]:
+    """Is this the kind of bug this lab exists for?
+
+    Server-side and high-impact: path traversal to code execution, SSRF,
+    injection, deserialization. Cross-site scripting in somebody's admin page
+    is a real bug and somebody else's work.
+
+    A CVE whose description says nothing recognisable is kept only when it is
+    being exploited in the wild, because then the class is worth finding out
+    rather than guessing. Everything else is dropped, which is the point: a
+    list that suggests everything suggests nothing.
+    """
+    classes = classify(str(row.get("description") or ""))
+    server_side = [name for name in classes if name in SERVER_SIDE]
+    if server_side:
+        return server_side, True
+    if classes:
+        return [], False  # recognised, and not ours
+    exploited = bool(row.get("kev")) or _epss(row) >= _KEV_EPSS
+    return [], exploited
+
+
+def _one_day_testing(candidate: dict[str, Any]) -> dict[str, Any]:
+    """How soon, and how often, this one is worth running.
+
+    A published vulnerability is a one-off piece of work: reproduce it, keep
+    the exploit, move on. What changes is the urgency, and the thing that
+    changes it is whether people are being attacked with it today.
+    """
+    if candidate.get("kev") and float(candidate.get("epss") or 0) >= _KEV_EPSS:
+        return {
+            "mode": "once",
+            "priority": "now",
+            "why": (
+                "In CISA's exploited catalogue with EPSS "
+                f"{float(candidate.get('epss') or 0):.0%}: reproduce the published exploit "
+                "first. The hunt gathers the public PoCs and write-ups, and keeps ours beside "
+                "them in the register."
+            ),
+        }
+    if candidate.get("kev"):
+        return {
+            "mode": "once",
+            "priority": "soon",
+            "why": "Exploited in the wild: reproducing it tells us what our own exploit must do.",
+        }
+    return {
+        "mode": "once",
+        "priority": "when there is time",
+        "why": "A published fix to diff and reproduce; nothing here repeats.",
+    }
+
+
+def _zero_day_testing(candidate: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+    """How a codebase is worth being watched, if at all.
+
+    Three honest answers. Watch every commit when the project is in the lab,
+    moving, and has produced bugs before -- that is where a silent security
+    fix shows up and where a diff is small enough to read. Re-run on a timer
+    when it is worth keeping an eye on but commits are not the signal. Run
+    once when nobody has ever looked.
+    """
+    stale = _days_since(str(facts.get("pushed_at") or "")[:10])
+    moving = stale is not None and stale <= _STALE_DAYS
+    if candidate.get("in_lab") and moving and candidate.get("history"):
+        return {
+            "mode": "watch",
+            "every_hours": 6,
+            "why": (
+                "In the lab, still moving, and it has had CVEs: watch its commits. A silent "
+                "security fix is a 1-day nobody has written an advisory for yet."
+            ),
+        }
+    if candidate.get("in_lab") and moving:
+        return {
+            "mode": "watch",
+            "every_hours": 12,
+            "why": "In the lab and still moving: its commits are the cheapest thing to watch.",
+        }
+    if candidate.get("in_lab"):
+        return {
+            "mode": "timer",
+            "every_hours": 24 * 14,
+            "why": (
+                "In the lab but barely moving: watching commits would mostly wake up for "
+                "nothing. A fortnightly pass is enough."
+            ),
+        }
+    return {
+        "mode": "once",
+        "why": "Never hunted here. Start with one pass; how it goes decides whether to repeat.",
+    }
+
+
+def _weigh_deployment(candidate: dict[str, Any], facts: dict[str, Any]) -> None:
+    """How many installations a bug here would reach.
+
+    The user's rule, in the order it was given: a widely deployed system is
+    worth hunting before an obscure one, because the same bug is worth more
+    where more people run it. An archived project is the opposite -- nobody
+    will ship the fix.
+    """
+    stars = int(facts.get("stars") or 0)
+    if stars >= _VERY_WIDELY_DEPLOYED:
+        candidate["score"] += 35
+        candidate["reasons"].insert(
+            0,
+            f"{stars:,} stars: this is everywhere, so a server-side bug in it reaches a lot "
+            "of installations.",
+        )
+    elif stars >= _WIDELY_DEPLOYED:
+        candidate["score"] += 18
+        candidate["reasons"].insert(0, f"{stars:,} stars: widely enough deployed to matter.")
+    if facts.get("archived"):
+        candidate["score"] -= 40
+        candidate["reasons"].append("Archived: whatever is found here will never be fixed.")
+    stale = _days_since(str(facts.get("pushed_at") or "")[:10])
+    if stale is not None and stale > _STALE_DAYS:
+        candidate["score"] -= 10
+        candidate["reasons"].append(f"No commits for {stale} days.")
+
+
+def _repo_facts(repo: str) -> dict[str, Any]:
+    """How widely deployed, and how alive. One call, and only when feeds are on."""
+    if not sources.enabled():
+        return {}
+    match = _GITHUB.search(repo or "")
+    if not match:
+        return {}
+    url = _REPO_API.format(owner=match.group(1), repo=match.group(2))
+    try:
+        body = sources.fetch(url)
+    except Exception:  # noqa: BLE001 - a missing repository is not an error here
+        logger.info("scout: could not read %s", url, exc_info=True)
+        return {}
+    try:
+        data = json.loads(body or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        "stars": int(data.get("stargazers_count") or 0),
+        "pushed_at": str(data.get("pushed_at") or ""),
+        "archived": bool(data.get("archived")),
+    }
+
+
 def _zero_day_entry(
-    repo: str, name: str | None, score: float, reasons: list[str], *, known: bool
+    repo: str,
+    name: str | None,
+    score: float,
+    reasons: list[str],
+    *,
+    known: bool,
+    history: list[str] | None = None,
 ) -> dict[str, Any]:
     match = _GITHUB.search(repo)
     return {
@@ -347,6 +546,9 @@ def _zero_day_entry(
         "in_lab": known,
         "bounty": False,
         "security_policy": False,
+        "history": history or [],
+        "stars": 0,
+        "archived": False,
         "score": score,
         "reasons": reasons,
     }
@@ -436,6 +638,25 @@ def _age_seconds(stamp: Any) -> float | None:
     return (_now() - when).total_seconds()
 
 
+def _plan_line(testing: dict[str, Any]) -> str:
+    """How the suggestion reads to the person deciding whether to start it."""
+    mode = str(testing.get("mode") or "")
+    every = testing.get("every_hours")
+    how = {
+        "watch": (
+            "watch every commit"
+            if not every or float(every) <= 6
+            else f"watch its commits, checking every {int(float(every))}h"
+        ),
+        "timer": f"re-run every {int(float(every or 24)) // 24} day(s)",
+        "once": "one pass",
+    }.get(mode, mode or "unscheduled")
+    priority = str(testing.get("priority") or "")
+    head = f"{how} — {priority}" if priority else how
+    why = str(testing.get("why") or "")
+    return f"{head}. {why}" if why else head
+
+
 def markdown(state: dict[str, Any]) -> str:
     """The candidate list as a page somebody can read."""
     lines = [
@@ -448,11 +669,13 @@ def markdown(state: dict[str, Any]) -> str:
         "",
     ]
     for candidate in state.get("one_day") or []:
+        classes = ", ".join(candidate.get("classes") or []) or "class unclear"
         lines += [
-            f"### {candidate['cve']} ({candidate.get('severity') or 'unrated'})",
+            f"### {candidate['cve']} — {classes} ({candidate.get('severity') or 'unrated'})",
             "",
             candidate.get("title") or "",
             "",
+            f"- **Run it:** {_plan_line(candidate.get('testing') or {})}",
             f"- Repository: {candidate.get('repo')}",
             f"- Fix commit: `{str(candidate.get('fix') or '')[:12]}`",
             *[f"- {reason}" for reason in candidate.get("reasons") or []],
@@ -466,6 +689,7 @@ def markdown(state: dict[str, Any]) -> str:
             f"### {candidate.get('name')}",
             "",
             f"- {candidate.get('repo')}",
+            f"- **Test it:** {_plan_line(candidate.get('testing') or {})}",
             *[f"- {reason}" for reason in candidate.get("reasons") or []],
             "",
         ]

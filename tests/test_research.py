@@ -14,7 +14,13 @@ from strix.interface.web.research import Store, slug
 from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_harvest import Harvester
 from strix.interface.web.research_pocs import Pocs, classify
-from strix.interface.web.research_scout import Scout
+from strix.interface.web.research_scout import (
+    Scout,
+    _one_day_testing,
+    _weigh_deployment,
+    _worth_hunting,
+    _zero_day_testing,
+)
 
 
 if TYPE_CHECKING:
@@ -417,8 +423,8 @@ def test_it_suggests_what_can_actually_be_hunted(
     state = _scout(tmp_path).refresh()
 
     one_day = state["one_day"]
-    assert [c["cve"] for c in one_day] == ["CVE-2026-1111", "CVE-2026-2222", "CVE-2026-3333"], (
-        "a CVE with no fix commit cannot be hunted, so it is not suggested"
+    assert [c["cve"] for c in one_day] == ["CVE-2026-1111", "CVE-2026-2222"], (
+        "a CVE with no fix commit cannot be hunted, and an XSS is not what this lab is for"
     )
     assert one_day[0]["kev"] is True, "the exploited one comes first"
     assert any("exploited catalogue" in r for r in one_day[0]["reasons"])
@@ -437,10 +443,9 @@ def test_a_codebase_with_several_recent_bugs_is_worth_a_hunt_of_its_own(
         "two recent CVEs beat one when picking where to look for an unknown bug"
     )
     assert "CVE-2026-1111" in " ".join(zero_day[0]["reasons"])
-    assert [c["repo"] for c in zero_day] == [
-        "https://github.com/acme/api",
-        "https://github.com/other/thing",
-    ]
+    assert [c["repo"] for c in zero_day] == ["https://github.com/acme/api"], (
+        "the project whose only recent CVE was an XSS is not suggested either"
+    )
 
 
 def test_a_project_already_in_the_lab_is_offered_too(
@@ -686,3 +691,119 @@ def test_the_register_answers_what_do_we_have_for_this_class(tmp_path: Path) -> 
     assert [e["id"] for e in register.find(status="reproduced")] == ["HHV-2026-0001"]
     assert register.get("CVE-2026-0009")["kind"] == "one_day"  # type: ignore[index]
     assert git(tmp_path / "research", "status", "--porcelain").strip() == ""
+
+
+# -- what is worth testing, how often, and for what --------------------------------
+
+
+def test_only_the_bugs_this_lab_is_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user's rule: server-side, high impact. A list that suggests everything
+    suggests nothing."""
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    state = _scout(tmp_path).refresh()
+
+    classes = {c["cve"]: c["classes"] for c in state["one_day"]}
+    assert classes == {"CVE-2026-1111": ["rce"], "CVE-2026-2222": ["ssrf"]}
+    assert all(
+        any("Server-side" in reason for reason in c["reasons"]) for c in state["one_day"]
+    ), "and it says which class, so the suggestion can be argued with"
+
+
+def test_an_exploited_cve_of_unknown_class_is_still_suggested() -> None:
+    """Being attacked with it is reason enough to find out what it is."""
+    unknown_quiet = {"cve": "CVE-2026-9001", "description": "A flaw exists in the thing."}
+    unknown_exploited = {**unknown_quiet, "kev": 1}
+    an_xss = {"cve": "CVE-2026-9002", "description": "Stored XSS in the admin panel", "kev": 1}
+
+    assert _worth_hunting(unknown_quiet) == ([], False)
+    assert _worth_hunting(unknown_exploited) == ([], True)
+    assert _worth_hunting(an_xss) == ([], False), (
+        "a recognised client-side bug stays out even when it is being exploited"
+    )
+
+
+def test_a_kev_cve_with_high_epss_is_the_one_to_reproduce_now() -> None:
+    urgent = _one_day_testing({"kev": True, "epss": 0.72})
+    exploited = _one_day_testing({"kev": True, "epss": 0.05})
+    ordinary = _one_day_testing({"kev": False, "epss": 0.01})
+
+    assert urgent["priority"] == "now" and "72%" in urgent["why"]
+    assert "reproduce the published exploit" in urgent["why"].lower()
+    assert exploited["priority"] == "soon"
+    assert ordinary["priority"] == "when there is time"
+    assert {urgent["mode"], exploited["mode"], ordinary["mode"]} == {"once"}, (
+        "a published vulnerability is reproduced once; it does not repeat"
+    )
+
+
+def test_it_says_how_often_a_codebase_is_worth_testing() -> None:
+    moving = {"pushed_at": datetime.now(UTC).isoformat()}
+    stale = {"pushed_at": "2020-01-01T00:00:00Z"}
+
+    watched = _zero_day_testing({"in_lab": True, "history": ["CVE-2026-1111"]}, moving)
+    assert watched["mode"] == "watch" and watched["every_hours"] == 6
+    assert "silent security fix" in watched["why"]
+
+    quiet = _zero_day_testing({"in_lab": True, "history": []}, moving)
+    assert quiet["mode"] == "watch" and quiet["every_hours"] == 12
+
+    dormant = _zero_day_testing({"in_lab": True, "history": []}, stale)
+    assert dormant["mode"] == "timer" and dormant["every_hours"] == 24 * 14
+
+    fresh = _zero_day_testing({"in_lab": False, "history": ["CVE-2026-1111"]}, moving)
+    assert fresh["mode"] == "once", "nobody has looked at it yet; one pass decides the rest"
+
+
+def test_a_bug_is_worth_more_where_more_people_run_it() -> None:
+    everywhere = {"repo": "r", "score": 40.0, "reasons": []}
+    niche = {"repo": "r", "score": 40.0, "reasons": []}
+    abandoned = {"repo": "r", "score": 40.0, "reasons": []}
+
+    _weigh_deployment(everywhere, {"stars": 48_000, "pushed_at": datetime.now(UTC).isoformat()})
+    _weigh_deployment(niche, {"stars": 120, "pushed_at": datetime.now(UTC).isoformat()})
+    _weigh_deployment(abandoned, {"stars": 48_000, "archived": True, "pushed_at": "2019-01-01"})
+
+    assert everywhere["score"] > niche["score"]
+    assert "48,000 stars" in everywhere["reasons"][0]
+    assert abandoned["score"] < niche["score"], "nobody ships a fix for an archived project"
+    assert any("never be fixed" in r for r in abandoned["reasons"])
+
+
+def test_the_page_tells_the_operator_what_to_run_and_when(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    # A project already in the lab: the one the scout can suggest watching.
+    scout = _scout(
+        tmp_path,
+        projects=lambda: [{"id": "p1", "name": "api", "repo_url": "https://github.com/acme/api"}],
+    )
+    scout.refresh()
+    page = Store(tmp_path).read("targets/candidates.md")
+
+    assert "## 1-day" in page and "## 0-day" in page
+    assert "**Run it:**" in page and "**Test it:**" in page
+    assert "reproduce the published exploit" in page.lower(), "the KEV one says to reproduce it"
+    assert "rce" in page and "ssrf" in page, "each suggestion names the class of bug"
+    assert "one pass" in page, "and an unhunted codebase gets a single pass, not a schedule"
+
+
+def test_a_class_is_read_from_words_not_from_letters() -> None:
+    """The bug this guards against put a reflected XSS at the top of the list.
+
+    "source" contains rce, "enforce" contains rce, and a path called
+    admin/install.php contains include -- so substring matching read a MantisBT
+    XSS advisory as a local file inclusion chained to code execution.
+    """
+    mantisbt = (
+        "MantisBT is an open source bug tracker. Prior to 2.28.4, six reflected "
+        "cross-site scripting injection points in admin/install.php include an "
+        "unescaped printf output path, so an attacker can force a redirect."
+    )
+    assert classify(mantisbt) == ["xss"]
+    assert _worth_hunting({"description": mantisbt, "kev": 1}) == ([], False)
+    assert classify("The JDBC registry does not enforce the resource owner") == []
+    assert classify("Remote Code Execution (RCE) in the template engine") == ["rce"]
+    assert classify("Deserialization of untrusted data in the plug") == ["deserialization"], (
+        "a stem still matches the word it is the stem of"
+    )

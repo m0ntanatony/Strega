@@ -1862,6 +1862,13 @@ export type TargetCandidate = {
   kind: "one_day" | "zero_day";
   score: number;
   reasons: string[];
+  /** What class of bug, as the lab reads the advisory. Server-side only. */
+  classes?: string[];
+  /** How the lab suggests running this one, and how often. */
+  testing?: { mode: "once" | "timer" | "watch"; every_hours?: number; priority?: string; why: string };
+  stars?: number;
+  archived?: boolean;
+  history?: string[];
   // 1-day
   cve?: string;
   title?: string;
