@@ -49,6 +49,7 @@ from strix.interface.viewer.transcript import (
 )
 from strix.interface.web import (
     analytics,
+    chat,
     extensions,
     feeds,
     goals,
@@ -180,6 +181,10 @@ class WebState:
         self.goals = goals.GoalKeeper(data_dir, jobs)
         # The exploit feed: the only part of the UI that reaches the network.
         self.feeds = feeds.FeedService(data_dir)
+        # Home as a conversation: the planner proposes, the operator approves.
+        self.chat = chat.ChatService(
+            data_dir, jobs, runs_dir=self.runs_dir, recent=self._recent_runs
+        )
 
     # -- run helpers -----------------------------------------------------------
 
@@ -332,6 +337,10 @@ class WebState:
         # operator most likely wants to reopen.
         payload["recent"] = self.runs_payload()["runs"][: analytics.RECENT_RUNS]
         return payload
+
+    def _recent_runs(self) -> list[dict[str, Any]]:
+        """What the chat planner may know: this instance's own recent work."""
+        return list(self.runs_payload().get("runs") or [])
 
     def runs_payload(self) -> dict[str, Any]:
         runs = []
@@ -624,7 +633,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
 
         # -- GET -------------------------------------------------------------------
 
-        def _get_api(self, path: str, query: dict[str, list[str]]) -> None:  # noqa: PLR0912
+        def _get_api(self, path: str, query: dict[str, list[str]]) -> None:  # noqa: PLR0912, PLR0915 - a route table
             if path == "/api/web/session":
                 authed = self._authenticated()
                 self._send_json(
@@ -643,6 +652,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"verified": True, "email": None})
             elif path == "/api/runs":
                 self._send_json(HTTPStatus.OK, state.runs_payload())
+            elif path in {"/api/chat", "/api/chat/threads"}:
+                self._chat_get(path, query.get("thread", [""])[0])
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
             elif path == "/api/dashboard":
@@ -903,6 +914,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
                           "/api/goals/waive"}:  # fmt: skip
                 self._goal_action(path.rsplit("/", 1)[1], body)
+            elif path in {"/api/chat/send", "/api/chat/new", "/api/chat/action",
+                          "/api/chat/delete"}:  # fmt: skip
+                self._chat_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
             elif path.startswith("/api/lab/"):
@@ -1008,6 +1022,44 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     result = state.goals.pause(run)
                 else:
                     result = state.goals.waive(run, str(body.get("goal") or ""))
+            except LaunchError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+
+        def _chat_get(self, path: str, thread_id: str) -> None:
+            """Home chat: the thread list, or one conversation in full."""
+            if path.endswith("/threads"):
+                self._send_json(HTTPStatus.OK, {"threads": state.chat.threads()})
+                return
+            try:
+                thread = state.chat.thread(thread_id)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, thread)
+
+        def _chat_action(self, action: str, body: dict[str, Any]) -> None:
+            """Home chat: open a thread, say something, or answer a card."""
+            try:
+                if action == "new":
+                    result = state.chat.create()
+                elif action == "send":
+                    result = state.chat.send(
+                        str(body.get("thread") or ""), body.get("message")
+                    )
+                elif action == "action":
+                    result = state.chat.act(
+                        str(body.get("thread") or ""),
+                        str(body.get("card") or ""),
+                        str(body.get("action") or ""),
+                    )
+                else:
+                    state.chat.delete(str(body.get("thread") or ""))
+                    result = {"ok": True}
             except LaunchError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return

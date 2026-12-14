@@ -637,6 +637,92 @@ export async function renameScan(run: string, title: string): Promise<ActionResu
   return toResult(await postJson("/api/scans/rename", { run, title }), "rename_failed");
 }
 
+// -- Home chat (the planner proposes, the operator approves) ---------------------
+
+export interface ChatCardField {
+  label: string;
+  value: string;
+  /** Rendered as a block rather than one line — briefs and goal lists. */
+  long?: boolean;
+}
+
+export interface ChatCardAction {
+  id: string;
+  label: string;
+  primary?: boolean;
+}
+
+export interface ChatCard {
+  id: string;
+  kind: string;
+  status: "pending" | "done" | "skipped";
+  title: string;
+  fields: ChatCardField[];
+  actions: ChatCardAction[];
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  at: string;
+  cards?: ChatCard[];
+  /** Set when the message was handed to a live scan's root agent instead. */
+  steered?: string;
+  run?: string;
+  error?: boolean;
+}
+
+export interface ChatThread {
+  id: string;
+  title: string;
+  created: string;
+  updated: string;
+  /** The scan this conversation launched and now drives, if any. */
+  run: string | null;
+  messages: ChatMessage[];
+}
+
+export interface ChatThreadSummary {
+  id: string;
+  title: string;
+  updated: string;
+  run: string | null;
+  messages: number;
+}
+
+async function chatPost(action: string, body: Record<string, unknown>): Promise<ChatThread> {
+  const reply = await postJson("/api/chat/" + action, body);
+  if (!reply.ok) throw new Error(String(reply.data?.error ?? "That didn't go through."));
+  return reply.data as unknown as ChatThread;
+}
+
+export async function fetchChatThreads(): Promise<ChatThreadSummary[]> {
+  const data = (await getJson("/api/chat/threads")) as { threads?: ChatThreadSummary[] };
+  return Array.isArray(data?.threads) ? data.threads : [];
+}
+
+export async function fetchChatThread(id: string): Promise<ChatThread> {
+  return (await getJson("/api/chat?thread=" + encodeURIComponent(id))) as ChatThread;
+}
+
+export async function newChatThread(): Promise<ChatThread> {
+  return chatPost("new", {});
+}
+
+export async function chatSend(thread: string, message: string): Promise<ChatThread> {
+  return chatPost("send", { thread, message });
+}
+
+/** Press a button on a card in the thread — this is what starts a scan. */
+export async function chatAction(
+  thread: string,
+  card: string,
+  action: string
+): Promise<ChatThread> {
+  return chatPost("action", { thread, card, action });
+}
+
 // -- Goals (what the scan must reach before it may stop) ------------------------
 
 type GoalsReply = { ok: true; goals: GoalStatus | null } | { ok: false; error: string };

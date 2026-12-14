@@ -138,6 +138,31 @@ minutes.
 Goals are a web-UI loop: the engine only ever sees them as instructions and
 steering messages.
 
+## Home: say what you want tested
+
+**Home** is a conversation. Describe the job in your own words -- the product,
+the host, what you're worried about -- and a planner turns it into a concrete
+scan: the target, the scan mode, a brief written for the agent, and the goals
+that will stop it finishing early.
+
+**Nothing starts by typing.** The proposal arrives as a card with a *Start
+scan* button on it and sits there until you press it. A scan reaches a real
+host and costs real money, so the planner proposes and you decide.
+
+The planner will not invent a target. Say "strapi testing" and it asks which
+host runs Strapi, because guessing one means scanning a stranger's machine.
+Give it a host and the brief it writes is specific to what you named -- the
+admin surface, the auth model, the places that product tends to be weak.
+
+Once a conversation has launched a scan, **it is that scan**: anything else you
+type goes to the running root agent through the same control channel the
+Agents tab uses, so the box you used to describe the job is the one you use to
+redirect it mid-run. If the scan has finished, the conversation quietly goes
+back to planning and can propose the next one.
+
+Conversations are kept in the data folder and listed newest first, so they
+survive restarts.
+
 ## Dashboard
 
 The first thing you see: a security score, open issues, issues found, fix rate
