@@ -54,6 +54,7 @@ from strix.interface.web import (
     goals,
     issues,
     lab_routes,
+    sandbox,
     settings_store,
     stops,
 )
@@ -180,6 +181,8 @@ class WebState:
         self.goals = goals.GoalKeeper(data_dir, jobs)
         # The exploit feed: the only part of the UI that reaches the network.
         self.feeds = feeds.FeedService(data_dir)
+        # Shells opened into running scans' sandboxes, one set per run.
+        self.shells = sandbox.Shells()
 
     # -- run helpers -----------------------------------------------------------
 
@@ -539,6 +542,23 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
+        def _send_stream(self, chunks: Any, content_type: str, filename: str) -> None:
+            """Send without buffering: a workspace can be larger than memory."""
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header(
+                "Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}"
+            )
+            self.end_headers()
+            try:
+                for chunk in chunks:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def _read_body(self, limit: int = _MAX_BODY_BYTES) -> dict[str, Any] | None:
             length = int(self.headers.get("Content-Length") or 0)
             if length > limit:
@@ -685,17 +705,23 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/run", "/api/vulnerabilities", "/api/report", "/api/transcript",
                           "/api/approvals", "/api/agents", "/api/report/download",
                           "/api/traffic", "/api/traffic/item", "/api/traffic/raw",
-                          "/api/evidence"}:  # fmt: skip
+                          "/api/evidence", "/api/files", "/api/files/content",
+                          "/api/files/download", "/api/terminal",
+                          "/api/terminal/read"}:  # fmt: skip
                 self._get_run_scoped(path, query)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
 
-        def _get_run_scoped(self, path: str, query: dict[str, list[str]]) -> None:
+        def _get_run_scoped(  # noqa: PLR0912 - a route table
+            self, path: str, query: dict[str, list[str]]
+        ) -> None:
             run_dir = state.resolve_run(self._query_run(query))
             if run_dir is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
                 return
-            if path == "/api/run":
+            if path.startswith(("/api/files", "/api/terminal")):
+                self._workspace_get(path, run_dir.name, query)
+            elif path == "/api/run":
                 self._send_json(HTTPStatus.OK, state.summary_payload(run_dir))
             elif path == "/api/vulnerabilities":
                 # Operator edits live outside the scan's own file; merged in.
@@ -903,6 +929,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
                           "/api/goals/waive"}:  # fmt: skip
                 self._goal_action(path.rsplit("/", 1)[1], body)
+            elif path in {"/api/terminal/open", "/api/terminal/input", "/api/terminal/close"}:
+                self._terminal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
             elif path.startswith("/api/lab/"):
@@ -987,6 +1015,54 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid parameters"})
                 return
             self._send_json(HTTPStatus.OK, result)
+
+        def _workspace_get(self, path: str, run: str, query: dict[str, list[str]]) -> None:
+            """Files and shells for one run, inside that run's own sandbox."""
+            wanted = (query.get("path") or [sandbox.WORKSPACE])[0]
+            try:
+                if path == "/api/files":
+                    self._send_json(HTTPStatus.OK, sandbox.list_files(run, wanted))
+                elif path == "/api/files/content":
+                    self._send_json(HTTPStatus.OK, sandbox.read_file(run, wanted))
+                elif path == "/api/files/download":
+                    self._send_stream(
+                        sandbox.archive(run), "application/gzip", f"{run}-workspace.tar.gz"
+                    )
+                elif path == "/api/terminal":
+                    self._send_json(HTTPStatus.OK, {"shells": state.shells.listing(run)})
+                else:
+                    since = (query.get("since") or ["0"])[0]
+                    shell = state.shells.get(run, (query.get("shell") or [""])[0])
+                    self._send_json(
+                        HTTPStatus.OK, shell.read(int(since) if since.isdigit() else 0)
+                    )
+            except sandbox.SandboxUnavailableError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _terminal_action(self, action: str, body: dict[str, Any]) -> None:
+            """Open a shell, type into it, or close it."""
+            run = str(body.get("run") or "")
+            if not valid_run_name(run) or state.resolve_run(run) is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
+                return
+            try:
+                if action == "open":
+                    self._send_json(HTTPStatus.OK, state.shells.open(run))
+                    return
+                shell_id = str(body.get("shell") or "")
+                if action == "close":
+                    state.shells.close(run, shell_id)
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+                shell = state.shells.get(run, shell_id)
+                shell.write(str(body.get("data") or ""))
+                self._send_json(HTTPStatus.OK, {"ok": True})
+            except sandbox.SandboxUnavailableError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            except OSError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
 
         def _goal_action(self, action: str, body: dict[str, Any]) -> None:
             """Set, pause, continue or waive the goals of one run."""

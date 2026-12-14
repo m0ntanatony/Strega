@@ -589,6 +589,9 @@ class JobManager:
         env.update(extra_env or {})
         if run_name_env:
             env["STRIX_RUN_NAME"] = run_name_env
+            # Labels the scan's sandbox container, which is the only way the
+            # Files and Terminal tabs ever locate it (see ``sandbox``).
+            env["STRIX_RUN_ID"] = run_name_env
         # Never leak the web password into scan processes (and their sandbox).
         for key in ("STRIX_WEB_PASSWORD", "STRIX_WEB_PASSWORD_HASH"):
             env.pop(key, None)

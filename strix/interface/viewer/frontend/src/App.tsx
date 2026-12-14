@@ -78,6 +78,8 @@ const SettingsView = lazy(() => import("@/components/web/SettingsView"));
 const LabView = lazy(() => import("@/components/lab/LabView"));
 const DashboardView = lazy(() => import("@/components/web/DashboardView"));
 const TrafficView = lazy(() => import("@/components/web/TrafficView"));
+const FilesView = lazy(() => import("@/components/web/FilesView"));
+const TerminalView = lazy(() => import("@/components/web/TerminalView"));
 
 function ViewLoading() {
   return <p className="py-10 text-center text-sm text-[#666]">Loading…</p>;
@@ -99,7 +101,10 @@ export type View =
   | "log"
   | "dashboard"
   // Web UI: the scan's recorded HTTP traffic.
-  | "traffic";
+  | "traffic"
+  // Run-scoped, and only ever the open run: its sandbox workspace and a shell.
+  | "files"
+  | "terminal";
 
 /** Views that do not render the active run's data. */
 const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "lab", "log", "dashboard"]);
@@ -126,7 +131,7 @@ function settled(raw: Record<string, unknown>, finished: boolean): boolean {
 
 const VIEWS: ReadonlySet<string> = new Set<View>([
   "overview", "issues", "agents", "activity", "history", "email", "feedback", "launch", "settings", "lab", "log",
-  "traffic", "dashboard",
+  "traffic", "dashboard", "files", "terminal",
 ]);
 
 /** Where the web UI's address bar says to be, so a reload lands back there. */
@@ -819,6 +824,14 @@ export default function App() {
               <div key={web ? `${view}:${selectedId ?? ""}` : "upstream"} className={web ? "animate-view-in" : "contents"}>
               {view === "log" && web && shownRunName ? (
                 <ScanLogView run={shownRunName} embedded />
+              ) : view === "files" && web && shownRunName ? (
+                <Suspense fallback={<p className="py-10 text-center text-sm text-[#666]">Loading…</p>}>
+                  <FilesView run={shownRunName} />
+                </Suspense>
+              ) : view === "terminal" && web && shownRunName ? (
+                <Suspense fallback={<p className="py-10 text-center text-sm text-[#666]">Loading…</p>}>
+                  <TerminalView run={shownRunName} />
+                </Suspense>
               ) : view === "traffic" && web && shownRunName ? (
                 <Suspense fallback={<p className="py-10 text-center text-sm text-[#666]">Loading…</p>}>
                   <TrafficView
@@ -1583,6 +1596,8 @@ function WorkspaceTabs({
         { id: "overview", label: "Overview" },
         { id: "issues", label: "Issues", count: issues },
         { id: "traffic", label: "Traffic" },
+        { id: "files", label: "Files" },
+        { id: "terminal", label: "Terminal" },
         ...(hasLog ? [{ id: "log" as View, label: "Log" }] : []),
       ];
   const active: View = view === "agents" ? "activity" : view;

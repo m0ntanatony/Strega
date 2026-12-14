@@ -637,6 +637,91 @@ export async function renameScan(run: string, title: string): Promise<ActionResu
   return toResult(await postJson("/api/scans/rename", { run, title }), "rename_failed");
 }
 
+// -- Workspace files and shells, inside the run's own sandbox --------------------
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+}
+
+export interface FileListing {
+  path: string;
+  parent: string | null;
+  entries: FileEntry[];
+}
+
+export interface FileContent {
+  path: string;
+  text: string;
+  binary: boolean;
+  truncated: boolean;
+}
+
+export interface ShellInfo {
+  id: string;
+  alive: boolean;
+}
+
+export interface ShellChunk {
+  id: string;
+  data: string;
+  /** Byte offset to ask from next time. */
+  offset: number;
+  alive: boolean;
+}
+
+async function sandboxGet(path: string): Promise<Record<string, unknown>> {
+  const res = await fetch(path, { cache: "no-store" });
+  noteUnauthorized(res);
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) throw new Error(String(data?.error ?? `responded ${res.status}`));
+  return data;
+}
+
+async function sandboxPost(path: string, body: Record<string, unknown>) {
+  const reply = await postJson(path, body);
+  if (!reply.ok) throw new Error(String(reply.data?.error ?? "that did not go through"));
+  return reply.data;
+}
+
+export async function fetchFiles(run: string, path: string): Promise<FileListing> {
+  return (await sandboxGet(
+    `/api/files?run=${encodeURIComponent(run)}&path=${encodeURIComponent(path)}`
+  )) as unknown as FileListing;
+}
+
+export async function fetchFileContent(run: string, path: string): Promise<FileContent> {
+  return (await sandboxGet(
+    `/api/files/content?run=${encodeURIComponent(run)}&path=${encodeURIComponent(path)}`
+  )) as unknown as FileContent;
+}
+
+export async function fetchShells(run: string): Promise<ShellInfo[]> {
+  const data = await sandboxGet(`/api/terminal?run=${encodeURIComponent(run)}`);
+  return Array.isArray(data.shells) ? (data.shells as ShellInfo[]) : [];
+}
+
+export async function readShell(run: string, shell: string, since: number): Promise<ShellChunk> {
+  return (await sandboxGet(
+    `/api/terminal/read?run=${encodeURIComponent(run)}&shell=${encodeURIComponent(shell)}&since=${since}`
+  )) as unknown as ShellChunk;
+}
+
+export async function openShell(run: string): Promise<{ id: string }> {
+  return (await sandboxPost("/api/terminal/open", { run })) as unknown as { id: string };
+}
+
+export async function writeShell(run: string, shell: string, data: string): Promise<void> {
+  await sandboxPost("/api/terminal/input", { run, shell, data });
+}
+
+export async function closeShell(run: string, shell: string): Promise<void> {
+  await sandboxPost("/api/terminal/close", { run, shell });
+}
+
 // -- Goals (what the scan must reach before it may stop) ------------------------
 
 type GoalsReply = { ok: true; goals: GoalStatus | null } | { ok: false; error: string };

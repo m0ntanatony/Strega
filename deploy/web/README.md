@@ -138,6 +138,32 @@ minutes.
 Goals are a web-UI loop: the engine only ever sees them as instructions and
 steering messages.
 
+## Files and Terminal: inside the scan you are looking at
+
+Two tabs on a running scan, both scoped to **that scan and nothing else**:
+
+- **Files** -- the agents' workspace, as it is right now. Click through it,
+  read any text file, and *Download all* pulls the whole thing as a tar.gz.
+- **Terminal** -- a shell in the same sandbox container the agents work in,
+  starting in `/workspace`. Up to four at once.
+
+Both reach the run's container by its `strix-run-id` label, which the web UI
+sets when it starts the scan, so they exist exactly as long as the scan does.
+When the container is gone the tabs say so rather than showing a stale copy.
+There is no browsing of the host and no way to reach another run's container;
+paths are confined to `/workspace` and commands are always argument lists, so
+a filename can never turn into a command.
+
+The terminal is a shell, not a terminal emulator: Ctrl-C and Ctrl-D work and
+colour renders, but a full-screen program such as `vim` or `top` will not draw
+properly. Use it for the things you would actually type -- `curl`, `cat`,
+`grep`, re-running a payload by hand.
+
+**Worth knowing before you open it:** anyone who can log into this web UI can
+run commands in a scan's sandbox. That is the same trust boundary as the rest
+of the UI, and the blast radius is the container rather than the host, but it
+is a real shell. The password is the only thing in front of it.
+
 ## Dashboard
 
 The first thing you see: a security score, open issues, issues found, fix rate
