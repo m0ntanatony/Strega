@@ -50,13 +50,16 @@ STAGES = ("queued", "cloning", "deploying", "launching", "running")
 
 AUTO_INSTRUCTION = (
     "This hunt was started from the CVE tracker and runs unattended: nobody will answer "
-    "questions. The goal is a working, reproducible proof-of-concept. Reproduce the "
-    "vulnerability against the VULNERABLE build, write the exploit as a script that "
-    "can be run again, record the exact request and response that prove impact, then "
-    "run the same exploit against the PATCHED build and report whether the fix holds. "
-    "If the application could not be deployed, build the proof from the source: a "
-    "minimal harness or unit test that triggers the bug at the vulnerable commit and "
-    "not at the fix."
+    "questions. The goal is an exploit anyone could run against their own vulnerable "
+    "installation, not a transcript of what you did here. Reproduce the vulnerability "
+    "against the VULNERABLE build, then write it up as a script that takes the target as "
+    "an argument and carries nothing of this lab in it, record the exact request and "
+    "response that prove impact, and run the same exploit against the PATCHED build to "
+    "report whether the fix holds. Finish with the affected versions it works on and the "
+    "conditions the target has to meet. If the application could not be deployed, build "
+    "the proof from the source instead: a harness or unit test that triggers the bug at "
+    "the vulnerable commit and not at the fix, runnable against any checkout of those "
+    "versions."
 )
 
 

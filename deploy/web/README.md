@@ -247,6 +247,13 @@ Whatever it settles on is written into the hunt's notes and into the agents'
 instructions, which also tell them to check that the vulnerable build really
 is before trusting a proof-of-concept.
 
+Every lab run -- 1-day, 0-day and commit review alike -- is asked for the same
+deliverable: each vulnerability reported comes with one runnable exploit that
+takes the target as an argument and carries nothing of the lab in it, states
+the versions it covers and what the target has to look like, says for itself
+whether it worked, and proves impact without breaking anything. An exploit
+that only works against the lab instance has to be reported as exactly that.
+
 ### The local database
 
 `<data>/.web/cves/cves.db` is a full copy of NVD, built from NVD's **bulk JSON

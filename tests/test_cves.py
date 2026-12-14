@@ -731,7 +731,11 @@ def test_one_click_goes_from_nothing_to_agents_running(tmp_path: Path) -> None:
     assert body["advisory"]["id"] == "GHSA-jfh8-c2jp-5v3q"
     assert "CVE-2021-44228" in body["advisory"]["aliases"]
     assert body["advisory"]["cwes"] == ["CWE-502"]
-    assert "proof-of-concept" in body["instruction"]
+    assert "runs unattended" in body["instruction"]
+    # What comes back has to be an exploit someone else could run.
+    assert "takes the target as an argument" in body["instruction"]
+    assert "carries nothing of this lab in it" in body["instruction"]
+    assert "affected versions it works on" in body["instruction"]
 
 
 def test_a_working_deployment_is_reused_not_rebuilt(tmp_path: Path) -> None:

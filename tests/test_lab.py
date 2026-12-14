@@ -17,7 +17,7 @@ import yaml
 from strix.interface.web import lab_advisory
 from strix.interface.web.auth import WebAuth
 from strix.interface.web.jobs import JobManager
-from strix.interface.web.lab import Lab
+from strix.interface.web.lab import _DELIVERABLE, _RULES, Lab
 from strix.interface.web.lab_autodeploy import check_compose, parse_reply
 from strix.interface.web.lab_deploy import (
     DeployRefusedError,
@@ -474,6 +474,10 @@ def test_one_day_deploys_both_versions_then_starts_the_scan(
     assert "--skills=research/one_day" in argv and "--scope-mode=full" in argv
     instruction = next(a for a in argv if a.startswith("--instruction="))
     assert "GHSA-abcd-efgh-ijkm" in instruction and "+v2 checks paths" in instruction
+    # Every finding has to come back as an exploit anyone can run, not a story.
+    assert "takes the target as an argument" in instruction
+    assert "hardcodes nothing from this lab" in instruction
+    assert "which versions it covers" in instruction
     # Both versions went up through the sanitized file, nothing was published,
     # and compose never saw the server's own secrets.
     ups = [c for c in docker.calls if "up" in c]
@@ -1003,3 +1007,13 @@ def test_metadata_only_commits_are_not_fixes(tmp_path: Path) -> None:
     assert projects.fixes_code(pid, release) is False
     assert projects.fixes_code(pid, projects.resolve(pid, f"{release}~2")) is True
     assert set(projects.changed_files(pid, release)) == {"pom.xml", "CHANGELOG.md"}
+
+
+def test_every_kind_of_lab_run_asks_for_a_runnable_exploit() -> None:
+    """0-day and commit review report findings too, and the rule is the same."""
+    assert "working exploit, not a description of one" in _DELIVERABLE
+    assert "Run it twice from a clean state" in _DELIVERABLE
+    # It says what to do when the exploit is not universal, rather than leaving
+    # the agent to quietly report a lab-only one as finished.
+    assert "only works against this lab instance is not finished" in _DELIVERABLE
+    assert _RULES != _DELIVERABLE

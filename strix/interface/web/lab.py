@@ -54,6 +54,20 @@ _RULES = (
     "answering, give it about five minutes (the app may be restarting); if it is still down, "
     "write that down and finish the scan with what you have. Never keep polling a dead target."
 )
+_DELIVERABLE = (
+    "What a finding looks like when you report it: every vulnerability you report ships with a "
+    "working exploit, not a description of one. One script per finding, which takes the target "
+    "as an argument -- URL, or host and port, plus whatever credentials the attack needs -- and "
+    "hardcodes nothing from this lab: no lab hostname, no port, no path that only exists here. "
+    "It has to work against any installation of the affected software, so say which versions it "
+    "covers and what it needs to be true of the target (configuration, privileges, platform, "
+    "reachable endpoints), and handle the variation you cannot see: a different base path, a "
+    "proxy in front, a different port. It checks for itself whether it worked and prints a plain "
+    "yes or no with the evidence, and it proves impact without destroying anything or leaving "
+    "the target broken. Run it twice from a clean state before you report it, and give the exact "
+    "command line to run it. A finding whose exploit only works against this lab instance is not "
+    "finished: say so plainly instead of passing it off as a working one."
+)
 # A reused deployment was checked when it came up; this re-check is short.
 _PREPARE_PROBE_SECONDS = 60
 
@@ -176,6 +190,8 @@ class Lab:
             "the code it touches where that decides exploitability.",
             "",
             _RULES,
+            "",
+            _DELIVERABLE,
         ]
         title = f"watch · {project['name']} · {base[:7]}..{head[:7]}"
         body = {**body, "scope_mode": "diff", "diff_base": base}
@@ -478,7 +494,7 @@ class Lab:
         ]
         if extra.strip():
             lines += ["", "Operator notes:", _clip(extra, 3000)]
-        lines += ["", _RULES, "", "The fix:", "```diff", patch, "```"]
+        lines += ["", _RULES, "", _DELIVERABLE, "", "The fix:", "```diff", patch, "```"]
         return "\n".join(lines)
 
     def zero_day_instruction(
@@ -497,7 +513,7 @@ class Lab:
         ]
         if focus.strip():
             lines += ["", "Focus areas from the operator:", _clip(focus, 4000)]
-        lines += ["", _RULES]
+        lines += ["", _RULES, "", _DELIVERABLE]
         return "\n".join(lines)
 
 
