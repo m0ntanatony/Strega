@@ -379,6 +379,52 @@ CVE. The dashboard's globe works the same way.
 
   Scans keep running here and reach the app at the same private URL.
 
+### Hunting 0-days
+
+A 0-day hunt is the **0-day** tab of a project. It aims at the **latest
+release tag** by default, not the default branch: what users run is a release,
+and a branch moves under you.
+
+- **Run it in phases** (on by default) splits the hunt the way a team would: a
+  cheap run maps the attack surface and records what it found, then one run per
+  area reviews that area in parallel and proves what it finds, then the exploits
+  are re-run. One agent told to find unknown bugs in a large project has to map,
+  choose, review and prove inside one budget, and usually spends it all on the
+  first thing it sees. The campaign belongs to the server: closing the tab does
+  not stop it, a restart picks it up again, and **Stop** stops it and its runs.
+  `STRIX_WEB_LAB_PARALLEL` sets how many areas are reviewed at once (default 3).
+- **The static pass is the lab's job, not the hunt's.** Before a hunt starts,
+  the server runs opengrep and gitleaks over that commit in the sandbox image,
+  caches the result per commit, puts a digest in the instruction and leaves the
+  full output in `.strix-lab/static-baseline.json` in the checkout. Deterministic
+  work does not belong in a model's budget, and two hunts over one commit now
+  start from the same leads.
+- **What the lab remembers.** When a hunt ends, what it reviewed (the agents'
+  coverage ledger) and what it reported is kept with the project, and the next
+  hunt is told: these surfaces were closed, these leads were left unfinished
+  (start here), these findings are already filed, and this is what changed in
+  the code since. Without it every hunt re-maps the same routes and can report
+  the same bug twice. Lab → project → 0-day → **What the lab knows** shows it,
+  and can forget it.
+- **Known issues are named up front.** The project's own published advisories
+  (GitHub's per-repository advisory list) go into every hunt's instruction, so
+  a bug that upstream fixed years ago is not written up as new.
+- **Findings are checked by another run.** When a hunt reports something, the
+  lab starts a separate run, with no history of the first, that re-runs each
+  exploit against the same instance *before* it is torn down and says which ones
+  reproduce. The agent that wrote an exploit is the worst judge of whether it
+  runs. Turn it off per project with **Check findings in a separate run**.
+- **Blind bugs have somewhere to call.** A listener runs on the project's lab
+  network at `oob.<project>.lab` (ports 80 and 8080, read back from 9001).
+  Nothing else on that network reaches the internet, so a hit with the agent's
+  token in it can only have come from the target. Optionally the app's own
+  resolver can be pointed at it (**Let the app resolve names through the lab
+  listener**) so DNS-only callbacks are recorded too; it forwards every other
+  name to Docker's resolver.
+- **Test accounts** (project → Setup) are handed to every hunt. Cross-tenant and
+  authorization bugs need a victim with something to steal, and an agent that
+  has to invent that spends the budget on registration flows.
+
 ## Troubleshooting
 
 - **Panel logs:** `docker logs -f strix-web`.

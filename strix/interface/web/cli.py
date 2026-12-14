@@ -132,6 +132,8 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.cves.start()
     # Hunts outlive the page that started them, and the server too.
     state.hunts.resume()
+    # ... as do phased 0-day campaigns in the research lab.
+    state.campaigns.resume()
     # Version checks (Settings -> Version) and the optional install-when-idle.
     state.versions.on_tick = state.updater.maybe_auto
     state.versions.start()

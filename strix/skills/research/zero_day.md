@@ -32,8 +32,12 @@ Build a short inventory in your notes before testing:
 
 ## 2. Static triage
 
-- Run the source-aware SAST baseline (opengrep, ast-grep, secrets, dependency
-  scan) and keep the outputs. Treat results as leads, not findings.
+- The lab usually ran the static pass for you before the run started:
+  `.strix-lab/static-baseline.json` in the checkout holds the opengrep and
+  gitleaks output, and the instruction lists the rules that fired. Read that
+  instead of running those tools again. If it is missing, run the
+  source-aware SAST baseline yourself and keep the outputs.
+- Treat every rule hit as a lead, not a finding.
 - For dependencies, a known CVE only matters if the vulnerable function is
   reachable from this project's code with attacker input; check before you
   spend time on it.
@@ -56,16 +60,28 @@ privileged fields, state machines that can be driven out of order.
 ## 4. Prove it on the instance
 
 - Create the accounts you need (an attacker and a victim, different roles or
-  tenants) through the app itself.
+  tenants) through the app itself -- unless the instruction lists test
+  accounts the operator already set up, in which case use those. Record any
+  account you create in the report, so the next run can reuse it.
 - Reproduce each candidate end to end against the lab URL. Keep exact
-  requests and responses. For blind bugs, use a listener inside your sandbox.
+  requests and responses.
+- **Blind bugs**: the lab runs an out-of-band listener on the same network,
+  named in your instruction (`oob.<project>.lab`). Point the payload at
+  `http://oob.<project>.lab/<your-token>` and read your own callbacks back
+  from `http://oob.<project>.lab:9001/`. Nothing else on this network reaches
+  the internet, so a hit with your token in it can only have come from the
+  target: quote the line. DNS callbacks are recorded too when the operator
+  has pointed the app's resolver there.
 - If the instance cannot exercise the path (feature disabled by default),
   enable it through the app's own configuration and say so in the report.
 
 ## 5. Avoid known issues
 
-Before reporting, check the project's published advisories (GitHub Security
-Advisories, OSV), SECURITY.md, changelog and recent commits for the same bug.
+Your instruction lists the advisories this project has already published, and
+what earlier hunts in this lab already reviewed and reported. Read both before
+you write anything up: re-reporting a fixed CVE, or a finding this lab has
+already filed, makes the run worthless. Beyond that list, check SECURITY.md,
+the changelog and recent commits for the same bug.
 A bug that is already fixed upstream after this commit is a 1-day, not a
 0-day: say so.
 
@@ -81,4 +97,18 @@ A bug that is already fixed upstream after this commit is a 1-day, not a
 - Version tested (the commit in the lab), and whether the default
   configuration is affected.
 - A minimal fix at the right enforcement point.
-- No theoretical findings: an unproven lead goes in your notes.
+- No theoretical findings: an unproven lead goes in your notes -- and in a
+  coverage entry with outcome `needs_follow_up`, which is how the next hunt in
+  this lab knows to pick it up.
+- Record coverage as you go, for every surface you assess, including the ones
+  where you find nothing. That ledger is what tells the operator (and the next
+  run) what was actually looked at; a run with findings and no coverage cannot
+  be told from a lucky one.
+
+## Another run may be checking your work
+
+When a hunt reports findings, the lab starts a separate run that re-runs each
+exploit against the same instance before it is torn down. Write the exploit so
+that this works: exact command, no state left behind from your session, no
+hard-coded token that only exists in your context. An exploit that only ran
+once, in your hands, does not survive that check.

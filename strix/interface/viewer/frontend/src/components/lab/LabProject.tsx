@@ -21,6 +21,13 @@ import {
 } from "lucide-react";
 import {
   checkLabWatch,
+  clearLabOob,
+  fetchLabCampaigns,
+  fetchLabMemory,
+  fetchLabOob,
+  forgetLabMemory,
+  startLabCampaign,
+  stopLabCampaign,
   deployLab,
   fetchLabCompose,
   fetchLabHosts,
@@ -37,6 +44,9 @@ import {
   teardownLab,
   updateLabProject,
   type LabAdvisory,
+  type LabCampaign,
+  type LabMemory,
+  type LabOob,
   type LabComposeCandidate,
   type LabDeployMode,
   type LabDeployment,
@@ -260,6 +270,9 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
     setMode(project.deploy.mode);
   }, [recipeStamp]);
   const [autoTeardown, setAutoTeardown] = useState(project.deploy.auto_teardown !== false);
+  const [verify, setVerify] = useState(project.deploy.verify_findings !== false);
+  const [oobDns, setOobDns] = useState(project.deploy.oob_dns === true);
+  const [fixtures, setFixtures] = useState(project.deploy.fixtures ?? "");
   const [host, setHost] = useState(project.deploy.host ?? "");
   const [hosts, setHosts] = useState<LabHost[]>([]);
   useEffect(() => {
@@ -314,6 +327,9 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
         image: image || null,
         env,
         auto_teardown: autoTeardown,
+        verify_findings: verify,
+        oob_dns: oobDns,
+        fixtures,
         host: host || null,
         ...(mode === "auto" && project.deploy.recipe && recipeText !== project.deploy.recipe.compose
           ? { recipe: { ...project.deploy.recipe, compose: recipeText, edited: true, verified: false } }
@@ -493,6 +509,39 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
                 placeholder={"ADMIN_PASSWORD=lab-admin\nSIGNUP_ENABLED=true"}
               />
             </Field>
+            <Field
+              label="Test accounts and data"
+              hint="Given to every hunt. Two tenants and a victim are what authorization bugs need; the agents make their own if this is empty."
+            >
+              <textarea
+                value={fixtures}
+                onChange={(e) => setFixtures(e.target.value)}
+                rows={3}
+                className={cn(inputClass, "font-mono text-[12px]")}
+                placeholder={"attacker@lab.test / lab-pass (org A, member)\nvictim@lab.test / lab-pass (org B, owner; has a private project 'secret')\nadmin@lab.test / lab-admin"}
+              />
+            </Field>
+            <label className="flex items-start gap-2 text-sm text-[#ccc]">
+              <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} className="mt-1" />
+              <span>
+                Check findings in a separate run before teardown
+                <span className="block text-[12px] text-[#666]">
+                  Re-runs each exploit against the same instance with a fresh agent, and says which ones reproduce. The
+                  agent that wrote an exploit is the worst judge of whether it runs.
+                </span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 text-sm text-[#ccc]">
+              <input type="checkbox" checked={oobDns} onChange={(e) => setOobDns(e.target.checked)} className="mt-1" />
+              <span>
+                Let the app resolve names through the lab listener
+                <span className="block text-[12px] text-[#666]">
+                  Catches DNS-only callbacks (blind SSRF that never completes a request). The listener forwards
+                  everything else to Docker&apos;s resolver; if the app&apos;s name resolution misbehaves, turn this
+                  off.
+                </span>
+              </span>
+            </label>
             <label className="flex items-center gap-2 text-sm text-[#ccc]">
               <input type="checkbox" checked={autoTeardown} onChange={(e) => setAutoTeardown(e.target.checked)} />
               Tear deployments down when their scan ends (frees disk; resuming brings them back)
@@ -1056,31 +1105,73 @@ function ZeroDayTab({
   const [budget, setBudget] = useState("25");
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [phased, setPhased] = useState(true);
+  const [parallel, setParallel] = useState("3");
+  const [campaigns, setCampaigns] = useState<LabCampaign[]>([]);
+
+  const loadCampaigns = useCallback(async () => {
+    try {
+      setCampaigns((await fetchLabCampaigns(project.id)).campaigns);
+    } catch {
+      /* the list is a convenience; the hunt is on the server either way */
+    }
+  }, [project.id]);
+
+  useEffect(() => {
+    void loadCampaigns();
+    const timer = window.setInterval(() => void loadCampaigns(), 5000);
+    return () => window.clearInterval(timer);
+  }, [loadCampaigns]);
 
   const launch = async () => {
     setLaunching(true);
     setError(null);
-    const res = await launchLab({
-      id: project.id,
-      kind: "zero_day",
-      ref: ref || undefined,
-      focus,
-      scan_mode: mode,
-      max_budget_usd: budget ? Number(budget) : null,
-    });
+    const res = phased
+      ? await startLabCampaign({
+          id: project.id,
+          ref: ref || undefined,
+          focus,
+          parallel: Number(parallel) || 3,
+          max_budget_usd: budget ? Number(budget) : null,
+        })
+      : await launchLab({
+          id: project.id,
+          kind: "zero_day",
+          ref: ref || undefined,
+          focus,
+          scan_mode: mode,
+          max_budget_usd: budget ? Number(budget) : null,
+        });
     setLaunching(false);
     if (!res.ok) setError(res.error);
+    else if (phased) void loadCampaigns();
     else onLaunched(String(res.data.run));
   };
 
   return (
     <Card title="Hunt unknown vulnerabilities" icon={Search}>
       <p className="text-[13px] text-[#888]">
-        The agents map the attack surface from the source, run static triage, review backwards from dangerous sinks and
-        prove each finding on the running instance. Pick the latest release to find bugs that matter to users.
+        The agents map the attack surface from the source, review backwards from dangerous sinks and prove each finding
+        on the running instance. The lab runs the static pass itself, tells them what this project has already
+        published and what earlier hunts here covered, and re-runs every exploit in a separate run before the app goes
+        away.
       </p>
+      {campaigns.length > 0 && <CampaignList project={project} campaigns={campaigns} onChanged={loadCampaigns} />}
+      <div className="space-y-2 rounded-lg border border-white/[0.08] bg-white/[0.02] p-3">
+        <label className="flex items-start gap-2 text-[13px] text-[#ddd]">
+          <input type="checkbox" checked={phased} onChange={(e) => setPhased(e.target.checked)} className="mt-0.5" />
+          <span>
+            Run it in phases
+            <span className="block text-[12px] text-[#777]">
+              One cheap run maps the attack surface, then one run per area reviews it in parallel, then the exploits
+              are re-run. A single deep run over a large project is a lottery; this is not. The campaign belongs to the
+              server: closing the tab does not stop it.
+            </span>
+          </span>
+        </label>
+      </div>
       <Field label="Version">
-        <RefPicker refs={refs} value={ref} onChange={setRef} emptyLabel={`Default branch (${project.default_branch ?? "HEAD"})`} />
+        <RefPicker refs={refs} value={ref} onChange={setRef} emptyLabel="Latest release (recommended)" />
       </Field>
       <Field label="Focus areas (optional)" hint="Features, endpoints or bug classes to prioritise.">
         <textarea
@@ -1097,12 +1188,229 @@ function ZeroDayTab({
           live instance.
         </p>
       )}
-      <ScanOptions mode={mode} setMode={setMode} budget={budget} setBudget={setBudget} />
+      {phased ? (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Areas reviewed at once" hint="Each one is a run of its own.">
+            <input value={parallel} onChange={(e) => setParallel(e.target.value)} className={inputClass} />
+          </Field>
+          <Field label="Budget per run (USD)">
+            <input value={budget} onChange={(e) => setBudget(e.target.value)} className={inputClass} placeholder="no limit" />
+          </Field>
+        </div>
+      ) : (
+        <ScanOptions mode={mode} setMode={setMode} budget={budget} setBudget={setBudget} />
+      )}
       {error && <ErrorBox>{error}</ErrorBox>}
       <LaunchButton onClick={() => void launch()} disabled={launching} busy={launching}>
-        Start 0-day hunt
+        {phased ? "Start phased hunt" : "Start 0-day hunt"}
       </LaunchButton>
+      <Knowledge project={project} />
     </Card>
+  );
+}
+
+/** What the lab knows about this project, and what its listener caught. */
+function Knowledge({ project }: { project: LabProject }) {
+  const [open, setOpen] = useState(false);
+  const [memory, setMemory] = useState<LabMemory | null>(null);
+  const [oob, setOob] = useState<LabOob | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    const [m, o] = await Promise.allSettled([fetchLabMemory(project.id), fetchLabOob(project.id)]);
+    if (m.status === "fulfilled") setMemory(m.value);
+    if (o.status === "fulfilled") setOob(o.value);
+  }, [project.id]);
+
+  useEffect(() => {
+    if (open) void load();
+  }, [open, load]);
+
+  const leads = (memory?.memory.surfaces ?? []).filter((s) => s.outcome === "needs_follow_up");
+  const counts = memory?.summary;
+
+  return (
+    <div className="space-y-3 rounded-lg border border-white/[0.08] bg-white/[0.02] p-3">
+      <button onClick={() => setOpen(!open)} className="flex w-full items-center gap-2 text-left text-[13px] text-[#ccc] hover:text-white">
+        <ListChecks className="h-4 w-4 text-[#888]" />
+        What the lab knows
+        {counts && (
+          <span className="text-[12px] text-[#777]">
+            {counts.surfaces} surface{counts.surfaces === 1 ? "" : "s"} reviewed
+            {counts.open_leads > 0 && `, ${counts.open_leads} open`}
+            {counts.findings > 0 && `, ${counts.findings} reported`}
+          </span>
+        )}
+        <span className="ml-auto text-[11px] text-[#666]">{open ? "hide" : "show"}</span>
+      </button>
+      {open && (
+        <div className="space-y-3">
+          {!memory && <p className="text-[12px] text-[#666]">Loading ...</p>}
+          {memory && counts?.runs === 0 && (
+            <p className="text-[12px] text-[#666]">
+              Nothing yet. After a hunt finishes, what it reviewed and reported is kept here and handed to the next
+              one, so a second hunt starts from the gaps instead of from zero.
+            </p>
+          )}
+          {leads.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[12px] font-medium text-[#aaa]">Left unfinished, the next hunt starts here</p>
+              {leads.slice(0, 8).map((lead, index) => (
+                <p key={index} className="text-[12px] text-[#888]">
+                  <span className="text-[#ccc]">{lead.surface}</span>
+                  {lead.risk_area && <span className="text-[#666]"> [{lead.risk_area}]</span>}
+                  {lead.evidence && <span className="text-[#666]"> — {lead.evidence}</span>}
+                </p>
+              ))}
+            </div>
+          )}
+          {(memory?.memory.findings.length ?? 0) > 0 && (
+            <div className="space-y-1">
+              <p className="text-[12px] font-medium text-[#aaa]">Already reported from this lab</p>
+              {memory?.memory.findings.slice(-8).map((finding, index) => (
+                <p key={index} className="text-[12px] text-[#888]">
+                  <span className="text-[#ccc]">{finding.title}</span>
+                  {finding.file && <span className="text-[#666]"> ({finding.file})</span>}
+                </p>
+              ))}
+            </div>
+          )}
+          {(memory?.advisories.length ?? 0) > 0 && (
+            <p className="text-[12px] text-[#777]">
+              {memory?.advisories.length} published advisor{memory?.advisories.length === 1 ? "y" : "ies"} for this
+              project are listed in every hunt's instruction, so a fixed bug is not reported as new.
+            </p>
+          )}
+          <div className="space-y-1">
+            <p className="text-[12px] font-medium text-[#aaa]">
+              Out-of-band listener{oob?.running ? "" : " (not running)"}
+            </p>
+            <p className="text-[12px] text-[#777]">
+              {oob?.host ? (
+                <>
+                  Blind callbacks land at <code className="text-[#aaa]">http://{oob.host}/</code>, reachable only from
+                  the lab network.
+                </>
+              ) : (
+                "Starts with the deployment."
+              )}
+            </p>
+            {(oob?.hits.length ?? 0) > 0 ? (
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-black p-2 font-mono text-[11px] text-[#aaa] scrollbar-thin">
+                {oob?.hits
+                  .slice(-20)
+                  .map((hit) => `${hit.at} ${hit.kind} ${hit.method ?? ""} ${hit.path ?? hit.name ?? ""} from ${hit.source ?? "?"}`)
+                  .join("\n")}
+              </pre>
+            ) : (
+              <p className="text-[12px] text-[#666]">No callbacks recorded.</p>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <SmallButton onClick={() => void load()} icon={RefreshCw}>
+              Refresh
+            </SmallButton>
+            {(oob?.hits.length ?? 0) > 0 && (
+              <SmallButton
+                onClick={() => {
+                  setBusy(true);
+                  void clearLabOob(project.id).then(() => {
+                    setBusy(false);
+                    void load();
+                  });
+                }}
+                busy={busy}
+              >
+                Clear callbacks
+              </SmallButton>
+            )}
+            {(counts?.runs ?? 0) > 0 && (
+              <SmallButton
+                onClick={() => {
+                  setBusy(true);
+                  void forgetLabMemory(project.id).then(() => {
+                    setBusy(false);
+                    void load();
+                  });
+                }}
+                busy={busy}
+                tone="danger"
+              >
+                Forget everything
+              </SmallButton>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CampaignList({
+  project,
+  campaigns,
+  onChanged,
+}: {
+  project: LabProject;
+  campaigns: LabCampaign[];
+  onChanged: () => void;
+}) {
+  const [stopping, setStopping] = useState<string | null>(null);
+  const stop = async (id: string) => {
+    setStopping(id);
+    await stopLabCampaign(project.id, id);
+    setStopping(null);
+    onChanged();
+  };
+  const phases: LabCampaign["phase"][] = ["map", "review", "verify"];
+  return (
+    <div className="space-y-2">
+      {campaigns.slice(0, 5).map((campaign) => {
+        const reached = phases.indexOf(campaign.phase);
+        return (
+          <div key={campaign.id} className="space-y-2 rounded-lg border border-white/[0.08] bg-white/[0.02] p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={campaign.state === "working" ? "sky" : campaign.state === "done" ? "emerald" : "amber"}>
+                {campaign.state === "working" ? campaign.phase : campaign.state}
+              </Badge>
+              <span className="text-[13px] text-white">{campaign.ref}</span>
+              <span className="text-[12px] text-[#777]">
+                {campaign.runs.length} run{campaign.runs.length === 1 ? "" : "s"}
+                {campaign.areas.length > 0 && `, ${campaign.areas.length} areas`}
+              </span>
+              <div className="ml-auto">
+                {campaign.state === "working" && (
+                  <SmallButton onClick={() => void stop(campaign.id)} icon={Square} busy={stopping === campaign.id} tone="danger">
+                    Stop
+                  </SmallButton>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {phases.map((phase, index) => (
+                <span
+                  key={phase}
+                  className={cn(
+                    "rounded px-1.5 py-0.5 text-[11px]",
+                    campaign.state === "working" && index === reached
+                      ? "bg-sky-500/20 text-sky-200"
+                      : index < reached || campaign.phase === "done"
+                        ? "bg-emerald-500/10 text-emerald-300/80"
+                        : "bg-white/[0.04] text-[#666]"
+                  )}
+                >
+                  {phase}
+                </span>
+              ))}
+            </div>
+            {campaign.note && <p className="text-[12px] text-amber-300">{campaign.note}</p>}
+            {campaign.areas.length > 0 && (
+              <p className="text-[12px] text-[#777]">{campaign.areas.map((a) => a.name).join(" · ")}</p>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 

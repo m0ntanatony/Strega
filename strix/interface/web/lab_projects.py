@@ -53,6 +53,12 @@ _GIT_TIMEOUT = 600
 # How far back to look for the real patch when an advisory names a release commit.
 _ADVISORY_ID = re.compile(r"(CVE|GHSA|OSV|PYSEC|GO|RUSTSEC)[-A-Za-z0-9]{4,40}")
 _FIX_SEARCH = 400
+# Tags that are not a release anyone runs.
+_PRERELEASE = re.compile(
+    r"(^|[-._])(rc|alpha|beta|dev|nightly|snapshot|preview|pre|canary|test)[-._0-9]*$"
+    r"|[-._](rc|alpha|beta|dev|nightly|snapshot|preview|canary)[-._0-9]*(\+.*)?$",
+    re.IGNORECASE,
+)
 # Files a release touches on its own. A commit that changes only these fixes nothing.
 _METADATA = re.compile(
     r"(^|/)(pom\.xml|package(-lock)?\.json|yarn\.lock|Cargo\.(toml|lock)|go\.mod|go\.sum"
@@ -319,6 +325,9 @@ class Projects:
                 "port": None,
                 "image": None,
                 "env": {},
+                "fixtures": "",
+                "verify_findings": True,
+                "oob_dns": False,
                 "auto_teardown": True,
             },
             "deployments": {},
@@ -594,6 +603,28 @@ class Projects:
             text = text[:max_chars] + f"\n... (truncated; full diff: git diff {span})"
         return text
 
+    def latest_release(self, project_id: str) -> str:
+        """The newest release tag, pre-releases ignored; '' when there are none.
+
+        What users run is a release, so that -- not a branch that moved this
+        morning -- is what a 0-day hunt should be aimed at.
+        """
+        repo = self._ready_repo(project_id)
+        branch = self.require(project_id).get("default_branch")
+        # Version first, date only to break ties: a lightweight tag carries its
+        # commit's date, and a batch of them can share one second.
+        args = ["for-each-ref", "--sort=-creatordate", "--sort=-v:refname", "--count=300",
+                "--format=%(refname:short)"]  # fmt: skip
+        if branch:
+            args.append(f"--merged=origin/{branch}")
+        args.append("refs/tags")
+        with contextlib.suppress(LabError):
+            for line in git(repo, *args).splitlines():
+                tag = line.strip()
+                if tag and not _PRERELEASE.search(tag):
+                    return tag
+        return ""
+
     def commits_since(self, project_id: str, base: str, head: str) -> list[dict[str, Any]]:
         """Commits in ``base..head`` (oldest first) with the files each touches."""
         repo = self._ready_repo(project_id)
@@ -786,6 +817,14 @@ def _clean_deploy(body: dict[str, Any]) -> dict[str, Any]:
         out["env"] = parse_env(body.get("env"))
     if "recipe" in body:
         out["recipe"] = clean_recipe(body.get("recipe"))
+    if "fixtures" in body:
+        # Accounts and data the operator has set up in the app for the agents
+        # to use: two tenants and a victim are what authz bugs need.
+        out["fixtures"] = str(body.get("fixtures") or "").strip()[:_MAX_FIXTURES]
+    if "oob_dns" in body:
+        out["oob_dns"] = bool(body.get("oob_dns"))
+    if "verify_findings" in body:
+        out["verify_findings"] = bool(body.get("verify_findings"))
     if "auto_teardown" in body:
         out["auto_teardown"] = bool(body.get("auto_teardown"))
     if "host" in body:
@@ -797,6 +836,7 @@ def _clean_deploy(body: dict[str, Any]) -> dict[str, Any]:
 
 
 _MAX_RECIPE_CHARS = 64_000
+_MAX_FIXTURES = 4_000
 
 
 def clean_recipe(raw: Any) -> dict[str, Any] | None:

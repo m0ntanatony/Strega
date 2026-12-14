@@ -145,6 +145,7 @@ def sanitize_compose(  # noqa: PLR0915
     slot: str,
     entry_service: str | None,
     network: str,
+    dns: str = "",
 ) -> tuple[dict[str, Any], list[str]]:
     """A copy of a rendered compose document that is safe to run, plus notes.
 
@@ -236,6 +237,10 @@ def sanitize_compose(  # noqa: PLR0915
             nets = _as_mapping(spec.get("networks")) or {"default": None}
             nets["strixlab"] = {"aliases": [alias_for(project_id, slot)]}
             spec["networks"] = nets
+        if dns:
+            # The lab's own listener, so a name the app resolves is recorded.
+            # It forwards everything that is not a lab name to Docker's resolver.
+            spec["dns"] = [dns]
         clean_services[name] = spec
 
     for key, label in (("networks", "network"), ("volumes", "volume")):
@@ -494,6 +499,9 @@ class Deployer:
         self.projects = projects
         self.run = runner or run_command
         self.hosts = hosts
+        # Set by the lab: the address of the out-of-band listener for a
+        # project, when the operator asked for the app to resolve through it.
+        self.resolver: Callable[[str], str] | None = None
         self.logs_dir = projects.data_dir / ".web" / "lab" / "deploy"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -994,6 +1002,7 @@ class Deployer:
             slot=slot,
             entry_service=entry,
             network=network_name(project["id"], host),
+            dns=self.resolver(project["id"]) if self.resolver and not host else "",
         )
 
     def ensure_network(self, project_id: str, host: str | None = None) -> None:

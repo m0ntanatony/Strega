@@ -10,16 +10,18 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import yaml
 
-from strix.interface.web import lab_advisory
+from strix.interface.web import lab_advisory, lab_campaign, lab_memory, lab_oob, lab_sast
 from strix.interface.web.auth import WebAuth
 from strix.interface.web.jobs import JobManager
 from strix.interface.web.lab import _DELIVERABLE, _RULES, Lab
 from strix.interface.web.lab_autodeploy import check_compose, parse_reply
+from strix.interface.web.lab_campaign import Campaigns
 from strix.interface.web.lab_deploy import (
     DeployRefusedError,
     image_compose,
@@ -223,6 +225,13 @@ run = pathlib.Path("strix_runs") / name
 run.mkdir(parents=True, exist_ok=True)
 (run / "run.json").write_text(json.dumps({"run_name": name, "status": "running",
     "end_time": None, "llm_usage": {"cost": 1.5}}))
+if os.environ.get("FAKE_SCAN_FINDINGS"):
+    (run / "vulnerabilities.json").write_text(json.dumps([
+        {"title": "SSRF in the webhook tester", "severity": "high", "file": "api/hooks.py"}]))
+    (run / "coverage.json").write_text(json.dumps({"entries": [
+        {"surface": "POST /api/hooks/test", "risk_area": "SSRF", "outcome": "reported"},
+        {"surface": "POST /api/import", "risk_area": "Archive handling",
+         "outcome": "needs_follow_up", "evidence": "zip extraction unread"}]}))
 record = {"argv": sys.argv[1:], "network": os.environ.get("STRIX_DOCKER_SANDBOX_NETWORK")}
 calls = pathlib.Path("scans") / f"{name}-{len(resume)}-{time.time_ns()}.json"
 calls.parent.mkdir(exist_ok=True)
@@ -1095,3 +1104,496 @@ def test_stopping_the_setup_agent_ends_the_build_and_says_so_at_once(
     lab.setup.wait(project_id, 30)
     # And it stays stopped once the thread unwinds.
     assert lab.setup.status(project_id)["state"] == "stopped"
+
+
+# -- what the lab remembers between hunts ----------------------------------------
+
+
+def _run_with(run_dir: Path, coverage: list[dict[str, str]], vulns: list[dict[str, str]]) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "coverage.json").write_text(json.dumps({"entries": coverage}), encoding="utf-8")
+    (run_dir / "vulnerabilities.json").write_text(json.dumps(vulns), encoding="utf-8")
+
+
+def test_a_second_hunt_is_told_what_the_first_one_covered(tmp_path: Path) -> None:
+    memory = lab_memory.Memory(tmp_path)
+    run_dir = tmp_path / "strix_runs" / "0day-1"
+    _run_with(
+        run_dir,
+        [
+            {"surface": "POST /api/import", "risk_area": "XXE", "outcome": "no_issue_found"},
+            {
+                "surface": "GET /api/export",
+                "risk_area": "IDOR",
+                "outcome": "needs_follow_up",
+                "evidence": "ownership check unread",
+            },
+        ],
+        [{"title": "SSRF in webhook test", "severity": "high", "file": "api/webhooks.py"}],
+    )
+    memory.absorb("p1", "0day-1", run_dir, sha="a" * 40, kind="zero_day")
+
+    digest = memory.digest("p1")
+    assert "POST /api/import" in digest
+    assert "Do not redo these" in digest
+    assert "Left unfinished (1)" in digest and "GET /api/export" in digest
+    assert "ownership check unread" in digest
+    assert "SSRF in webhook test" in digest and "duplicate" in digest
+    assert memory.summary("p1") == {
+        "surfaces": 2, "open_leads": 1, "findings": 1, "runs": 1,
+        "updated_at": memory.get("p1")["updated_at"],
+        "last": memory.get("p1")["runs"][-1],
+    }  # fmt: skip
+    assert memory.hunted("p1")["sha"] == "a" * 40
+
+
+def test_a_lead_that_gets_closed_later_stops_being_a_lead(tmp_path: Path) -> None:
+    memory = lab_memory.Memory(tmp_path)
+    first, second = tmp_path / "r1", tmp_path / "r2"
+    _run_with(first, [{"surface": "S", "risk_area": "R", "outcome": "needs_follow_up"}], [])
+    _run_with(second, [{"surface": "S", "risk_area": "R", "outcome": "ruled_out"}], [])
+    memory.absorb("p1", "r1", first, sha="a" * 40, kind="zero_day")
+    memory.absorb("p1", "r2", second, sha="b" * 40, kind="zero_day")
+
+    assert memory.summary("p1") == {**memory.summary("p1"), "surfaces": 1, "open_leads": 0}
+    assert "Left unfinished" not in memory.digest("p1")
+    # The same finding twice is one finding.
+    _run_with(second, [], [{"title": "T", "severity": "high", "file": "f.py"}])
+    memory.absorb("p1", "r2", second, sha="b" * 40, kind="zero_day")
+    memory.absorb("p1", "r3", second, sha="c" * 40, kind="zero_day")
+    assert memory.summary("p1")["findings"] == 1
+
+
+def test_published_advisories_are_put_in_front_of_the_agents() -> None:
+    sample = [
+        {
+            "ghsa_id": "GHSA-aaaa-bbbb-cccc",
+            "cve_id": "CVE-2026-1",
+            "severity": "critical",
+            "summary": "RCE in the import endpoint",
+            "published_at": "2026-02-01T00:00:00Z",
+            "vulnerabilities": [{"patched_versions": "1.2.3"}],
+        }
+    ]
+    found = lab_memory.advisories("https://github.com/acme/widget", fetch=lambda _url: sample)
+    assert found[0]["id"] == "GHSA-aaaa-bbbb-cccc" and found[0]["cve"] == "CVE-2026-1"
+    text = lab_memory.advisory_text(found)
+    assert "GHSA-aaaa-bbbb-cccc / CVE-2026-1" in text
+    assert "fixed in 1.2.3" in text and "RCE in the import endpoint" in text
+    assert lab_memory.matches_known("looks like CVE-2026-1 again", found) == ["CVE-2026-1"]
+    assert lab_memory.matches_known("something else", found) == []
+
+
+def test_a_project_that_is_not_on_github_or_cannot_be_reached_is_no_obstacle() -> None:
+    assert lab_memory.advisories("https://gitlab.com/acme/widget") == []
+    assert lab_memory.advisories("") == []
+
+    def boom(_url: str) -> Any:
+        raise OSError("no network")
+
+    assert lab_memory.advisories("https://github.com/acme/widget", fetch=boom) == []
+    assert lab_memory.advisory_text([]) == ""
+
+
+def test_a_zero_day_aims_at_the_latest_release_not_a_moving_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "tagged"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, {"app.py": "v1\n"}, "one")
+    _git(repo, "tag", "v1.0.0")
+    _commit(repo, {"app.py": "v2\n"}, "two")
+    _git(repo, "tag", "v1.1.0")
+    _commit(repo, {"app.py": "v3\n"}, "three")
+    _git(repo, "tag", "v2.0.0-rc1")
+    _commit(repo, {"app.py": "v4 unreleased\n"}, "four")
+    projects, pid = _projects_for(tmp_path, repo)
+
+    assert projects.latest_release(pid) == "v1.1.0", "a release candidate is not a release"
+    assert projects.resolve(pid, "v1.1.0") != projects.resolve(pid, "main")
+
+
+def test_a_project_with_no_tags_falls_back_to_the_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "untagged"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, {"app.py": "v1\n"}, "one")
+    projects, pid = _projects_for(tmp_path, repo)
+    assert projects.latest_release(pid) == ""
+
+
+# -- the static pass, the listener and the verifier ------------------------------
+
+
+def test_the_lab_runs_the_static_pass_itself_and_hands_over_the_leads(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], _timeout: int, _env: Any = None, _log: Any = None,
+               _cancel: Any = None) -> tuple[int, str]:  # fmt: skip
+        calls.append(argv)
+        out = Path(argv[argv.index("-v") + 3].split(":")[0])
+        (out / "opengrep.json").write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "check_id": "python.lang.security.audit.subprocess-shell-true",
+                            "path": "/src/api/jobs.py",
+                            "start": {"line": 42},
+                            "extra": {"severity": "ERROR", "message": "shell=True with input"},
+                        },
+                        {
+                            "check_id": "generic.noise",
+                            "path": "/src/docs/x.md",
+                            "start": {"line": 1},
+                            "extra": {"severity": "INFO", "message": "noise"},
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out / "gitleaks.json").write_text(json.dumps([{"RuleID": "aws"}]), encoding="utf-8")
+        return 0, ""
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    baseline = lab_sast.Baseline(tmp_path, runner=runner, image="sandbox:test")
+    result = baseline.ensure("p1", "a" * 40, tree)
+
+    assert result["ran"] is True
+    assert [lead["where"] for lead in result["leads"]] == ["api/jobs.py:42"], "INFO is noise"
+    assert result["secrets"] == 1
+    run = calls[0]
+    assert run[:3] == ["docker", "run", "--rm"]
+    assert "--network" in run and run[run.index("--network") + 1] == "none"
+    assert f"{tree}:/src:ro" in run, "the checkout is read-only to the tools"
+    assert "sandbox:test" in run
+
+    # The agents get it in the prompt and in the checkout, and it is not run twice.
+    text = lab_sast.digest(result)
+    assert "api/jobs.py:42" in text and "subprocess-shell-true" in text
+    assert "Leads, not findings" in text
+    assert json.loads((tree / ".strix-lab" / "static-baseline.json").read_text())["ran"] is True
+    baseline.ensure("p1", "a" * 40, tree)
+    assert len(calls) == 1, "the same commit is not scanned twice"
+
+
+def test_a_static_pass_that_fails_does_not_stop_the_hunt(tmp_path: Path) -> None:
+    def runner(*_args: Any, **_kwargs: Any) -> tuple[int, str]:
+        return 1, "docker: no such image"
+
+    baseline = lab_sast.Baseline(tmp_path, runner=runner, image="missing")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    result = baseline.ensure("p1", "b" * 40, tree)
+    assert result["ran"] is False and "no such image" in result["error"]
+    assert lab_sast.digest(result) == "", "nothing is claimed about code nobody scanned"
+
+
+def test_the_out_of_band_listener_runs_on_the_lab_network_and_keeps_its_hits(
+    tmp_path: Path,
+) -> None:
+    calls: list[list[str]] = []
+    running = False
+
+    def runner(argv: list[str], _timeout: int, _env: Any = None, _log: Any = None,
+               _cancel: Any = None) -> tuple[int, str]:  # fmt: skip
+        calls.append(argv)
+        if argv[1] == "inspect":
+            return 0, ("true" if running else "false")
+        return 0, "deadbeef"
+
+    oob = lab_oob.Oob(tmp_path, runner=runner, image="python:test")
+    host = oob.start("p1")
+
+    assert host == "oob.p1.lab"
+    run = next(c for c in calls if c[1] == "run")
+    assert run[run.index("--network") + 1] == "strixlab-p1"
+    assert run[run.index("--network-alias") + 1] == "oob.p1.lab"
+    assert "-p" not in run and "--publish" not in run, "nothing is published to the host"
+    assert any(part.endswith("lab_oob_server.py:/srv/oob.py:ro") for part in run)
+
+    hits = oob.hits_dir("p1") / "hits.jsonl"
+    hits.write_text(
+        '{"at": "2026-12-14T00:00:00+00:00", "kind": "http", "method": "GET", '
+        '"path": "/ssrf-ab12", "source": "172.30.0.3"}\n{not json}\n',
+        encoding="utf-8",
+    )
+    assert [h["path"] for h in oob.hits("p1")] == ["/ssrf-ab12"]
+    assert "oob.p1.lab/ssrf-" in oob.text("oob.p1.lab")
+    oob.clear("p1")
+    assert oob.hits("p1") == []
+
+
+def test_a_hunt_that_reports_something_is_checked_by_a_second_run(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, docker = lab_web
+    monkeypatch.setenv("FAKE_SCAN_SECONDS", "0.5")
+    monkeypatch.setenv("FAKE_SCAN_FINDINGS", "1")
+    project_id = _add_project(
+        client, upstream, mode="compose", compose_file="docker-compose.yml",
+        entry_service="web", port=80,
+    )  # fmt: skip
+    status, payload = client.post(
+        "/api/lab/launch", {"id": project_id, "kind": "zero_day", "max_budget_usd": 3}
+    )
+    assert status == 200, payload
+    hunt = payload["run"]
+
+    def verifier() -> str | None:
+        for path in state.jobs.jobs_dir.glob("*.json"):
+            lab = ((state.jobs.read_job(path.stem) or {}).get("request") or {}).get("lab") or {}
+            if lab.get("phase") == "verify" and lab.get("verify_of") == hunt:
+                return path.stem
+        return None
+
+    name = _wait(verifier, timeout=40.0)
+    request = (state.jobs.read_job(name) or {})["request"]
+    assert "VERIFIES SOMEBODY ELSE'S WORK" in request["instruction"]
+    assert "SSRF in the webhook tester" in request["instruction"]
+    assert any(t.endswith(hunt) for t in request["targets"]), "the hunt's own run directory"
+    assert str(request["max_budget_usd"]) == "3.0", "the same budget as the hunt it checks"
+    # The app it needs is still up: teardown waits for the verifier.
+    assert not any("down" in call for call in docker.calls), docker.calls
+    state.jobs.stop(name)
+
+
+def test_the_check_is_skipped_when_there_is_nothing_to_check(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, docker = lab_web
+    monkeypatch.setenv("FAKE_SCAN_SECONDS", "0.5")
+    project_id = _add_project(
+        client, upstream, mode="compose", compose_file="docker-compose.yml",
+        entry_service="web", port=80,
+    )  # fmt: skip
+    status, payload = client.post(
+        "/api/lab/launch", {"id": project_id, "kind": "zero_day", "max_budget_usd": 3}
+    )
+    assert status == 200, payload
+    _wait(lambda: any("down" in call for call in docker.calls), timeout=40.0)
+    names = [p.stem for p in state.jobs.jobs_dir.glob("*.json")]
+    assert len(names) == 1, "a hunt with no findings starts no verifier"
+
+
+# -- a hunt run in phases ----------------------------------------------------------
+
+
+class _StubJobs:
+    """Just enough of the job manager for a campaign: who is still running."""
+
+    def __init__(self, runs_dir: Path) -> None:
+        self.runs_dir = runs_dir
+        self.jobs_dir = runs_dir
+        self.active: set[str] = set()
+        self.stopped: list[str] = []
+        self.labs: dict[str, dict[str, Any]] = {}
+
+    def is_active(self, name: str) -> bool:
+        return name in self.active
+
+    def stop(self, name: str) -> bool:
+        self.stopped.append(name)
+        self.active.discard(name)
+        return True
+
+    def read_job(self, name: str) -> dict[str, Any] | None:
+        return {"request": {"lab": self.labs.get(name, {})}}
+
+
+class _StubLab:
+    """Records what a campaign asks for, without running anything."""
+
+    def __init__(self, jobs: _StubJobs) -> None:
+        self.jobs = jobs
+        self.launched: list[dict[str, Any]] = []
+        # With hold off, a launched run is finished the moment it starts.
+        self.hold = True
+        self.projects = SimpleNamespace(
+            require=lambda _id: {"id": "p1", "name": "widget", "default_branch": "main"},
+            resolve=lambda _id, ref: "a" * 40 if ref in {"v2.0.0", "main"} else ref,
+        )
+
+    def default_target(self, _project_id: str, _project: Any = None) -> str:
+        return "v2.0.0"
+
+    def launch_zero_day(self, project_id: str, body: dict[str, Any]) -> str:
+        name = f"run-{len(self.launched)}"
+        self.launched.append({"project": project_id, **body})
+        if self.hold:
+            self.jobs.active.add(name)
+        self.jobs.labs[name] = {"phase": body.get("phase"), "project": project_id}
+        return name
+
+    def project_users(self, _project_id: str, *, exclude: str | None = None) -> list[str]:
+        return [n for n in self.jobs.active if n != exclude]
+
+
+def _campaign_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Campaigns, _StubLab, _StubJobs]:
+    monkeypatch.setattr(lab_campaign, "POLL_SECONDS", 0.01)
+    jobs = _StubJobs(tmp_path / "strix_runs")
+    jobs.runs_dir.mkdir(parents=True, exist_ok=True)
+    lab = _StubLab(jobs)
+    return Campaigns(tmp_path, cast("Any", lab), cast("Any", jobs)), lab, jobs
+
+
+def _stopped(campaigns: Campaigns, campaign_id: str) -> dict[str, Any] | None:
+    record = campaigns.get(campaign_id)
+    return record if record and record["state"] == "stopped" else None
+
+
+def test_a_phased_hunt_maps_first_then_reviews_each_area_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    campaigns, lab, jobs = _campaign_setup(tmp_path, monkeypatch)
+    campaign = campaigns.start("p1", {"parallel": 2, "max_budget_usd": 7, "focus": "the importer"})
+
+    assert campaign["ref"] == "v2.0.0", "the latest release, not the branch"
+    _wait(lambda: len(lab.launched) == 1)
+    assert lab.launched[0]["phase"] == "map"
+    assert lab.launched[0]["max_budget_usd"] == 7
+
+    # The map run inventories three risks and closes one of them.
+    (jobs.runs_dir / "run-0").mkdir(parents=True, exist_ok=True)
+    (jobs.runs_dir / "run-0" / "coverage.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"surface": "POST /api/import", "risk_area": "Archive handling",
+                     "outcome": "needs_follow_up", "evidence": "zip-slip unread"},
+                    {"surface": "POST /api/import/v2", "risk_area": "Archive handling",
+                     "outcome": "needs_follow_up", "evidence": ""},
+                    {"surface": "GET /api/fetch", "risk_area": "SSRF",
+                     "outcome": "needs_follow_up", "evidence": ""},
+                    {"surface": "/healthz", "risk_area": "Info leak",
+                     "outcome": "no_issue_found", "evidence": "static"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )  # fmt: skip
+    jobs.active.discard("run-0")
+
+    _wait(lambda: len([x for x in lab.launched if x["phase"] == "review"]) == 2, timeout=20.0)
+    reviews = [x for x in lab.launched if x["phase"] == "review"]
+    assert "Archive handling" in reviews[0]["focus"], "the biggest area first"
+    assert "zip-slip unread" in reviews[0]["focus"], "with what the map run saw"
+    assert "the importer" in reviews[0]["focus"], "and what the operator asked for"
+    assert "/healthz" not in " ".join(r["focus"] for r in reviews), "a closed surface is not redone"
+
+    record = campaigns.get(campaign["id"])
+    assert record is not None
+    assert [a["name"] for a in record["areas"]] == ["Archive handling", "SSRF"]
+    assert record["phase"] == "review"
+
+    jobs.active.clear()
+    _wait(lambda: (campaigns.get(campaign["id"]) or {})["state"] == "done", timeout=20.0)
+    done = campaigns.get(campaign["id"])
+    assert done is not None and done["phase"] == "done"
+    assert len(done["runs"]) == 3, "one map, two reviews; the lab verifies the reviews itself"
+
+
+def test_a_map_run_that_records_nothing_still_gets_areas_worth_reviewing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    campaigns, lab, _ = _campaign_setup(tmp_path, monkeypatch)
+    lab.hold = False
+    campaign = campaigns.start("p1", {"parallel": 8})
+
+    _wait(lambda: (campaigns.get(campaign["id"]) or {})["state"] == "done", timeout=30.0)
+    record = campaigns.get(campaign["id"])
+    assert record is not None
+    assert [a["name"] for a in record["areas"]] == [name for name, _ in lab_campaign.FALLBACK_AREAS]
+    assert "Unauthenticated surface" in record["areas"][0]["name"]
+    reviews = [x for x in lab.launched if x["phase"] == "review"]
+    assert len(reviews) == len(lab_campaign.FALLBACK_AREAS)
+
+
+def test_stopping_a_campaign_stops_the_runs_it_has_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    campaigns, lab, jobs = _campaign_setup(tmp_path, monkeypatch)
+    campaign = campaigns.start("p1", {"parallel": 1})
+    _wait(lambda: len(lab.launched) == 1)
+
+    campaigns.stop(campaign["id"])
+    assert jobs.stopped == ["run-0"]
+    record = _wait(lambda: _stopped(campaigns, campaign["id"]))
+    assert record["note"] == "Stopped."
+    assert len(lab.launched) == 1, "nothing new is started after a stop"
+
+
+def test_a_campaign_that_outlived_the_server_is_picked_up_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    campaigns, lab, jobs = _campaign_setup(tmp_path, monkeypatch)
+    campaign = campaigns.start("p1", {"parallel": 1})
+    _wait(lambda: len(lab.launched) == 1)
+    # As if the server stopped here: the record says working, no thread is left.
+    campaigns._threads.clear()  # that is what a restart looks like
+    jobs.active.clear()
+    lab.hold = False
+
+    fresh = Campaigns(tmp_path, cast("Any", lab), cast("Any", jobs))
+    assert fresh.resume() == [campaign["id"]]
+    _wait(lambda: (fresh.get(campaign["id"]) or {})["state"] == "done", timeout=30.0)
+    assert [x["phase"] for x in lab.launched].count("map") == 1, "the map run is not redone"
+
+
+def test_the_research_endpoints_answer_for_a_project(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream)
+
+    status, payload = client.get(f"/api/lab/memory?id={project_id}")
+    assert status == 200, payload
+    assert payload["summary"]["surfaces"] == 0 and payload["advisories"] == []
+
+    status, payload = client.get(f"/api/lab/oob?id={project_id}")
+    assert status == 200 and payload["host"] == f"oob.{project_id}.lab"
+
+    status, payload = client.get(f"/api/lab/campaigns?id={project_id}")
+    assert status == 200 and payload["campaigns"] == []
+
+    run_dir = state.jobs.runs_dir / "earlier"
+    _run_with(
+        run_dir,
+        [{"surface": "GET /x", "risk_area": "IDOR", "outcome": "needs_follow_up"}],
+        [{"title": "IDOR on /x", "severity": "high", "file": "api/x.py"}],
+    )
+    state.lab.memory.absorb(project_id, "earlier", run_dir, sha="a" * 40, kind="zero_day")
+    status, payload = client.get(f"/api/lab/memory?id={project_id}")
+    assert payload["summary"] == {**payload["summary"], "surfaces": 1, "open_leads": 1,
+                                  "findings": 1, "runs": 1}  # fmt: skip
+
+    status, payload = client.post("/api/lab/memory/forget", {"id": project_id})
+    assert status == 200
+    assert client.get(f"/api/lab/memory?id={project_id}")[1]["summary"]["surfaces"] == 0
+
+    status, payload = client.post("/api/lab/campaign/stop", {"id": project_id, "campaign": "nope"})
+    assert status == 400 and "No such campaign" in payload["error"]
+
+
+def test_an_app_can_be_made_to_resolve_through_the_listener(tmp_path: Path) -> None:
+    doc = {"services": {"web": {"image": "nginx:alpine"}, "db": {"image": "postgres:16"}}}
+    clean, _notes = sanitize_compose(
+        doc,
+        tree=tmp_path,
+        project_id="p1",
+        slot="target",
+        entry_service="web",
+        network="strixlab-p1",
+        dns="172.30.0.2",
+    )
+    assert clean["services"]["web"]["dns"] == ["172.30.0.2"]
+    assert clean["services"]["db"]["dns"] == ["172.30.0.2"], "every service, not just the entry"
+
+    plain, _ = sanitize_compose(
+        doc, tree=tmp_path, project_id="p1", slot="target", entry_service="web",
+        network="strixlab-p1",
+    )  # fmt: skip
+    assert "dns" not in plain["services"]["web"], "off unless the operator asks"

@@ -23,6 +23,7 @@ from strix.interface.web.lab_projects import (
 
 if TYPE_CHECKING:
     from strix.interface.web.lab import Lab
+    from strix.interface.web.lab_campaign import Campaigns
     from strix.interface.web.lab_watch import Watcher
 
 Response = tuple[HTTPStatus, Any]
@@ -118,7 +119,33 @@ def _host_post(lab: Lab, path: str, body: dict[str, Any]) -> Response:
     return HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"}
 
 
-def handle_get(lab: Lab, path: str, query: dict[str, list[str]]) -> Response:
+def _research_get(
+    lab: Lab, campaigns: Campaigns, project: dict[str, Any], path: str
+) -> Response | None:
+    """What a hunt knows: the lab's memory, its listener, its campaigns."""
+    project_id = project["id"]
+    if path == "/api/lab/memory":
+        return HTTPStatus.OK, {
+            "summary": lab.memory.summary(project_id),
+            "memory": lab.memory.get(project_id),
+            "advisories": lab.known_advisories(project),
+        }
+    if path == "/api/lab/oob":
+        return HTTPStatus.OK, {
+            "host": lab.oob.host(project_id),
+            "running": lab.oob.running(project_id),
+            "hits": lab.oob.hits(project_id),
+        }
+    if path == "/api/lab/campaigns":
+        return HTTPStatus.OK, {
+            "campaigns": [c for c in campaigns.all() if c["project"] == project_id]
+        }
+    return None
+
+
+def handle_get(
+    lab: Lab, campaigns: Campaigns, path: str, query: dict[str, list[str]]
+) -> Response:
     def arg(name: str) -> str:
         return (query.get(name) or [""])[0]
 
@@ -156,6 +183,9 @@ def handle_get(lab: Lab, path: str, query: dict[str, list[str]]) -> Response:
                 "sha": sha,
                 "candidates": detect_compose(lab.projects, project_id, sha),
             }
+        research = _research_get(lab, campaigns, project, path)
+        if research is not None:
+            return research
         if path == "/api/lab/deploy-log":
             slot = arg("slot")
             if not valid_slot(slot):
@@ -169,7 +199,29 @@ def handle_get(lab: Lab, path: str, query: dict[str, list[str]]) -> Response:
     return HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"}
 
 
-def handle_post(lab: Lab, watcher: Watcher, path: str, body: dict[str, Any]) -> Response:
+def _research_post(
+    lab: Lab, campaigns: Campaigns, project_id: str, path: str, body: dict[str, Any]
+) -> Response | None:
+    """Start or stop a phased hunt; clear what the lab remembers or caught."""
+    if path == "/api/lab/campaign/start":
+        return HTTPStatus.OK, {"ok": True, "campaign": campaigns.start(project_id, body)}
+    if path == "/api/lab/campaign/stop":
+        return HTTPStatus.OK, {
+            "ok": True,
+            "campaign": campaigns.stop(str(body.get("campaign") or "")),
+        }
+    if path == "/api/lab/oob/clear":
+        lab.oob.clear(project_id)
+        return HTTPStatus.OK, {"ok": True}
+    if path == "/api/lab/memory/forget":
+        lab.memory.forget(project_id)
+        return HTTPStatus.OK, {"ok": True}
+    return None
+
+
+def handle_post(
+    lab: Lab, watcher: Watcher, campaigns: Campaigns, path: str, body: dict[str, Any]
+) -> Response:
     try:
         if path == "/api/lab/projects/create":
             return HTTPStatus.OK, {"ok": True, "project": lab.projects.create(body)}
@@ -229,6 +281,9 @@ def handle_post(lab: Lab, watcher: Watcher, path: str, body: dict[str, Any]) -> 
             else:
                 return HTTPStatus.BAD_REQUEST, {"error": "kind must be one_day or zero_day"}
             return HTTPStatus.OK, {"ok": True, "run": run}
+        research = _research_post(lab, campaigns, project_id, path, body)
+        if research is not None:
+            return research
         if path == "/api/lab/watch":
             project = watcher.enable(project_id, bool(body.get("enabled")))
             return HTTPStatus.OK, {"ok": True, "project": project}

@@ -17,17 +17,20 @@ scope.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import secrets
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web import lab_advisory
+from strix.interface.web import lab_advisory, lab_memory, lab_sast
 from strix.interface.web.jobs import LaunchError, LaunchRequest
 from strix.interface.web.lab_autodeploy import SetupAgent
 from strix.interface.web.lab_deploy import Deployer, network_name, run_command
 from strix.interface.web.lab_hosts import LabHosts
+from strix.interface.web.lab_oob import Oob
 from strix.interface.web.lab_projects import LabError, Projects, same_repo
 
 
@@ -42,6 +45,37 @@ logger = logging.getLogger(__name__)
 _MAX_INSTRUCTION = 19_000
 ONE_DAY_SKILLS = ["research/one_day"]
 ZERO_DAY_SKILLS = ["research/zero_day", "custom/source_aware_sast"]
+#: A phased hunt (see :mod:`lab_campaign`) runs the same lab three ways. One
+#: agent given "find 0-days in this monorepo" is a lottery; these are not.
+PHASES = {
+    "map": (
+        "THIS RUN MAPS, IT DOES NOT EXPLOIT. Build the inventory the later runs work from: "
+        "every entry point (route, handler, job, CLI, plugin hook) with its auth requirement, "
+        "the trust boundaries, and every dangerous sink with the file it lives in. Record one "
+        "coverage entry per surface you inventory, outcome needs_follow_up, with the file and "
+        "why it is worth review -- that ledger is this run's deliverable and the next runs are "
+        "built from it. Spend nothing on exploitation here: if you find something obvious, "
+        "record it as a lead and move on. Finish inside your budget by going wide, not deep."
+    ),
+    "review": (
+        "THIS RUN REVIEWS ONE AREA AND PROVES WHAT IT FINDS. The area is named below; stay in "
+        "it. Review backwards from the sinks in your area to an entry point, check every path "
+        "(a missing check on one of several paths is the classic bug), and prove each candidate "
+        "end to end on the running instance. Record a coverage entry per surface, closed or not."
+    ),
+    "verify": (
+        "THIS RUN VERIFIES SOMEBODY ELSE'S WORK AND NOTHING ELSE. The findings and the exploit "
+        "scripts from the hunt that just finished are in the run directory given as one of your "
+        "targets. For each finding: read the exploit, run it against the lab URL exactly as "
+        "documented, from a clean state, and record whether it reproduces. Then check it is not "
+        "one of the published advisories listed above, and that its claimed impact matches what "
+        "you observed. Report, for every finding: reproduced / not reproduced / known issue, "
+        "with the command you ran and its output. Fix an exploit that is merely fragile and say "
+        "so; do not rewrite what the finding claims. A finding whose exploit does not reproduce "
+        "is not a finding -- say that plainly in your report, because it is the whole point of "
+        "this run. Do not hunt for anything new."
+    ),
+}
 WATCH_SKILLS = ["research/zero_day"]
 
 _RULES = (
@@ -116,6 +150,14 @@ class Lab:
         self.deployer = Deployer(self.projects, runner, self.hosts)
         self.setup = SetupAgent(self.projects, self.deployer, ask=setup_ask)
         self.advisory_fetch = advisory_fetch
+        # What earlier hunts covered, and what the project has already published.
+        self.memory = lab_memory.Memory(data_dir)
+        # opengrep and gitleaks, run once per commit by the server, not by the hunt.
+        self.sast = lab_sast.Baseline(data_dir, runner=runner)
+        # Somewhere for a blind bug to call back to, since the lab reaches nothing outside.
+        self.oob = Oob(data_dir, runner=runner)
+        self.deployer.resolver = self._resolver
+        self._advisories: dict[str, tuple[float, list[dict[str, str]]]] = {}
         jobs.preparer = self.prepare
         jobs.exit_hooks.append(self.on_scan_exit)
 
@@ -173,13 +215,21 @@ class Lab:
 
     def launch_zero_day(self, project_id: str, body: dict[str, Any]) -> str:
         project = self._ready(project_id)
-        ref = str(body.get("ref") or project.get("default_branch") or "HEAD")
+        ref = str(body.get("ref") or "").strip() or self.default_target(project_id, project)
         sha = self.projects.resolve(project_id, ref)
         lab = self._lab_meta(project, "zero_day", {"target": sha}, self._deploys(project))
         lab["ref"] = ref
-        instruction = self.zero_day_instruction(project, ref, lab, str(body.get("focus") or ""))
-        title = f"0-day · {project['name']} · {ref if len(ref) < 30 else sha[:10]}"
-        return self._launch(project, lab, instruction, body, ZERO_DAY_SKILLS, title, "deep")
+        phase = str(body.get("phase") or "")
+        lab["phase"] = phase
+        if body.get("verify_of"):
+            lab["verify_of"] = str(body["verify_of"])
+        instruction = self.zero_day_instruction(
+            project, ref, lab, str(body.get("focus") or ""), sha=sha, phase=phase
+        )
+        label = {"map": "map", "review": "review", "verify": "verify"}.get(phase, "0-day")
+        title = f"{label} · {project['name']} · {ref if len(ref) < 30 else sha[:10]}"
+        mode = "quick" if phase == "map" else "deep"
+        return self._launch(project, lab, instruction, body, ZERO_DAY_SKILLS, title, mode)
 
     def launch_watch_diff(
         self,
@@ -253,6 +303,9 @@ class Lab:
             targets.append(str(self.projects.tree_path(project["id"], slot, sha)))
             if lab["urls"].get(slot):
                 targets.append(lab["urls"][slot])
+        for extra in body.get("extra_targets") or []:
+            if isinstance(extra, str) and extra:
+                targets.append(extra)
         extra_skills = [s for s in body.get("skills") or [] if isinstance(s, str)]
         payload = {
             "targets": targets,
@@ -290,6 +343,7 @@ class Lab:
                 if not self.jobs.still_preparing(name):
                     return
                 if lab.get("deployed"):
+                    self._oob_first(name, project_id, lab)
                     self.jobs.note(name, f"Lab: bringing up {slot} ({sha[:12]}) ...")
                     self.deployer.deploy(project_id, slot, sha, wait=True)
                     state = self.deployer.wait_until_settled(project_id, slot)
@@ -303,9 +357,11 @@ class Lab:
                         )
                     self._check_answers(project_id, slot, lab, deployment)
                     self.jobs.note(name, f"Lab: {slot} is up at {deployment.get('url')}")
+                    self._start_oob(name, project_id, lab, deployment)
                 else:
                     self.projects.checkout(project_id, slot, sha)
                     self.jobs.note(name, f"Lab: checked out {slot} ({sha[:12]})")
+                self._static_pass(name, project_id, slot, sha, lab)
         except LabError as exc:
             self.jobs.fail(name, str(exc))
             return
@@ -318,6 +374,80 @@ class Lab:
                 start()
             except LaunchError as exc:
                 self.jobs.fail(name, str(exc))
+
+    def _oob_first(self, name: str, project_id: str, lab: dict[str, Any]) -> None:
+        """Start the listener before the app, when the app resolves through it."""
+        project = self.projects.get(project_id) or {}
+        if not (project.get("deploy") or {}).get("oob_dns") or not lab.get("oob"):
+            return
+        with contextlib.suppress(LabError, OSError):
+            self.deployer.ensure_network(project_id)
+            if self.oob.start(project_id):
+                self.jobs.note(name, "Lab: the app will resolve names through the lab listener.")
+
+    def _resolver(self, project_id: str) -> str:
+        """The listener's address, for an app whose resolver should point at it."""
+        project = self.projects.get(project_id) or {}
+        if not (project.get("deploy") or {}).get("oob_dns"):
+            return ""
+        with contextlib.suppress(LabError, OSError):
+            return self.oob.address(project_id)
+        return ""
+
+    def _start_oob(
+        self, name: str, project_id: str, lab: dict[str, Any], deployment: dict[str, Any]
+    ) -> None:
+        """Bring the out-of-band listener up beside the app.
+
+        One per project, shared by the slots on that network, and
+        best-effort: without it a hunt loses blind bugs, not the whole run.
+        An app on a remote host cannot reach a container here, so it is
+        skipped there rather than advertised and silent.
+        """
+        if not lab.get("oob"):
+            return
+        if deployment.get("host"):
+            lab["oob"] = ""
+            self.jobs.note(name, "Lab: no out-of-band listener (the app runs on another host).")
+            return
+        try:
+            host = self.oob.start(project_id)
+        except Exception:  # noqa: BLE001 - never worth failing a hunt over
+            logger.info("the lab's listener did not start", exc_info=True)
+            host = ""
+        if host:
+            self.jobs.note(name, f"Lab: out-of-band listener at http://{host}/")
+        else:
+            self.jobs.note(
+                name, "Lab: the out-of-band listener did not start; blind callbacks will not "
+                "be recorded."
+            )
+
+    def _static_pass(
+        self, name: str, project_id: str, slot: str, sha: str, lab: dict[str, Any]
+    ) -> None:
+        """Run the static baseline for this commit, or reuse the cached one.
+
+        Deterministic work the hunt should not spend model budget on. A
+        failure here is worth a note and nothing more: the hunt can still run.
+        """
+        if lab.get("kind") not in {"zero_day", "watch_diff"}:
+            return
+        try:
+            tree = self.projects.tree_path(project_id, slot, sha)
+            cached = self.sast.get(project_id, sha) is not None
+            if not cached:
+                self.jobs.note(name, f"Lab: static pass over {slot} ({sha[:12]}) ...")
+            result = self.sast.ensure(project_id, sha, tree)
+            if not result.get("ran"):
+                self.jobs.note(name, f"Lab: the static pass did not run ({result.get('error')}).")
+            elif not cached:
+                self.jobs.note(
+                    name, f"Lab: static pass found {len(result.get('leads') or [])} lead(s)."
+                )
+        except Exception as exc:  # noqa: BLE001 - a lead-finder, not the hunt
+            logger.info("the static pass failed", exc_info=True)
+            self.jobs.note(name, f"Lab: the static pass did not run ({exc}).")
 
     def _check_answers(
         self, project_id: str, slot: str, lab: dict[str, Any], deployment: dict[str, Any]
@@ -348,8 +478,15 @@ class Lab:
         if not isinstance(lab, dict):
             return
         project_id = str(lab.get("project") or "")
+        # Before anything is torn down: keep what this run learned.
+        self._remember(name, project_id, lab)
         project = self.projects.get(project_id)
-        if project is None or not (project.get("deploy") or {}).get("auto_teardown", True):
+        if project is None:
+            return
+        if self._verify_after(name, lab, project):
+            # The verifier holds the slots; it tears them down when it is done.
+            return
+        if not (project.get("deploy") or {}).get("auto_teardown", True):
             return
         for slot, sha in (lab.get("slots") or {}).items():
             if self.slot_users(project_id, slot, exclude=name):
@@ -360,12 +497,84 @@ class Lab:
                     if lab.get("deployed"):
                         self.deployer.teardown(project_id, slot)
                         self.jobs.note(name, f"Lab: tore down {slot} after the scan ended.")
+                        if lab.get("oob") and not self.project_users(project_id, exclude=name):
+                            with contextlib.suppress(LabError, OSError):
+                                self.oob.stop(project_id)
                     continue
                 self.projects.remove_tree(
                     project_id, self.projects.tree_path(project_id, slot, sha)
                 )
             except LabError as exc:
                 logger.warning("lab cleanup after %s failed: %s", name, exc)
+
+    def _verify_after(self, name: str, lab: dict[str, Any], project: dict[str, Any]) -> bool:
+        """Start an independent check of what a hunt reported, if there is anything to check.
+
+        The agent that writes an exploit is the worst judge of whether it
+        runs: it has the app in a state it made itself, and it wants to be
+        finished. So a second run, with no history, re-runs each exploit
+        against the instance while that instance is still up -- which is why
+        this happens here, before teardown, and not as advice in a skill.
+        """
+        if (
+            lab.get("phase") == "verify"
+            or lab.get("kind") not in {"zero_day", "one_day", "watch_diff"}
+            or not lab.get("deployed")
+            or not (project.get("deploy") or {}).get("verify_findings", True)
+        ):
+            return False
+        run_dir = self.jobs.runs_dir / name
+        findings = lab_memory.findings_of(run_dir)
+        if not findings:
+            return False
+        listed = "\n".join(
+            f"- {f['title']}" + (f" ({f['file']})" if f["file"] else "") for f in findings[:40]
+        )
+        slots = lab.get("slots") or {}
+        ref = str(lab.get("ref") or next(iter(slots.values()), ""))
+        body = {
+            "ref": ref,
+            "phase": "verify",
+            "focus": (
+                f"The hunt '{name}' reported these {len(findings)} finding(s). Its run "
+                f"directory, including any exploit scripts it wrote, is one of your targets "
+                f"(the directory named {name}):\n{listed}"
+            ),
+            "extra_targets": [str(run_dir)],
+            "max_budget_usd": (self.jobs.read_job(name) or {}).get("request", {}).get(
+                "max_budget_usd"
+            ),
+            "verify_of": name,
+        }
+        try:
+            verifier = self.launch_zero_day(project["id"], body)
+        except (LabError, LaunchError) as exc:
+            logger.info("could not start a verifier for %s: %s", name, exc)
+            self.jobs.note(name, f"Lab: the findings were not independently checked ({exc}).")
+            return False
+        self.jobs.note(
+            name,
+            f"Lab: checking those {len(findings)} finding(s) independently in '{verifier}' "
+            "before the app is torn down.",
+        )
+        return True
+
+    def _remember(self, name: str, project_id: str, lab: dict[str, Any]) -> None:
+        """Fold a finished run's coverage and findings into the project's memory."""
+        if not project_id:
+            return
+        slots = lab.get("slots") or {}
+        sha = str(slots.get("target") or slots.get("vulnerable") or next(iter(slots.values()), ""))
+        try:
+            self.memory.absorb(
+                project_id,
+                name,
+                self.jobs.runs_dir / name,
+                sha=sha,
+                kind=str(lab.get("kind") or ""),
+            )
+        except (OSError, ValueError):
+            logger.warning("could not record what %s covered", name, exc_info=True)
 
     # -- helpers ------------------------------------------------------------------------
 
@@ -401,6 +610,7 @@ class Lab:
             "slots": slots,
             "urls": urls,
             "deployed": deployed,
+            "oob": self.oob.host(project["id"]) if deployed else "",
         }
 
     def slot_users(self, project_id: str, slot: str, *, exclude: str | None = None) -> list[str]:
@@ -416,6 +626,38 @@ class Lab:
             if uses and self.jobs.is_active(name):
                 users.append(name)
         return users
+
+    def project_users(self, project_id: str, *, exclude: str | None = None) -> list[str]:
+        """Active runs of this project, whichever slot they hold."""
+        users = []
+        for path in self.jobs.jobs_dir.glob("*.json"):
+            name = path.stem
+            if name == exclude:
+                continue
+            job = self.jobs.read_job(name) or {}
+            lab = (job.get("request") or {}).get("lab") or {}
+            if lab.get("project") == project_id and self.jobs.is_active(name):
+                users.append(name)
+        return users
+
+    def default_target(self, project_id: str, project: dict[str, Any] | None = None) -> str:
+        """What to hunt when the operator names no version: the latest release."""
+        with contextlib.suppress(LabError):
+            release = self.projects.latest_release(project_id)
+            if release:
+                return release
+        project = project or self.projects.require(project_id)
+        return str(project.get("default_branch") or "HEAD")
+
+    def known_advisories(self, project: dict[str, Any]) -> list[dict[str, str]]:
+        """The project's published advisories, cached for a few hours."""
+        repo = str(project.get("repo_url") or "")
+        cached = self._advisories.get(repo)
+        if cached and time.monotonic() - cached[0] < lab_memory.ADVISORY_TTL:
+            return cached[1]
+        found = lab_memory.advisories(repo, fetch=self.advisory_fetch)
+        self._advisories[repo] = (time.monotonic(), found)
+        return found
 
     def _check_slots(self, project_id: str, lab: dict[str, Any]) -> None:
         """A slot in use by a running scan cannot switch to another version."""
@@ -447,6 +689,14 @@ class Lab:
                 lines.append(f"Login set up by the lab: {_clip(str(recipe['credentials']), 500)}")
             if recipe.get("notes"):
                 lines.append(f"How the lab set it up: {_clip(str(recipe['notes']), 1500)}")
+        if lab.get("oob"):
+            lines.append(self.oob.text(str(lab["oob"])))
+        fixtures = str((project.get("deploy") or {}).get("fixtures") or "").strip()
+        if lab["deployed"] and fixtures:
+            lines.append(
+                "Test accounts and data the operator set up for you (use these rather than "
+                f"creating your own where they fit):\n{_clip(fixtures, 4000)}"
+            )
         if not lab["deployed"]:
             lines.append(
                 "No instance is deployed. Where a finding needs a running app, build and run the "
@@ -512,7 +762,14 @@ class Lab:
         return "\n".join(lines)
 
     def zero_day_instruction(
-        self, project: dict[str, Any], ref: str, lab: dict[str, Any], focus: str
+        self,
+        project: dict[str, Any],
+        ref: str,
+        lab: dict[str, Any],
+        focus: str,
+        *,
+        sha: str = "",
+        phase: str = "",
     ) -> str:
         lines = [
             f"LAB 0-DAY RESEARCH: {project['name']} ({project['repo_url']}) at {ref}",
@@ -525,10 +782,45 @@ class Lab:
             "running instance. Check the project's published advisories, SECURITY.md and "
             "changelog, and do not re-report a known issue as new.",
         ]
+        baseline = lab_sast.digest(self.sast.get(project["id"], sha)) if sha else ""
+        lines += ["", baseline or (
+            "The lab is running the static pass (opengrep, gitleaks) over this checkout while "
+            f"you start. Read {lab_sast.IN_TREE}/static-baseline.json in the checkout for the "
+            "results -- leads, not findings -- rather than running those tools yourself."
+        )]
+        known = lab_memory.advisory_text(self.known_advisories(project))
+        if known:
+            lines += ["", _clip(known, 4000)]
+        digest = self.memory.digest(project["id"])
+        if digest:
+            lines += ["", _clip(digest, 5000)]
+        changed = self._changed_since(project["id"], sha)
+        if changed:
+            lines += ["", changed]
+        if PHASES.get(phase):
+            lines += ["", PHASES[phase]]
         if focus.strip():
-            lines += ["", "Focus areas from the operator:", _clip(focus, 4000)]
-        lines += ["", _RULES, "", _DELIVERABLE]
+            label = "The area this run owns:" if phase == "review" else "Focus areas:"
+            lines += ["", label, _clip(focus, 6000)]
+        lines += ["", _RULES]
+        if phase != "map":
+            lines += ["", _DELIVERABLE]
         return "\n".join(lines)
+
+    def _changed_since(self, project_id: str, sha: str) -> str:
+        """What moved since the last hunt, so a second run reads the diff first."""
+        previous = self.memory.hunted(project_id)
+        if not previous or not sha or previous["sha"] == sha:
+            return ""
+        with contextlib.suppress(LabError):
+            stat = self.projects.range_text(project_id, previous["sha"], sha, max_chars=3000)
+            if stat.strip():
+                return (
+                    f"Changed since the last hunt in this lab ({previous['sha'][:12]}). New and "
+                    "changed code is where an unreviewed bug is most likely to be:\n"
+                    f"```diff\n{stat}\n```"
+                )
+        return ""
 
 
 __all__ = ["Lab"]

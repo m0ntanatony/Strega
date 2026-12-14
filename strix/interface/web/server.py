@@ -64,6 +64,7 @@ from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAut
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
 from strix.interface.web.lab import Lab
+from strix.interface.web.lab_campaign import Campaigns
 from strix.interface.web.lab_projects import LabError
 from strix.interface.web.lab_watch import Watcher
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
@@ -173,6 +174,8 @@ class WebState:
         # The open-source research lab; ``cli`` starts its commit watcher.
         self.lab = lab or Lab(data_dir, jobs)
         self.watcher = Watcher(self.lab)
+        # Phased 0-day hunts; ``cli`` resumes any that outlived a restart.
+        self.campaigns = Campaigns(data_dir, self.lab, jobs)
         self.transcripts = TranscriptCache()
         self.files = FileCache()
         self._encoded = EncodedCache()
@@ -713,7 +716,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     payload = {"log": text, "offset": end, "reset": True}
                 self._send_json(HTTPStatus.OK, {**payload, "job": state.jobs.job_status(name)})
             elif path == "/api/lab" or path.startswith("/api/lab/"):
-                status, payload = lab_routes.handle_get(state.lab, path, query)
+                status, payload = lab_routes.handle_get(state.lab, state.campaigns, path, query)
                 self._send_json(status, payload)
             elif path in {"/api/run", "/api/vulnerabilities", "/api/report", "/api/transcript",
                           "/api/approvals", "/api/agents", "/api/report/download",
@@ -972,7 +975,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
             elif path.startswith("/api/lab/"):
-                status, payload = lab_routes.handle_post(state.lab, state.watcher, path, body)
+                status, payload = lab_routes.handle_post(
+                    state.lab, state.watcher, state.campaigns, path, body
+                )
                 self._send_json(status, payload)
             elif path in {"/api/issues/update", "/api/issues/hide", "/api/issues/follow-up",
                           "/api/issues/comment", "/api/issues/comment-delete",

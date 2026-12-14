@@ -1528,6 +1528,12 @@ export interface LabProject {
     port: number | null;
     image: string | null;
     env: Record<string, string>;
+    /** Test accounts and data the operator set up for the agents to use. */
+    fixtures?: string;
+    /** Re-run each finding's exploit in a separate run before teardown. */
+    verify_findings?: boolean;
+    /** Point the app's resolver at the lab listener, for DNS-only callbacks. */
+    oob_dns?: boolean;
     auto_teardown?: boolean;
     /** Read from the image when no port is set. */
     detected_port?: number | null;
@@ -1551,6 +1557,51 @@ export interface LabProject {
     deploy: boolean;
     history: LabWatchEntry[];
   };
+}
+
+/** What earlier hunts in this lab covered, found and left open. */
+export interface LabMemory {
+  summary: {
+    surfaces: number;
+    open_leads: number;
+    findings: number;
+    runs: number;
+    updated_at?: string | null;
+    last?: { run: string; sha: string; kind: string; at: string } | null;
+  };
+  memory: {
+    surfaces: { surface: string; risk_area: string; outcome: string; evidence: string; run?: string }[];
+    findings: { title: string; severity: string; file: string; run?: string; at?: string }[];
+    runs: { run: string; sha: string; kind: string; at: string }[];
+  };
+  advisories: { id: string; cve: string; severity: string; summary: string; published: string; fixed_in: string }[];
+}
+
+/** The lab's own collaborator: what the target called back to. */
+export interface LabOob {
+  host: string;
+  running: boolean;
+  hits: { at: string; kind: string; method?: string; path?: string; name?: string; source?: string; body?: string }[];
+}
+
+/** A 0-day hunt run as map -> review (parallel) -> verify. */
+export interface LabCampaign {
+  id: string;
+  project: string;
+  project_name: string;
+  ref: string;
+  sha: string;
+  focus: string;
+  parallel: number;
+  budget: number | null;
+  state: "working" | "done" | "failed" | "stopped";
+  phase: "map" | "review" | "verify" | "done";
+  note: string;
+  runs: { name: string; phase: string; area: string; at?: string }[];
+  areas: { name: string; detail: string }[];
+  created_at: string;
+  updated_at?: string;
+  phase_at?: string;
 }
 
 export interface LabProjectSummary {
@@ -1754,10 +1805,46 @@ export interface LabLaunchParams {
   scan_mode?: "quick" | "standard" | "deep";
   max_budget_usd?: number | null;
   skills?: string[];
+  /** map/review/verify, for one phase of a campaign. */
+  phase?: string;
 }
 
 export async function launchLab(params: LabLaunchParams): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/launch", params as unknown as Record<string, unknown>), "launch_failed");
+}
+
+export async function fetchLabMemory(id: string): Promise<LabMemory> {
+  return (await getJson("/api/lab/memory?id=" + encodeURIComponent(id))) as LabMemory;
+}
+
+export async function fetchLabOob(id: string): Promise<LabOob> {
+  return (await getJson("/api/lab/oob?id=" + encodeURIComponent(id))) as LabOob;
+}
+
+export async function clearLabOob(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/oob/clear", { id }), "clear_failed");
+}
+
+export async function forgetLabMemory(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/memory/forget", { id }), "forget_failed");
+}
+
+export async function fetchLabCampaigns(id: string): Promise<{ campaigns: LabCampaign[] }> {
+  return (await getJson("/api/lab/campaigns?id=" + encodeURIComponent(id))) as { campaigns: LabCampaign[] };
+}
+
+export async function startLabCampaign(params: {
+  id: string;
+  ref?: string;
+  focus?: string;
+  parallel?: number;
+  max_budget_usd?: number | null;
+}): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/campaign/start", params as unknown as Record<string, unknown>), "campaign_failed");
+}
+
+export async function stopLabCampaign(id: string, campaign: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/campaign/stop", { id, campaign }), "stop_failed");
 }
 
 export async function setLabWatch(id: string, enabled: boolean): Promise<ActionResult> {
