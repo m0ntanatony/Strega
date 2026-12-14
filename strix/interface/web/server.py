@@ -47,7 +47,15 @@ from strix.interface.viewer.transcript import (
     read_vulnerabilities,
     severity_counts,
 )
-from strix.interface.web import extensions, goals, issues, lab_routes, settings_store, stops
+from strix.interface.web import (
+    analytics,
+    extensions,
+    goals,
+    issues,
+    lab_routes,
+    settings_store,
+    stops,
+)
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
@@ -299,6 +307,28 @@ class WebState:
             issues.overlay_path(self.data_dir, run_dir.name),
         ]
         return dict(self.files.get(("entry", str(run_dir)), paths, build))
+
+    def run_digest(self, run_dir: Path) -> dict[str, Any]:
+        """One run's contribution to the dashboard, rebuilt only when it changes."""
+        paths = [
+            run_record_path(run_dir),
+            run_dir / "vulnerabilities.json",
+            issues.overlay_path(self.data_dir, run_dir.name),
+        ]
+        return self.files.get(
+            ("digest", str(run_dir)),
+            paths,
+            lambda: analytics.run_digest(self.record(run_dir), self.findings(run_dir)),
+        )
+
+    def dashboard_payload(self, range_key: str | None) -> dict[str, Any]:
+        run_dirs = self.run_dirs()
+        digests = [self.run_digest(run_dir) for run_dir in run_dirs]
+        payload = analytics.overview(digests, range_key=analytics.clean_range(range_key))
+        # The list is already ordered findings-first, so its head is what the
+        # operator most likely wants to reopen.
+        payload["recent"] = self.runs_payload()["runs"][: analytics.RECENT_RUNS]
+        return payload
 
     def runs_payload(self) -> dict[str, Any]:
         runs = []
@@ -610,6 +640,10 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"verified": True, "email": None})
             elif path == "/api/runs":
                 self._send_json(HTTPStatus.OK, state.runs_payload())
+            elif path == "/api/dashboard":
+                self._send_json(
+                    HTTPStatus.OK, state.dashboard_payload((query.get("range") or [""])[0])
+                )
             elif path == "/api/settings":
                 self._send_json(HTTPStatus.OK, settings_store.describe())
             elif path == "/api/version":

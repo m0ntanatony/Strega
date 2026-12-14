@@ -76,6 +76,7 @@ import { ActivityView } from "@/components/web/activity/ActivityView";
 const LaunchScanView = lazy(() => import("@/components/web/LaunchScanView"));
 const SettingsView = lazy(() => import("@/components/web/SettingsView"));
 const LabView = lazy(() => import("@/components/lab/LabView"));
+const DashboardView = lazy(() => import("@/components/web/DashboardView"));
 const TrafficView = lazy(() => import("@/components/web/TrafficView"));
 
 function ViewLoading() {
@@ -96,11 +97,12 @@ export type View =
   | "settings"
   | "lab"
   | "log"
+  | "dashboard"
   // Web UI: the scan's recorded HTTP traffic.
   | "traffic";
 
 /** Views that do not render the active run's data. */
-const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "lab", "log"]);
+const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "lab", "log", "dashboard"]);
 
 const TRUST_BANNER =
   "Your findings stay on your machine. They're rendered here locally in your browser and never uploaded or stored by Strix.";
@@ -124,7 +126,7 @@ function settled(raw: Record<string, unknown>, finished: boolean): boolean {
 
 const VIEWS: ReadonlySet<string> = new Set<View>([
   "overview", "issues", "agents", "activity", "history", "email", "feedback", "launch", "settings", "lab", "log",
-  "traffic",
+  "traffic", "dashboard",
 ]);
 
 /** Where the web UI's address bar says to be, so a reload lands back there. */
@@ -528,10 +530,15 @@ export default function App() {
       {web ? (
         <WebSidebar
           runs={runs}
-          activeRun={view === "launch" || view === "settings" || view === "lab" ? null : shownRunName}
+          activeRun={STANDALONE_VIEWS.has(view) ? null : shownRunName}
           newScanActive={view === "launch"}
           settingsActive={view === "settings"}
           labActive={view === "lab"}
+          dashboardActive={view === "dashboard"}
+          onDashboard={() => {
+            setSelectedId(null);
+            userSetView("dashboard");
+          }}
           onLab={() => {
             setSelectedId(null);
             userSetView("lab");
@@ -658,7 +665,14 @@ export default function App() {
             key={web ? (activeRun ?? "launched") : `${activeRun ?? "launched"}:${view}:${selectedId ?? ""}`}
             className={cn("animate-page-in", web ? "space-y-4" : "space-y-6")}
           >
-          {view === "launch" && web ? (
+          {view === "dashboard" && web ? (
+            <Suspense fallback={<ViewLoading />}>
+              <DashboardView
+                onOpenRun={openRunFromList}
+                onNewScan={() => userSetView("launch")}
+              />
+            </Suspense>
+          ) : view === "launch" && web ? (
             <Suspense fallback={<ViewLoading />}>
               <LaunchScanView onLaunched={onLaunched} />
             </Suspense>

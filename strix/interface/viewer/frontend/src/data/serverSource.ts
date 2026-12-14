@@ -250,6 +250,31 @@ export interface RunSeverityCounts {
   low: number;
 }
 
+export type SeverityKey = "critical" | "high" | "medium" | "low";
+
+/** The Dashboard's payload: every run on this instance, aggregated. */
+export interface DashboardPayload {
+  range: string;
+  generated_at: string;
+  /** 100 less what is still open, weighted by severity. */
+  security_score: number;
+  open_issues: number;
+  open_by_severity: Record<SeverityKey, number>;
+  issues_found: number;
+  issues_fixed: number;
+  /** null when nothing is resolvable yet, shown as a dash. */
+  fix_rate: number | null;
+  scans: number;
+  scans_total: number;
+  series: ({ date: string } & Record<SeverityKey, number>)[];
+  activity: { from: string; to: string; max: number; days: { date: string; count: number }[] };
+  recent: RunListEntry[];
+}
+
+export async function fetchDashboard(range: string): Promise<DashboardPayload> {
+  return (await getJson("/api/dashboard?range=" + encodeURIComponent(range))) as DashboardPayload;
+}
+
 export interface RunListEntry {
   name: string;
   /** Web UI only: a process for this run is alive. */

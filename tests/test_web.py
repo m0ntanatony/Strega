@@ -459,6 +459,51 @@ def test_the_goals_of_a_run_are_served_and_settled_over_http(
     assert state.goals.status("goal-run") is None
 
 
+def test_the_dashboard_aggregates_every_run_and_honours_triage(
+    web: tuple[Client, WebState],
+) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "scan-a")
+    _make_run(state.data_dir, "scan-b")
+
+    status, payload, _ = client.request("/api/dashboard")
+    assert status == 200, payload
+    assert payload["scans_total"] == 2
+    # _make_run files one high finding per run, untouched, so both are open.
+    assert payload["open_issues"] == 2
+    assert payload["open_by_severity"]["high"] == 2
+    assert payload["security_score"] == 86.0
+    # Two found and none fixed is a real 0%, not "no data".
+    assert payload["fix_rate"] == 0.0
+    assert len(payload["recent"]) == 2
+    assert len(payload["series"]) == 30, "the default window is 30 days"
+
+    # Marking one fixed moves the score, the open count and the fix rate.
+    status, _, _ = client.request(
+        "/api/issues/update", {"run": "scan-a", "id": "v1", "changes": {"status": "fixed"}}
+    )
+    assert status == 200
+    _, payload, _ = client.request("/api/dashboard")
+    assert payload["open_issues"] == 1
+    assert payload["security_score"] == 93.0
+    assert payload["fix_rate"] == 50.0
+
+    # Dismissing the other takes it out of both sides of the rate.
+    status, _, _ = client.request("/api/issues/hide", {"run": "scan-b", "id": "v1"})
+    assert status == 200
+    _, payload, _ = client.request("/api/dashboard")
+    assert payload["open_issues"] == 0
+    assert payload["security_score"] == 100.0
+    assert payload["fix_rate"] == 100.0
+
+    _, short, _ = client.request("/api/dashboard?range=7d")
+    assert short["range"] == "7d"
+    assert len(short["series"]) == 7
+    _, bad, _ = client.request("/api/dashboard?range=wat")
+    assert bad["range"] == "30d", "an unknown range falls back instead of failing"
+
+
 def test_launch_validation() -> None:
     with pytest.raises(LaunchError):
         LaunchRequest.from_payload({"targets": []})
