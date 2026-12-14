@@ -280,7 +280,25 @@ export interface Goal {
   waived: boolean;
   evidence: string[];
   missing: string;
-  next_steps: string;
+}
+
+export interface GoalLead {
+  id: string;
+  goal: string;
+  /** Ids of the findings, coverage rows or notes this lead was built on. */
+  from: string[];
+  /** What was found. */
+  lead: string;
+  /** The action that follows from it. */
+  test: string;
+  /** open | confirmed | refuted | blocked */
+  status: string;
+  evidence: string[];
+  note: string;
+  /** Whether the agents have been handed it yet. */
+  sent: boolean;
+  opened_at?: string;
+  closed_at?: string;
 }
 
 export interface GoalStatus {
@@ -293,6 +311,10 @@ export interface GoalStatus {
   met: number;
   total: number;
   goals: Goal[];
+  /** Follow-up work the review derived from what the scan filed, newest first. */
+  leads: GoalLead[];
+  leads_open: number;
+  leads_answered: number;
   updated_at: string | null;
 }
 

@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { Check, CircleDashed, Flag, Loader2, Pause, Play, X } from "lucide-react";
+import { ArrowRight, Check, CircleDashed, Flag, Loader2, Pause, Play, Slash, X } from "lucide-react";
 import {
   continueGoals,
   pauseGoals,
   setGoals,
   waiveGoal,
   type Goal,
+  type GoalLead,
   type GoalStatus,
 } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
@@ -63,7 +64,8 @@ export function GoalsPanel({
         <h2 className="text-sm font-semibold text-white">Goals</h2>
         <span className="text-xs text-[#888]">
           {goals.met} of {goals.total} met
-          {live && goals.max_rounds ? ` · round ${goals.round} of ${goals.max_rounds}` : ""}
+          {goals.leads_open > 0 ? ` · ${goals.leads_open} lead${goals.leads_open === 1 ? "" : "s"} open` : ""}
+          {live ? ` · round ${goals.round}${goals.max_rounds ? ` of ${goals.max_rounds}` : ""}` : ""}
         </span>
         <span
           className={cn(
@@ -125,6 +127,8 @@ export function GoalsPanel({
         </ul>
       )}
 
+      {!editing && goals.leads.length > 0 && <Leads leads={goals.leads} />}
+
       {!editing && goals.state === "stopped" && open.length > 0 && (
         <p className="mt-3 text-xs text-[#777]">
           Continue gives it another stretch of rounds on the same run. Waive a goal instead when the
@@ -157,12 +161,6 @@ function GoalRow({ goal, busy, onWaive }: { goal: Goal; busy: boolean; onWaive: 
             <p className="mt-1 text-xs text-[#999]">
               <span className="text-[#777]">Still missing: </span>
               {goal.missing}
-            </p>
-          )}
-          {!goal.met && !goal.waived && goal.next_steps && (
-            <p className="mt-1 text-xs text-[#999]">
-              <span className="text-[#777]">Doing next: </span>
-              {goal.next_steps}
             </p>
           )}
         </div>
@@ -240,5 +238,76 @@ function SmallButton({
     >
       {children}
     </button>
+  );
+}
+
+const LEAD_MARK: Record<string, { icon: typeof Check; className: string; label: string }> = {
+  confirmed: { icon: Check, className: "text-[#4ade80]", label: "held up" },
+  refuted: { icon: X, className: "text-[#777]", label: "did not hold" },
+  blocked: { icon: Slash, className: "text-[#eab308]", label: "blocked" },
+};
+
+/**
+ * Follow-up work the review derived from what the scan filed: a leaked token
+ * becomes "find out what it reaches". Open ones are what the agents are
+ * holding; answered ones are kept so the same ground is not covered twice.
+ */
+function Leads({ leads }: { leads: GoalLead[] }) {
+  const [showAnswered, setShowAnswered] = useState(false);
+  const open = leads.filter((lead) => lead.status === "open");
+  const answered = leads.filter((lead) => lead.status !== "open");
+  const shown = showAnswered ? [...open, ...answered] : open;
+  if (leads.length === 0) return null;
+  return (
+    <div className="mt-4 border-t border-[#1d1d1d] pt-3">
+      <div className="flex items-center gap-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-[#777]">
+          Leads from what it found
+        </h3>
+        {answered.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setShowAnswered((v) => !v)}
+            className="text-[11px] text-[#777] transition-colors hover:text-white"
+          >
+            {showAnswered ? "hide" : "show"} {answered.length} answered
+          </button>
+        )}
+      </div>
+      {open.length === 0 && !showAnswered && (
+        <p className="mt-2 text-xs text-[#777]">Nothing open — every lead so far is answered.</p>
+      )}
+      <ul className="mt-2 space-y-1.5">
+        {shown.map((lead) => {
+          const mark = LEAD_MARK[lead.status];
+          const Icon = mark?.icon ?? ArrowRight;
+          return (
+            <li key={lead.id} className="flex items-start gap-2 text-xs">
+              <Icon
+                className={cn("mt-0.5 h-3 w-3 shrink-0", mark?.className ?? "text-[#60a5fa]")}
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <p className={cn(mark ? "text-[#888]" : "text-[#ccc]")}>
+                  <span className="text-[#666]">[{lead.id}] </span>
+                  {lead.test}
+                </p>
+                {lead.lead && <p className="mt-0.5 text-[#777]">Because: {lead.lead}</p>}
+                {mark && (
+                  <p className="mt-0.5 text-[#666]">
+                    {mark.label}
+                    {lead.note ? ` — ${lead.note}` : ""}
+                    {lead.evidence.length > 0 ? ` (${lead.evidence.join(", ")})` : ""}
+                  </p>
+                )}
+                {!mark && !lead.sent && (
+                  <p className="mt-0.5 text-[#666]">queued for the agents</p>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }

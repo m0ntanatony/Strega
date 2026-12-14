@@ -95,27 +95,47 @@ rebuilds.
 ## Goals: keeping a scan going until it is actually done
 
 A scan normally ends when its lead agent decides it is finished. **Goals**
-(on the New scan form, one per line) change what "finished" means:
+(on the New scan form, one per line) change what "finished" means.
 
-- The goals go to the lead agent with its instructions, so it works toward
-  them from the start.
-- Each time the scan process ends, the configured model reads the goals
-  against what the scan filed — findings, coverage rows, the final summary —
-  and marks a goal met only when it can cite a finding id or coverage entry
-  that really exists. A goal cannot be closed by assertion.
-- While a goal is open the **same run** is picked back up (never a new one,
-  so findings stay together) with what is missing and what to try next. The
-  agents keep everything they already know.
-- It stops when every goal is met or waived, after the round limit (10 by
-  default), when two rounds in a row file nothing new, or when you stop the
-  scan — stopping puts the goals on hold rather than resuming.
+The goals go to the lead agent with its instructions, so it works toward them
+from the start. From then on the server reviews what the scan has filed --
+findings, coverage rows, the agents' notes -- and does two things with it:
 
-The Goals panel on the run shows where it stands. **Waive** settles a goal
-that cannot be met (the access it needs does not exist), **Continue** gives
-it another stretch of rounds, and **Edit** changes the goals mid-run; a goal
-already met keeps its verdict while its wording is unchanged.
+- **Judges the goals.** A goal is met only when the review cites a finding id
+  or coverage entry that really exists; citations that match nothing are
+  dropped, so a goal cannot be closed by assertion.
+- **Turns each new fact into the next test.** Every *lead* is one hypothesis:
+  what was found, and the action that follows. A token found in a repository
+  becomes "call the API with it and list what it reaches"; a newly found host
+  becomes "enumerate and test this host"; a confirmed bug becomes "what does
+  this give access to next". A lead already proposed or answered is never
+  proposed again.
 
-Goals are a web-UI loop: the engine only ever sees them as instructions.
+Open leads reach the agents two ways. While the scan is running they are sent
+to its lead agent over the control channel, so a fact becomes work while the
+agents that found it are still alive. When the scan stops with a goal open,
+the **same run** is picked back up (never a new one, so findings stay
+together) with the goals, what is missing, and every open lead as its work
+list. Each lead carries a tag (`[h3]`) that the agents put on the coverage
+row that closes it.
+
+It settles when every goal is met or waived. It gives up on its own only when
+it is stuck — three rounds in a row that file nothing new and answer no lead —
+or at a round cap, if you set one on the form; left empty there is none.
+Stopping the scan holds the goals rather than resuming them.
+
+The Goals panel on the run shows where it stands: each goal with the evidence
+that proved it or what is still missing, and the leads with the action each
+one calls for. **Waive** settles a goal that cannot be met (the access it
+needs does not exist) and blocks its leads, **Continue** picks the pursuit
+back up, and **Edit** changes the goals mid-run — a goal already met keeps its
+verdict while its wording is unchanged, and leads survive the edit.
+
+Reviews of a running scan are model calls, one per scan at most every five
+minutes.
+
+Goals are a web-UI loop: the engine only ever sees them as instructions and
+steering messages.
 
 ## Traffic and evidence
 

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sys
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from strix.interface.web import goals as goal_rules
+from strix.interface.web.control import ScanControlServer
 from strix.interface.web.goals import GoalKeeper, clean_goals, clean_rounds
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest
 
@@ -101,8 +105,11 @@ def test_goals_are_parsed_from_a_list_or_from_lines() -> None:
         clean_goals([f"goal {i}" for i in range(goal_rules.MAX_GOALS + 1)])
     with pytest.raises(ValueError, match="limited to"):
         clean_goals(["x" * (goal_rules.MAX_GOAL_CHARS + 1)])
-    with pytest.raises(ValueError, match="between 1 and"):
-        clean_rounds(0)
+    # 0 (or blank) means no round cap at all; a negative cap is rejected.
+    assert clean_rounds(0) == 0
+    assert clean_rounds("") == 0
+    with pytest.raises(ValueError, match="between 0 and"):
+        clean_rounds(-1)
 
 
 def test_the_goals_ride_along_with_the_scan_instruction() -> None:
@@ -149,19 +156,13 @@ def test_a_goal_is_only_met_when_its_evidence_was_really_filed() -> None:
                 "goals": [
                     {"id": "g1", "met": True, "evidence": ["v1"]},
                     # Claims the goal is met but cites nothing that exists.
-                    {
-                        "id": "g2",
-                        "met": True,
-                        "evidence": ["v9"],
-                        "missing": "nothing",
-                        "next_steps": "none",
-                    },
+                    {"id": "g2", "met": True, "evidence": ["v9"], "missing": "nothing"},
                 ],
                 "progress": "One down.",
             }
         ]
     )
-    state = goal_rules.judge(state, payload, ask)
+    state = goal_rules.review(state, payload, ask)
     assert state["goals"][0]["met"] is True
     assert state["goals"][0]["evidence"] == ["v1"]
     assert state["goals"][1]["met"] is False
@@ -217,7 +218,14 @@ def test_an_unmet_goal_resumes_the_scan_with_what_is_missing(jobs: JobManager) -
                         "met": False,
                         "evidence": [],
                         "missing": "117 of the 118 repos were never read",
-                        "next_steps": "clone them all and run a secret scanner over the history",
+                    }
+                ],
+                "new": [
+                    {
+                        "goal": "g1",
+                        "from": ["c1"],
+                        "lead": "118 public repos enumerated, 1 read",
+                        "test": "clone them all and run a secret scanner over the history",
                     }
                 ],
                 "progress": "Enumerated but not drained.",
@@ -252,6 +260,7 @@ def test_an_unmet_goal_resumes_the_scan_with_what_is_missing(jobs: JobManager) -
     assert f"--resume={run}" in rounds[1]
     assert "117 of the 118 repos were never read" in second
     assert "clone them all and run a secret scanner" in second
+    assert "[h1]" in second, "the lead carries the tag that closes it"
     assert "do not start over" in second
     # One run, not two: findings stay together.
     assert {path.name for path in jobs.runs_dir.iterdir()} == {run}
@@ -291,7 +300,7 @@ def test_pursuit_stops_at_the_round_limit_and_the_operator_can_extend_it(
     keeper.adopt(run)
     _wait(lambda: (keeper.status(run) or {}).get("state") == "stopped")
     status = keeper.status(run) or {}
-    assert "1 rounds" in status["error"]
+    assert "1-round limit" in status["error"]
     assert len(_rounds(data_dir)) == 1
 
     # Continue gives it another stretch, from the same run.
@@ -300,7 +309,7 @@ def test_pursuit_stops_at_the_round_limit_and_the_operator_can_extend_it(
     assert f"--resume={run}" in _rounds(data_dir)[1]
 
 
-def test_quiet_rounds_stop_the_pursuit(jobs: JobManager) -> None:
+def test_a_stuck_pursuit_gives_up(jobs: JobManager) -> None:
     data_dir = jobs.runs_dir.parent
     ask = _scripted([{"goals": [{"id": "g1", "met": False, "missing": "no progress"}]}])
     keeper = GoalKeeper(data_dir, jobs, ask=ask)
@@ -312,9 +321,8 @@ def test_quiet_rounds_stop_the_pursuit(jobs: JobManager) -> None:
     keeper.adopt(run)
     _wait(lambda: (keeper.status(run) or {}).get("state") == "stopped")
     status = keeper.status(run) or {}
-    assert "no new finding" in status["error"]
-    # Round 1 plus one more that also filed nothing, then it gives up.
-    assert len(_rounds(data_dir)) == goal_rules.STALL_ROUNDS
+    assert "filed nothing new and answered no lead" in status["error"]
+    assert len(_rounds(data_dir)) == goal_rules.STUCK_ROUNDS
 
 
 def test_stopping_the_scan_puts_its_goals_on_hold(jobs: JobManager) -> None:
@@ -391,3 +399,357 @@ def test_editing_goals_keeps_the_verdict_on_the_ones_that_did_not_change(
 
     assert keeper.set_goals(run, [])["goals"] is None
     assert keeper.status(run) is None
+
+
+# -- leads: each new fact becomes the next test ---------------------------------
+
+
+def test_each_new_fact_becomes_a_lead_with_the_action_that_follows() -> None:
+    state = goal_rules.new_state(["Find secrets and prove what they unlock"])
+    payload = {
+        "findings": [],
+        "coverage_rows": [
+            {"entry_id": "c1", "surface": "gitlab public projects (118)", "outcome": "reported"}
+        ],
+        "notes": [{"id": "n1", "title": "token", "content": "glpat-… in ci.yml of repo acme/api"}],
+    }
+    ask = _scripted(
+        [
+            {
+                "goals": [{"id": "g1", "met": False, "missing": "the token was never used"}],
+                "new": [
+                    {
+                        "goal": "g1",
+                        "from": ["n1"],
+                        "lead": "a GitLab token sits in acme/api's CI config",
+                        "test": "call /api/v4/user and /api/v4/projects and list what it reaches",
+                    },
+                    {
+                        "goal": "g1",
+                        "from": ["c1"],
+                        "lead": "117 of the 118 repos were never read",
+                        "test": "clone them all and scan the full history for secrets",
+                    },
+                ],
+                "progress": "A token is in hand but untested.",
+            }
+        ]
+    )
+    state = goal_rules.review(state, payload, ask)
+    leads = goal_rules.open_leads(state)
+    assert [lead["id"] for lead in leads] == ["h1", "h2"]
+    assert leads[0]["from"] == ["n1"]
+    assert "api/v4/user" in leads[0]["test"]
+    # The lead is work, so it is not delivered until something sends it.
+    assert all(not lead["sent"] for lead in leads)
+
+
+def test_the_same_lead_is_never_opened_twice() -> None:
+    state = goal_rules.new_state(["Find secrets"])
+    payload = {"findings": [], "coverage_rows": [], "notes": [{"id": "n1", "title": "t"}]}
+    proposal = {
+        "goals": [],
+        "new": [
+            {
+                "goal": "g1",
+                "from": ["n1"],
+                "lead": "a GitLab token sits in acme/api",
+                "test": "call the GitLab API with the token and list what it reaches",
+            }
+        ],
+    }
+    # The same lead, reworded, on a later round.
+    again = {
+        "goals": [],
+        "new": [
+            {
+                "goal": "g1",
+                "from": ["n1"],
+                "lead": "the GitLab token in acme/api",
+                "test": "use the token to call the GitLab API and list what it can reach",
+            },
+            {
+                "goal": "g1",
+                "from": ["n1"],
+                "lead": "the runner registration endpoint is open",
+                "test": "register a runner and read the jobs it is handed",
+            },
+        ],
+    }
+    state = goal_rules.review(state, payload, _scripted([proposal]))
+    state = goal_rules.review(state, payload, _scripted([again]))
+    tests = [lead["test"] for lead in goal_rules.open_leads(state)]
+    assert len(tests) == 2, tests
+    assert any("register a runner" in t for t in tests)
+
+
+def test_a_lead_is_answered_only_by_evidence_that_was_filed() -> None:
+    state = goal_rules.new_state(["Find secrets"])
+    state["leads"] = [
+        {
+            "id": f"h{i}",
+            "goal": "g1",
+            "from": [],
+            "lead": f"lead {i}",
+            "test": f"test {i}",
+            "status": "open",
+            "evidence": [],
+            "note": "",
+            "sent": True,
+        }
+        for i in (1, 2, 3)
+    ]
+    state["lead_seq"] = 3
+    payload = {"findings": [{"id": "v1", "title": "token works"}], "coverage_rows": [], "notes": []}
+    ask = _scripted(
+        [
+            {
+                "goals": [],
+                "answered": [
+                    {"id": "h1", "status": "confirmed", "evidence": ["v1"]},
+                    # Claims it was checked, but points at nothing that exists.
+                    {"id": "h2", "status": "refuted", "evidence": ["v9"]},
+                    # Blocked is the reviewer's own call and needs no citation.
+                    {"id": "h3", "status": "blocked", "note": "needs an account we do not have"},
+                ],
+            }
+        ]
+    )
+    state = goal_rules.review(state, payload, ask)
+    by_id = {lead["id"]: lead for lead in state["leads"]}
+    assert by_id["h1"]["status"] == "confirmed"
+    assert by_id["h2"]["status"] == "open", "an uncitable answer does not close a lead"
+    assert by_id["h3"]["status"] == "blocked"
+    assert by_id["h3"]["note"] == "needs an account we do not have"
+    assert state["answered_now"] == 2
+
+
+def test_answering_a_lead_counts_as_progress_even_with_nothing_newly_filed() -> None:
+    state = goal_rules.new_state(["Find an RCE"])
+    state["last_filed"] = {"findings": 1, "coverage": 2}
+    state["answered_now"] = 1
+    GoalKeeper._mark_progress(state, {"findings": 1, "coverage": 2})
+    assert state["stuck_rounds"] == 0
+
+    state["answered_now"] = 0
+    GoalKeeper._mark_progress(state, {"findings": 1, "coverage": 2})
+    assert state["stuck_rounds"] == 1
+
+
+def test_leads_for_a_met_or_waived_goal_are_not_pursued(jobs: JobManager) -> None:
+    state = goal_rules.new_state(["Find secrets", "Find an RCE"])
+    state["goals"][0]["met"] = True
+    payload = {"findings": [], "coverage_rows": [], "notes": []}
+    ask = _scripted(
+        [
+            {
+                "goals": [],
+                "new": [
+                    {"goal": "g1", "lead": "more secrets", "test": "keep looking for secrets"},
+                    {"goal": "g2", "lead": "an upload form", "test": "test the upload for RCE"},
+                ],
+            }
+        ]
+    )
+    state = goal_rules.review(state, payload, ask)
+    assert [lead["goal"] for lead in goal_rules.open_leads(state)] == ["g2"]
+
+    keeper = GoalKeeper(jobs.runs_dir.parent, jobs, ask=ask)
+    run = "waiver"
+    (jobs.runs_dir / run).mkdir(parents=True)
+    (jobs.runs_dir / run / "run.json").write_text("{}", encoding="utf-8")
+    keeper.store.write(run, state)
+    keeper.waive(run, "g2")
+    stored = keeper.store.read(run) or {}
+    assert [lead["status"] for lead in stored["leads"]] == ["blocked"]
+
+
+def test_leads_survive_a_goal_edit(jobs: JobManager) -> None:
+    keeper = GoalKeeper(jobs.runs_dir.parent, jobs, ask=_scripted([{"goals": []}]))
+    run = "kept"
+    (jobs.runs_dir / run).mkdir(parents=True)
+    (jobs.runs_dir / run / "run.json").write_text("{}", encoding="utf-8")
+    keeper.start(run, ["Find secrets", "Find an RCE"], 0)
+    state = keeper.store.read(run) or {}
+    state["leads"] = [
+        {
+            "id": "h1", "goal": "g1", "from": [], "lead": "a token", "test": "use it",
+            "status": "open", "evidence": [], "note": "", "sent": True,
+        },
+        {
+            "id": "h2", "goal": "g2", "from": [], "lead": "an upload", "test": "test it",
+            "status": "open", "evidence": [], "note": "", "sent": True,
+        },
+    ]
+    state["lead_seq"] = 2
+    keeper.store.write(run, state)
+
+    # "Find an RCE" is dropped; its lead goes with it, the other one stays.
+    keeper.set_goals(run, ["Find secrets", "Take over an account"])
+    stored = keeper.store.read(run) or {}
+    assert [lead["id"] for lead in stored["leads"]] == ["h1"]
+    assert stored["leads"][0]["goal"] == stored["goals"][0]["id"]
+    # Ids keep counting up, so a dropped lead is never proposed under an old id.
+    assert stored["lead_seq"] == 2
+
+
+def test_the_reviewer_reads_the_agents_notes(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    (run_dir / ".state").mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    (run_dir / ".state" / "notes.json").write_text(
+        json.dumps(
+            {"n1": {"title": "GitLab token", "category": "credential", "content": "glpat-xxx"}}
+        ),
+        encoding="utf-8",
+    )
+    payload, _counts = goal_rules._summarize(run_dir)
+    assert payload["notes"] == [
+        {"id": "n1", "title": "GitLab token", "category": "credential", "content": "glpat-xxx"}
+    ]
+    # A note is citable, so a lead may be built on it.
+    assert "n1" in goal_rules._known_ids(payload)
+
+
+# -- live: leads reach a scan that is still running -----------------------------
+
+
+class _FakeCoordinator:
+    """Just enough of the coordinator for the control channel to steer."""
+
+    _lock = asyncio.Lock()
+
+    def __init__(self) -> None:
+        self.names: dict[str, str] = {}
+        self.parent_of: dict[str, str | None] = {"root": None, "child": "root"}
+        self.runtimes: dict[str, Any] = {}
+        self.statuses = {"root": "running", "child": "running"}
+        self.action_approvals = None
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+
+    def _unreachable_locked(self, agent_id: str) -> bool:
+        del agent_id
+        return False
+
+    async def send(self, agent_id: str, message: dict[str, Any]) -> bool:
+        self.sent.append((agent_id, message))
+        return True
+
+
+def test_a_running_scan_is_handed_its_new_leads_without_waiting_for_it_to_stop(
+    jobs: JobManager,
+) -> None:
+    data_dir = jobs.runs_dir.parent
+    run = "live-run"
+    run_dir = jobs.runs_dir / run
+    (run_dir / ".state").mkdir(parents=True)
+    (run_dir / "run.json").write_text(
+        json.dumps({"run_name": run, "status": "running"}), encoding="utf-8"
+    )
+    (run_dir / ".state" / "notes.json").write_text(
+        json.dumps({"n1": {"title": "token", "content": "glpat-xxx in acme/api"}}),
+        encoding="utf-8",
+    )
+    # A live scan, as the job manager sees one: this process is alive.
+    jobs._update_job(run, run_name=run, state="running", pid=os.getpid())
+
+    ask = _scripted(
+        [
+            {
+                "goals": [{"id": "g1", "met": False, "missing": "the token was never used"}],
+                "new": [
+                    {
+                        "goal": "g1",
+                        "from": ["n1"],
+                        "lead": "a GitLab token is in acme/api",
+                        "test": "call the GitLab API with it and list what it reaches",
+                    }
+                ],
+                "progress": "A token is in hand.",
+            },
+            # The second review has nothing new to add.
+            {"goals": [{"id": "g1", "met": False}], "new": []},
+        ]
+    )
+    keeper = GoalKeeper(data_dir, jobs, ask=ask, review_seconds=0)
+    keeper.start(run, ["Find secrets and prove what they unlock"], 0)
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    coordinator = _FakeCoordinator()
+    control = ScanControlServer(run_dir, coordinator, loop)
+    control.start()
+    try:
+        keeper.tick()
+        keeper.wait(run)
+        assert coordinator.sent, "the root agent was never handed the lead"
+        agent_id, message = coordinator.sent[0]
+        assert agent_id == "root", "only the root agent takes a work list"
+        assert "call the GitLab API with it" in message["content"]
+        assert "[h1]" in message["content"]
+        assert "NEW LEADS" in message["content"]
+
+        # Delivered once: a second look does not re-send it.
+        keeper.tick()
+        keeper.wait(run)
+        assert len(coordinator.sent) == 1
+        stored = keeper.store.read(run) or {}
+        assert stored["leads"][0]["sent"] is True
+        assert stored["state"] == "pursuing", "reviewing a live scan does not end it"
+        # The scan is still running, so nothing was resumed behind its back.
+        assert not _rounds(data_dir)
+    finally:
+        control.stop()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
+def test_a_dead_control_channel_does_not_break_the_review(jobs: JobManager) -> None:
+    """The scan ended between the look and the steer: the exit hook takes over."""
+    data_dir = jobs.runs_dir.parent
+    run = "gone"
+    run_dir = jobs.runs_dir / run
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    jobs._update_job(run, run_name=run, state="running", pid=os.getpid())
+    ask = _scripted(
+        [
+            {
+                "goals": [{"id": "g1", "met": False}],
+                "new": [{"goal": "g1", "lead": "x", "test": "look at the admin API"}],
+            }
+        ]
+    )
+    keeper = GoalKeeper(data_dir, jobs, ask=ask, review_seconds=0)
+    keeper.start(run, ["Find an RCE"], 0)
+    keeper.tick()
+    keeper.wait(run)
+    stored = keeper.store.read(run) or {}
+    # The lead is recorded and still undelivered, so the resume will carry it.
+    assert stored["leads"][0]["test"] == "look at the admin API"
+    assert stored["leads"][0]["sent"] is False
+    assert stored["state"] == "pursuing"
+
+
+def test_live_reviews_can_be_switched_off(
+    jobs: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """STRIX_GOAL_REVIEW_SECONDS=0 leaves only the review when the scan stops."""
+    monkeypatch.setenv("STRIX_GOAL_REVIEW_SECONDS", "0")
+    run = "quiet"
+    run_dir = jobs.runs_dir / run
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    jobs._update_job(run, run_name=run, state="running", pid=os.getpid())
+
+    def ask(system: str, question: str) -> str:
+        del system, question
+        raise AssertionError("a running scan must not be reviewed when it is off")
+
+    keeper = GoalKeeper(jobs.runs_dir.parent, jobs, ask=ask)
+    keeper.start(run, ["Find an RCE"], 0)
+    keeper.tick()
+    keeper.wait(run)
+    assert (keeper.status(run) or {})["leads"] == []

@@ -271,7 +271,7 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
 
         <Field
           label="Goals"
-          hint="One per line. The scan is not over when its agent stops: what it filed is checked against these, and it is picked up again with whatever is missing."
+          hint="One per line. The scan is not over when its agent stops: what it filed is checked against these, each new fact becomes follow-up work, and it is picked up again until they are met."
         >
           <textarea
             value={goals}
@@ -282,15 +282,15 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
           />
           {goalList.length > 0 && (
             <div className="mt-2 flex items-center gap-2 text-xs text-[#888]">
-              <span>Give up after</span>
+              <span>Optional: give up after</span>
               <input
                 value={goalRounds}
                 onChange={(e) => setGoalRounds(e.target.value.replace(/[^0-9]/g, ""))}
                 inputMode="numeric"
-                placeholder="10"
+                placeholder="none"
                 className={cn(inputClass, "w-16 py-1 text-xs")}
               />
-              <span>rounds with a goal still open (you can continue by hand).</span>
+              <span>rounds. Left empty it keeps going until the goals are met or it is stuck.</span>
             </div>
           )}
         </Field>
