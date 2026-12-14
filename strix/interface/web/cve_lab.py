@@ -21,11 +21,13 @@ for the lab to diff, and the answer is that there is no 1-day to build.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import threading
 import time
+import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -139,6 +141,10 @@ def advisory_of(wanted: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class StoppedError(Exception):
+    """Raised inside a hunt's thread when the operator stops it."""
+
+
 class Hunts:
     """Fully automatic 1-day hunts, one background thread per CVE."""
 
@@ -158,6 +164,12 @@ class Hunts:
         self._sleep = sleep
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
+        # Asked to stop, and asked to give up on deploying, per CVE.
+        # One writer at a time per hunt file: the pipeline thread saves
+        # progress while a request may be stopping the same hunt.
+        self._io = threading.Lock()
+        self._stops: dict[str, threading.Event] = {}
+        self._skips: dict[str, threading.Event] = {}
         # Hunts run side by side, but a deployment builds images and starts
         # containers: too many at once and the machine running the lab, not the
         # hunt, is what gives out.
@@ -218,12 +230,15 @@ class Hunts:
         return [h for h in self.all() if h.get("state") in {"working", "running"}]
 
     def _save(self, hunt: dict[str, Any], **changes: Any) -> dict[str, Any]:
+        if "stage" in changes and changes["stage"] != hunt.get("stage"):
+            changes["stage_at"] = datetime.now(UTC).isoformat(timespec="seconds")
         hunt.update(changes)
         hunt["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
         path = self._path(hunt["cve"])
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(hunt, indent=1), encoding="utf-8")
-        tmp.replace(path)
+        with self._io:
+            tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_text(json.dumps(hunt, indent=1), encoding="utf-8")
+            tmp.replace(path)
         return hunt
 
     def _note(self, hunt: dict[str, Any], text: str) -> None:
@@ -312,12 +327,60 @@ class Hunts:
 
     def _spawn(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> threading.Thread:
         """Start the pipeline thread. The caller holds the lock."""
+        cve = str(hunt["cve"])
+        self._stops[cve] = threading.Event()
+        self._skips[cve] = threading.Event()
         thread = threading.Thread(
-            target=self._run, args=(hunt, wanted), name=f"hunt-{hunt['cve']}", daemon=True
+            target=self._run, args=(hunt, wanted), name=f"hunt-{cve}", daemon=True
         )
         self._threads[str(hunt["cve"])] = thread
         thread.start()
         return thread
+
+    def stop(self, raw: Any) -> dict[str, Any]:
+        """Stop a hunt. What it has built stays; nothing new is started."""
+        cve = clean_cve(raw)
+        hunt = self.get(cve)
+        if hunt is None:
+            raise NotFoundError(f"No hunt has been started for {cve}.")
+        if hunt.get("state") not in {"working", "queued"}:
+            return hunt
+        event = self._stops.get(cve)
+        if event is not None:
+            event.set()
+        pid = hunt.get("project_id")
+        if pid:
+            # The setup agent is the part that takes the time; let it go now
+            # rather than at the end of whatever it is in the middle of.
+            with contextlib.suppress(LabError, OSError, KeyError):
+                self.lab.setup.stop(str(pid))
+        if cve not in self._threads:
+            # Nothing is running it: record the stop here, since no one else will.
+            return self._save(hunt, state="stopped", error=None)
+        # Otherwise the hunt's own thread writes the outcome, so the file has
+        # one writer and the stop cannot overwrite later progress.
+        return self.get(cve) or hunt
+
+    def skip_deploy(self, raw: Any) -> dict[str, Any]:
+        """Give up on deploying and let the agents work from the source."""
+        cve = clean_cve(raw)
+        hunt = self.get(cve)
+        if hunt is None:
+            raise NotFoundError(f"No hunt has been started for {cve}.")
+        if hunt.get("state") != "working":
+            return hunt
+        event = self._skips.get(cve)
+        if event is None:
+            raise NotFoundError("That hunt is not running here any more.")
+        # Only the flag: the deploy loop owns the setup agent and lets it go
+        # when it sees this, so it is never told twice.
+        event.set()
+        return self.get(cve) or hunt
+
+    def _check_stop(self, hunt: dict[str, Any]) -> None:
+        event = self._stops.get(str(hunt["cve"]))
+        if event is not None and event.is_set():
+            raise StoppedError
 
     def wait(self, raw: Any, timeout: float | None = None) -> None:
         thread = self._threads.get(clean_cve(raw))
@@ -329,15 +392,22 @@ class Hunts:
     def _run(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> None:
         try:
             self._pipeline(hunt, wanted)
+        except StoppedError:
+            self._note(hunt, "Stopped.")
+            self._save(hunt, state="stopped", error=None)
         except (LabError, NotFoundError, ValueError, OSError) as exc:
             self._save(hunt, state="failed", error=str(exc)[:600])
         except Exception as exc:
             logger.exception("1-day hunt for %s failed", hunt["cve"])
             self._save(hunt, state="failed", error=f"Unexpected error: {exc}"[:600])
         finally:
-            self._threads.pop(hunt["cve"], None)
+            cve = str(hunt["cve"])
+            self._threads.pop(cve, None)
+            self._stops.pop(cve, None)
+            self._skips.pop(cve, None)
 
     def _pipeline(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> None:
+        self._check_stop(hunt)
         project, created = ensure_project(self.lab, wanted["repo"])
         pid = project["id"]
         self._save(hunt, stage="cloning", project_id=pid, project_name=project.get("name"))
@@ -346,7 +416,7 @@ class Hunts:
         if project.get("state") == "error":
             # An earlier clone failed; one more try before giving up.
             self.lab.projects.reclone(pid)
-        project = self._until_cloned(pid)
+        project = self._until_cloned(hunt, pid)
 
         try:
             fix = self.lab.projects.resolve(pid, wanted["fix"])
@@ -364,10 +434,12 @@ class Hunts:
         if refs["note"]:
             self._note(hunt, refs["note"])
 
+        self._check_stop(hunt)
         self._save(hunt, stage="deploying", fix=fix, vulnerable=vulnerable)
         deployed = self._deploy(hunt, project, vulnerable)
         self._save(hunt, deployed=deployed)
 
+        self._check_stop(hunt)
         self._save(hunt, stage="launching")
         run = self.lab.launch_one_day(
             pid,
@@ -381,7 +453,7 @@ class Hunts:
         self._note(hunt, f"Agents started: {run}")
         self._save(hunt, stage="running", state="running", run=run)
 
-    def _until_cloned(self, pid: str) -> dict[str, Any]:
+    def _until_cloned(self, hunt: dict[str, Any], pid: str) -> dict[str, Any]:
         deadline = time.monotonic() + CLONE_TIMEOUT
         while True:
             project = self.lab.projects.require(pid)
@@ -392,6 +464,7 @@ class Hunts:
                 raise LabError(str(project.get("error") or f"The clone stopped ({state})."))
             if time.monotonic() > deadline:
                 raise LabError("The repository took more than 30 minutes to clone.")
+            self._check_stop(hunt)
             self._sleep(POLL)
 
     def _deploy(self, hunt: dict[str, Any], project: dict[str, Any], vulnerable: str) -> bool:
@@ -415,14 +488,22 @@ class Hunts:
         except LabError as exc:
             if "already working" not in str(exc):
                 return self._source_only(hunt, pid, str(exc))
+        skip = self._skips.get(str(hunt["cve"]))
         deadline = time.monotonic() + SETUP_TIMEOUT
         while True:
+            self._check_stop(hunt)
+            if skip is not None and skip.is_set():
+                self.lab.setup.stop(pid)
+                return self._source_only(hunt, pid, "you asked it to carry on without one")
             status = self.lab.setup.status(pid)
             if status.get("state") == "done":
                 self._note(hunt, "Deployed. The agents get a live vulnerable and patched build.")
                 return True
-            if status.get("state") == "failed":
-                return self._source_only(hunt, pid, str(status.get("error") or "it failed"))
+            if status.get("state") in {"failed", "stopped"}:
+                why = str(status.get("error") or "")
+                if status.get("state") == "stopped":
+                    why = "the setup agent was stopped"
+                return self._source_only(hunt, pid, why or "it failed")
             if time.monotonic() > deadline:
                 self.lab.setup.stop(pid)
                 return self._source_only(hunt, pid, "it ran for more than 45 minutes")

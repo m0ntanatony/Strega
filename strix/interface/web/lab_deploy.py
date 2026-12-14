@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from strix.interface.web.lab_projects import Projects
 
     # (argv, timeout, extra env, log file to stream to) -> (exit code, output)
-    Runner = Callable[[list[str], int, dict[str, str] | None, Path | None], tuple[int, str]]
+    Runner = Callable[..., tuple[int, str]]
 
 
 logger = logging.getLogger(__name__)
@@ -382,10 +382,75 @@ def image_compose(image: str, env: dict[str, str]) -> dict[str, Any]:
 # -- docker ------------------------------------------------------------------------
 
 
-def run_command(
-    argv: list[str], timeout: int, env: dict[str, str] | None = None, log: Path | None = None
+def _watched(
+    argv: list[str],
+    timeout: int,
+    env: dict[str, str],
+    log: Path | None,
+    cancel: threading.Event,
 ) -> tuple[int, str]:
-    """Run docker without a shell; stream output to ``log`` when given."""
+    """Run a command, ending it if ``cancel`` is set before it finishes."""
+    handle = log.open("ab") if log is not None else None
+    try:
+        if handle is not None:
+            handle.write(f"\n$ {' '.join(argv[:6])} ...\n".encode())
+            handle.flush()
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - fixed binary, no shell
+                argv,
+                stdout=handle or subprocess.PIPE,
+                stderr=subprocess.STDOUT if handle else subprocess.PIPE,
+                env=env,
+                text=handle is None,
+            )
+        except FileNotFoundError:
+            return 127, "docker is not installed"
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if cancel.is_set():
+                _end(proc)
+                return 130, "stopped"
+            if time.monotonic() > deadline:
+                _end(proc)
+                return 124, "timed out"
+        output = ""
+        if handle is None and proc.stdout is not None:
+            output = proc.stdout.read() or ""
+        return proc.returncode, "" if handle is not None else output
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def _end(proc: subprocess.Popen[Any]) -> None:
+    """Ask the command to stop, then insist."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+
+
+def run_command(
+    argv: list[str],
+    timeout: int,
+    env: dict[str, str] | None = None,
+    log: Path | None = None,
+    cancel: threading.Event | None = None,
+) -> tuple[int, str]:
+    """Run docker without a shell; stream output to ``log`` when given.
+
+    With ``cancel`` the command is watched rather than waited on, so a build
+    that takes twenty minutes can be ended the moment somebody asks for it to
+    stop instead of when it happens to finish.
+    """
     base_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", "/tmp"),  # noqa: S108
@@ -394,6 +459,8 @@ def run_command(
         if key in os.environ:
             base_env[key] = os.environ[key]
     full_env = {**base_env, **(env or {})}
+    if cancel is not None:
+        return _watched(argv, timeout, full_env, log, cancel)
     try:
         if log is not None:
             with log.open("ab") as handle:
@@ -431,6 +498,17 @@ class Deployer:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._busy: set[tuple[str, str]] = set()
+        # Set to end a deployment that is still building or coming up.
+        self._cancels: dict[tuple[str, str], threading.Event] = {}
+
+    def cancel(self, project_id: str, slot: str) -> bool:
+        """End a build or start-up under way. True if there was one."""
+        with self._lock:
+            event = self._cancels.get((project_id, slot))
+        if event is None:
+            return False
+        event.set()
+        return True
 
     def log_path(self, project_id: str, slot: str) -> Path:
         return self.logs_dir / f"{project_id}-{slot}.log"
@@ -449,10 +527,15 @@ class Deployer:
         hosts = self.hosts
 
         def remote(
-            argv: list[str], timeout: int, env: dict[str, str] | None, log: Path | None
+            argv: list[str],
+            timeout: int,
+            env: dict[str, str] | None,
+            log: Path | None,
+            cancel: threading.Event | None = None,
         ) -> tuple[int, str]:
             del env  # compose files are rendered here; the host gets the finished document
-            return self.run(hosts.ssh_argv(host, shlex.join(argv)), timeout, None, log)
+            # Ending the ssh command ends the build on the host with it.
+            return self.run(hosts.ssh_argv(host, shlex.join(argv)), timeout, None, log, cancel)
 
         return remote
 
@@ -538,6 +621,7 @@ class Deployer:
         seconds: int | None = None,
         *,
         host: str | None = None,
+        cancel: threading.Event | None = None,
     ) -> str | None:
         """Wait for ``url`` to accept connections on the lab network.
 
@@ -557,8 +641,10 @@ class Deployer:
                  "--label", "strix.lab=1", "--label", f"strix.lab.project={project_id}",
                  _PROBE_IMAGE, "sh", "-c", _PROBE_SCRIPT, "probe", address, str(port),
                  str(seconds)],
-                seconds + _CMD_TIMEOUT, None, None,
+                seconds + _CMD_TIMEOUT, None, None, cancel,
             )  # fmt: skip
+            if cancel is not None and cancel.is_set():
+                return "Stopped."
             if code in (1, 124):
                 if host and not where:
                     relay = self._relay_problem(project_id, address, host)
@@ -668,6 +754,9 @@ class Deployer:
     ) -> None:
         log = self.log_path(project_id, slot)
         logger.info("lab: deploying %s/%s at %s", project_id, slot, sha[:12])
+        cancel = threading.Event()
+        with self._lock:
+            self._cancels[(project_id, slot)] = cancel
         try:
             project = self.projects.require(project_id)
             mode = (project.get("deploy") or {}).get("mode") or "none"
@@ -695,8 +784,10 @@ class Deployer:
             code, _ = self.on(host)(
                 ["docker", "compose", "-p", compose_project(project_id, slot), "-f", compose_file,
                  "--project-directory", project_dir, "up", "-d", "--build", "--remove-orphans"],
-                _UP_TIMEOUT, None, log,
+                _UP_TIMEOUT, None, log, cancel,
             )  # fmt: skip
+            if cancel.is_set():
+                raise LabError("Stopped while the app was being built.")
             if code != 0:
                 raise LabError(f"docker compose up failed (exit {code}); see the deploy log.")
             # The image is local now, so its declared port is cheap to read.
@@ -709,7 +800,9 @@ class Deployer:
             seconds = ready_timeout()
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(f"\n=== waiting up to {seconds}s for {url} to answer\n")
-            problem = self.probe(project_id, url, seconds, host=host)
+            problem = self.probe(project_id, url, seconds, host=host, cancel=cancel)
+            if cancel.is_set():
+                raise LabError("Stopped while waiting for the app to answer.")
             if problem:
                 with log.open("a", encoding="utf-8") as handle:
                     handle.write("\n=== app logs\n" + self.app_logs(project_id, slot, 60))
@@ -728,6 +821,7 @@ class Deployer:
         finally:
             with self._lock:
                 self._busy.discard((project_id, slot))
+                self._cancels.pop((project_id, slot), None)
 
     def _require_disk(self, host: str | None) -> None:
         if not host or self.hosts is None:

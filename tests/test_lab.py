@@ -7,6 +7,7 @@ import json
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -263,11 +264,22 @@ class FakeDocker:
         self.answers = True
         # Commands run on a lab host over ssh (the part after the host).
         self.remote: list[list[str]] = []
+        # Commands that can be ended while they run (builds, readiness waits).
+        self.cancellable: list[list[str]] = []
 
     def __call__(  # noqa: PLR0911, PLR0912 - one branch per docker command
-        self, argv: list[str], timeout: int, env: dict[str, str] | None, log: Path | None
+        self,
+        argv: list[str],
+        timeout: int,
+        env: dict[str, str] | None,
+        log: Path | None,
+        cancel: threading.Event | None = None,
     ) -> tuple[int, str]:
         del timeout
+        if cancel is not None:
+            self.cancellable.append(argv)
+            if cancel.is_set():
+                return 130, "stopped"
         self.calls.append(argv)
         if log is not None:
             with log.open("a") as handle:
@@ -1024,3 +1036,62 @@ def test_every_kind_of_lab_run_asks_for_a_runnable_exploit() -> None:
     assert "only works against this lab instance" in _DELIVERABLE
     assert "is not finished" in _DELIVERABLE
     assert _RULES != _DELIVERABLE
+
+
+# -- stopping means stopping -----------------------------------------------------
+
+
+def test_a_running_command_is_ended_when_the_deployment_is_cancelled(
+    tmp_path: Path,
+) -> None:
+    """The real thing, with a real process: a build does not outlive a stop."""
+    cancel = threading.Event()
+    log = tmp_path / "run.log"
+    started = time.monotonic()
+    threading.Timer(0.3, cancel.set).start()
+    code, _ = run_command(
+        [sys.executable, "-c", "import time; time.sleep(120)"], 120, None, log, cancel
+    )
+    assert code == 130
+    assert time.monotonic() - started < 20, "it did not wait for the command to finish"
+    assert "sleep(120)" in log.read_text()
+
+
+def test_a_command_with_no_cancel_still_returns_its_output() -> None:
+    code, out = run_command([sys.executable, "-c", "print('hello')"], 30)
+    assert code == 0 and "hello" in out
+    code, out = run_command(
+        [sys.executable, "-c", "print('hi')"], 30, None, None, threading.Event()
+    )
+    assert code == 0 and "hi" in out
+
+
+def test_stopping_the_setup_agent_ends_the_build_and_says_so_at_once(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    """What the operator sees: Stop, and the page says stopped straight away."""
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream, mode="auto")
+    lab = state.lab
+    holding = threading.Event()
+
+    def ask(_system: str, _messages: list[dict[str, str]]) -> str:
+        # The model takes its time, as a real one does.
+        holding.wait(30)
+        return '{"action": "give_up", "reason": "too late"}'
+
+    lab.setup._ask = ask
+    lab.setup.start(project_id, {"ref": "HEAD"})
+    _wait(lambda: lab.setup.status(project_id).get("state") == "running")
+
+    lab.setup.stop(project_id)
+    # Immediately: not after the model answers.
+    status = lab.setup.status(project_id)
+    assert status["state"] == "stopped"
+    assert status["error"] is None
+    assert "stopping at your request" in status["log"]
+
+    holding.set()
+    lab.setup.wait(project_id, 30)
+    # And it stays stopped once the thread unwinds.
+    assert lab.setup.status(project_id)["state"] == "stopped"

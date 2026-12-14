@@ -248,6 +248,14 @@ be *building* at the same time is capped, at two by default, so a handful of
 clicks cannot bury the machine under parallel docker builds. Set
 `STRIX_WEB_HUNT_DEPLOYS` to change it. A hunt waiting its turn says so.
 
+While a hunt works, the card offers two ways out. **Stop** ends it: the build
+under way is killed rather than left to finish, and what has already been done
+is kept, so starting again carries on from there. **Carry on without
+deploying** gives up on the deployment and sets the agents to work from the
+source there and then, instead of waiting out the 45-minute limit -- useful
+when the app is the kind that was never going to come up. Stopping the setup
+agent from the lab page does the same to the hunt waiting on it.
+
 Which version is the vulnerable one takes a little care. An advisory names
 "the commit that fixed it", but for a great many of them that commit is the
 release -- *Bump to v4.17.21*, *[maven-release-plugin] prepare release

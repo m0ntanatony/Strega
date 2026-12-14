@@ -1842,3 +1842,10 @@ def test_one_click_starts_a_hunt_and_a_second_click_finds_it(
     status, listed, _ = client.request("/api/cve/hunts")
     assert status == 200, listed
     assert [h["cve"] for h in listed["hunts"]] == ["CVE-2021-44228"]
+    # Stop and skip are reachable, and say so when there is no such hunt.
+    status, payload = client.post("/api/cve/hunt/stop", {"cve": "CVE-2021-44228"})
+    assert status == 200 and payload["state"] == "running", payload
+    status, payload = client.post("/api/cve/hunt/stop", {"cve": "CVE-2000-1111"})
+    assert status == 404, payload
+    status, payload = client.post("/api/cve/hunt/skip-deploy", {"cve": "CVE-2000-1111"})
+    assert status == 404, payload

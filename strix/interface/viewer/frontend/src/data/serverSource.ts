@@ -804,7 +804,7 @@ export interface CveSyncStatus {
 /** A one-click 1-day: where it has got to. */
 export interface CveHunt {
   cve: string;
-  state: "working" | "running" | "failed";
+  state: "working" | "running" | "failed" | "stopped";
   stage: "queued" | "cloning" | "deploying" | "launching" | "running";
   repo: string;
   fix: string;
@@ -818,6 +818,8 @@ export interface CveHunt {
   notes: { at: string; text: string }[];
   started_at: string;
   updated_at: string;
+  /** When the current stage began, so the card can say how long it has been there. */
+  stage_at?: string;
   /** What the setup agent is doing, while a deployment is being built. */
   setup?: {
     state?: string | null;
@@ -908,6 +910,16 @@ export async function fetchCveHunts(): Promise<CveHunt[]> {
 
 export async function startCveHunt(cve: string): Promise<CveHunt> {
   return (await sandboxPost("/api/cve/hunt", { cve })) as unknown as CveHunt;
+}
+
+/** Stop a hunt. What it built stays; nothing further is started. */
+export async function stopCveHunt(cve: string): Promise<CveHunt> {
+  return (await sandboxPost("/api/cve/hunt/stop", { cve })) as unknown as CveHunt;
+}
+
+/** Give up on deploying and let the agents work from the source instead. */
+export async function skipCveHuntDeploy(cve: string): Promise<CveHunt> {
+  return (await sandboxPost("/api/cve/hunt/skip-deploy", { cve })) as unknown as CveHunt;
 }
 
 // -- Goals (what the scan must reach before it may stop) ------------------------

@@ -942,6 +942,20 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
                           "/api/goals/waive"}:  # fmt: skip
                 self._goal_action(path.rsplit("/", 1)[1], body)
+            elif path in {"/api/cve/hunt/stop", "/api/cve/hunt/skip-deploy"}:
+                try:
+                    cve = body.get("cve")
+                    hunt = (
+                        state.hunts.stop(cve)
+                        if path.endswith("/stop")
+                        else state.hunts.skip_deploy(cve)
+                    )
+                except cves.NotFoundError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                else:
+                    self._send_json(HTTPStatus.OK, hunt)
             elif path == "/api/cve/hunt":
                 try:
                     hunt = state.hunts.start(body.get("cve"))

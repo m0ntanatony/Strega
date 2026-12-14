@@ -322,8 +322,12 @@ class SetupAgent:
             log = ""
         setup = dict(project.get("setup") or {})
         if setup.get("state") == "running" and not self.running(project_id):
-            setup["state"] = "failed"
-            setup["error"] = "The setup agent stopped (the server restarted)."
+            if self._stop.get(project_id, threading.Event()).is_set():
+                setup["state"] = "stopped"
+                setup["error"] = None
+            else:
+                setup["state"] = "failed"
+                setup["error"] = "The setup agent stopped (the server restarted)."
         return {**setup, "log": _tail(log, 60_000)}
 
     def start(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -355,9 +359,22 @@ class SetupAgent:
         return self.status(project_id)
 
     def stop(self, project_id: str) -> None:
+        """Stop the setup agent, now rather than at the end of what it is doing.
+
+        The agent spends its time in two places: waiting for a model to answer
+        and waiting for docker to build. The build is ended here; the model
+        call cannot be interrupted, so the state is written straight away and
+        the loop exits as soon as the answer lands. Either way, nothing more
+        is started and the page stops saying "running" while nothing happens.
+        """
         event = self._stop.get(project_id)
         if event is not None:
             event.set()
+        self.deployer.cancel(project_id, SLOT)
+        if not self.running(project_id):
+            return
+        self._log(project_id, "== stopping at your request")
+        self._state(project_id, state="stopped", error=None, finished_at=now_iso())
 
     def wait(self, project_id: str, timeout: float | None = None) -> None:
         thread = self._threads.get(project_id)
@@ -384,6 +401,10 @@ class SetupAgent:
             logger.exception("lab setup agent for %s crashed", project_id)
             outcome = ("failed", f"Unexpected error: {exc}")
         state, error = outcome
+        if self._stop.get(project_id, threading.Event()).is_set():
+            # Stopped: that is the outcome, whatever the work was in the
+            # middle of when it noticed.
+            state, error = "stopped", None
         self._log(project_id, f"== {state}" + (f": {error}" if error else ""))
         self._state(project_id, state=state, error=error, finished_at=now_iso())
 

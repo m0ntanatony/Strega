@@ -641,6 +641,7 @@ class _Setup:
         self.release.set()
         self.log = "building the image\n"
         self.attempts = 1
+        self.stopped: list[str] = []
 
     def start(self, pid: str, body: dict[str, Any]) -> dict[str, Any]:
         self.started.append((pid, body))
@@ -654,8 +655,8 @@ class _Setup:
         return {"state": self.outcome, "error": "compose never came up",
                 "log": self.log, "attempts": self.attempts}  # fmt: skip
 
-    def stop(self, _pid: str) -> None:
-        pass
+    def stop(self, pid: str) -> None:
+        self.stopped.append(pid)
 
 
 class _Lab:
@@ -1134,3 +1135,103 @@ def _wait_for(predicate: Any, timeout: float = 10.0) -> Any:
             return value
         time.sleep(0.02)
     raise AssertionError("timed out waiting")
+
+
+# -- taking a stuck hunt back ----------------------------------------------------
+
+
+def test_a_hunt_can_be_stopped_while_it_deploys(tmp_path: Path) -> None:
+    setup = _Setup()
+    setup.release.clear()  # the deployment never finishes on its own
+    lab = _Lab(_Projects(), setup)
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    _wait_for(lambda: (hunts.get("CVE-2021-44228") or {}).get("stage") == "deploying")
+
+    hunts.stop("CVE-2021-44228")
+    hunts.wait("CVE-2021-44228", 10)
+    hunt = hunts.get("CVE-2021-44228")
+    assert hunt is not None
+    assert hunt["state"] == "stopped"
+    assert hunt["error"] is None
+    assert lab.launched == [], "a stopped hunt starts no agents"
+    assert setup.stopped == ["p1"], "the setup agent is let go, not left running"
+    # And it can be started again from scratch.
+    setup.release.set()
+    hunts.start("CVE-2021-44228")
+    assert _finish(hunts)["state"] == "running"
+
+
+def test_a_deployment_that_will_not_come_can_be_skipped(tmp_path: Path) -> None:
+    """The point of the button: stop waiting, hunt from the source now."""
+    setup = _Setup()
+    setup.release.clear()
+    lab = _Lab(_Projects(), setup)
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    _wait_for(lambda: (hunts.get("CVE-2021-44228") or {}).get("stage") == "deploying")
+
+    hunts.skip_deploy("CVE-2021-44228")
+    hunt = _finish(hunts)
+    assert hunt["state"] == "running"
+    assert hunt["deployed"] is False
+    assert setup.stopped == ["p1"]
+    assert lab.launched[0][1]["reproduce"] is True
+    notes = " ".join(n["text"] for n in hunt["notes"])
+    assert "carry on without one" in notes
+
+
+def test_a_stop_and_the_hunts_own_progress_do_not_fight_over_the_file(
+    tmp_path: Path,
+) -> None:
+    """Two threads, one file: the stop must not land on top of a later save."""
+    setup = _Setup()
+    setup.release.clear()
+    hunts = _hunts(tmp_path, _Lab(_Projects(), setup))
+    hunts.start("CVE-2021-44228")
+    _wait_for(lambda: (hunts.get("CVE-2021-44228") or {}).get("stage") == "deploying")
+    stop = threading.Thread(target=lambda: hunts.stop("CVE-2021-44228"))
+    noise = threading.Thread(
+        target=lambda: [hunts.get("CVE-2021-44228") for _ in range(200)]
+    )
+    stop.start()
+    noise.start()
+    stop.join(5)
+    noise.join(5)
+    hunts.wait("CVE-2021-44228", 10)
+
+    hunt = hunts.get("CVE-2021-44228")
+    assert hunt is not None, "the hunt file survived both writers"
+    assert hunt["state"] == "stopped"
+    # No half-written files left behind.
+    assert list((tmp_path / ".web" / "cves" / "hunts").glob("*.tmp")) == []
+
+
+def test_stopping_something_that_was_never_started_says_so(tmp_path: Path) -> None:
+    hunts = _hunts(tmp_path, _Lab(_Projects()))
+    with pytest.raises(cves.NotFoundError, match="No hunt has been started"):
+        hunts.stop("CVE-2021-44228")
+
+
+def test_a_finished_hunt_is_left_alone(tmp_path: Path) -> None:
+    lab = _Lab(_Projects())
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    _finish(hunts)
+    assert hunts.stop("CVE-2021-44228")["state"] == "running"
+    assert hunts.skip_deploy("CVE-2021-44228")["state"] == "running"
+
+
+def test_the_card_can_say_how_long_this_stage_has_taken(tmp_path: Path) -> None:
+    setup = _Setup()
+    setup.release.clear()
+    hunts = _hunts(tmp_path, _Lab(_Projects(), setup))
+    hunts.start("CVE-2021-44228")
+    hunt = _wait_for(
+        lambda: (hunts.get("CVE-2021-44228") or {}).get("stage") == "deploying"
+        and hunts.get("CVE-2021-44228")
+    )
+    assert hunt["stage_at"], "each stage records when it began"
+    assert hunt["stage_at"] >= hunt["started_at"]
+    setup.release.set()
+    hunts.wait("CVE-2021-44228", 10)

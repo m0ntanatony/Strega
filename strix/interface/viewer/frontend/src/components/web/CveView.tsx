@@ -24,7 +24,9 @@ import {
   fetchCveStatus,
   fetchFeed,
   searchCves,
+  skipCveHuntDeploy,
   startCveHunt,
+  stopCveHunt,
   type CveDetail,
   type CveFilters,
   type CveHunt,
@@ -1190,6 +1192,22 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
     }
   };
 
+  const [acting, setActing] = useState(false);
+  const act = useCallback(
+    async (call: (cve: string) => Promise<CveHunt>) => {
+      setActing(true);
+      setError(null);
+      try {
+        setHunt(await call(cve.cve));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "That did not work.");
+      } finally {
+        setActing(false);
+      }
+    },
+    [cve.cve]
+  );
+
   const working = hunt?.state === "working";
   const reached = hunt ? STAGES.findIndex((s) => s.key === hunt.stage) : -1;
   const lastNote = hunt?.notes?.[hunt.notes.length - 1]?.text;
@@ -1220,7 +1238,11 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
             className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
           >
             {(busy || working) && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
-            {working ? "Working…" : hunt?.state === "failed" ? "Try again" : "Build the PoC"}
+            {working
+              ? "Working…"
+              : hunt?.state === "failed" || hunt?.state === "stopped"
+                ? "Try again"
+                : "Build the PoC"}
           </button>
         )}
       </div>
@@ -1273,8 +1295,35 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
           )}
           {hunt.setup?.log ? <SetupLog setup={hunt.setup} /> : null}
           {working && (
-            <p className="mt-1.5 text-[10px] text-[#666]">
-              This runs on the server: you can close the tab, it carries on.
+            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <span className="text-[10px] text-[#666]">
+                This runs on the server: you can close the tab, it carries on.
+                {stageFor(hunt) ? ` ${stageFor(hunt)} for ${since(hunt.stage_at)}.` : ""}
+              </span>
+              <span className="flex-1" />
+              {hunt.stage === "deploying" && (
+                <button
+                  type="button"
+                  onClick={() => void act(skipCveHuntDeploy)}
+                  disabled={acting}
+                  className="rounded border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] hover:border-[#3a3a3a] hover:text-white disabled:opacity-40"
+                >
+                  Carry on without deploying
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void act(stopCveHunt)}
+                disabled={acting}
+                className="rounded border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40"
+              >
+                Stop
+              </button>
+            </div>
+          )}
+          {hunt.state === "stopped" && (
+            <p className="mt-2 text-[11px] text-[#888]">
+              Stopped. What it had already built is kept: starting again picks up from there.
             </p>
           )}
         </>
@@ -1348,6 +1397,27 @@ function RunningHunts({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
 
 function repoName(repo: string): string {
   return repo.replace(/\/+$/, "").split("/").slice(-1)[0] ?? repo;
+}
+
+const STAGE_WORD: Record<string, string> = {
+  cloning: "Cloning",
+  deploying: "Deploying",
+  launching: "Launching",
+};
+
+function stageFor(hunt: CveHunt): string {
+  return STAGE_WORD[hunt.stage] ?? "";
+}
+
+/** "4 min", "2 h 10 min" -- enough to tell waiting from stuck. */
+function since(at?: string): string {
+  if (!at) return "a while";
+  const ms = Date.now() - new Date(at).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return "a while";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 1) return "under a minute";
+  if (mins < 60) return `${mins} min`;
+  return `${Math.floor(mins / 60)} h ${mins % 60} min`;
 }
 
 function SetupLog({ setup }: { setup: NonNullable<CveHunt["setup"]> }) {
