@@ -89,6 +89,11 @@ send the request, keep the evidence.
   known bug reproduced).
 - Include the exact requests, the evidence, the commit you tested and the
   root cause in the code (file and function).
+- Ship the exploit, not just the requests: one script per finding, taking the
+  target as an argument, with a real command line, timeouts, documented exit
+  codes and nothing of the lab left in it, plus the versions it covers and the
+  conditions it needs. It is meant to be run on an engagement by someone who
+  was not here. A marker payload, never damage.
 - Suggest the smallest fix that restores the invariant at the right
   enforcement point, not a patch for your one payload.
 - Do not report the original 1-day as a new finding. Do not report theoretical

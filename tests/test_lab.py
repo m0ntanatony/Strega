@@ -475,8 +475,9 @@ def test_one_day_deploys_both_versions_then_starts_the_scan(
     instruction = next(a for a in argv if a.startswith("--instruction="))
     assert "GHSA-abcd-efgh-ijkm" in instruction and "+v2 checks paths" in instruction
     # Every finding has to come back as an exploit anyone can run, not a story.
-    assert "takes the target as an argument" in instruction
-    assert "hardcodes nothing from this lab" in instruction
+    assert "production grade" in instruction
+    assert "The target is an argument" in instruction
+    assert "nothing of this lab is left in it" in instruction
     assert "which versions it covers" in instruction
     # Both versions went up through the sanitized file, nothing was published,
     # and compose never saw the server's own secrets.
@@ -1012,8 +1013,14 @@ def test_metadata_only_commits_are_not_fixes(tmp_path: Path) -> None:
 def test_every_kind_of_lab_run_asks_for_a_runnable_exploit() -> None:
     """0-day and commit review report findings too, and the rule is the same."""
     assert "working exploit, not a description of one" in _DELIVERABLE
-    assert "Run it twice from a clean state" in _DELIVERABLE
+    # Built like a tool: it has to survive a target that is not this one.
+    for needed in ("--help", "timeouts", "bounded retry", "exit codes", "proxy"):
+        assert needed in _DELIVERABLE, needed
+    assert "Running it twice from a clean state" in _DELIVERABLE
+    # And it still may not break what it is pointed at.
+    assert "marker payload rather than damage" in _DELIVERABLE
     # It says what to do when the exploit is not universal, rather than leaving
     # the agent to quietly report a lab-only one as finished.
-    assert "only works against this lab instance is not finished" in _DELIVERABLE
+    assert "only works against this lab instance" in _DELIVERABLE
+    assert "is not finished" in _DELIVERABLE
     assert _RULES != _DELIVERABLE

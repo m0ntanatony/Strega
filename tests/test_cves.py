@@ -733,8 +733,8 @@ def test_one_click_goes_from_nothing_to_agents_running(tmp_path: Path) -> None:
     assert body["advisory"]["cwes"] == ["CWE-502"]
     assert "runs unattended" in body["instruction"]
     # What comes back has to be an exploit someone else could run.
-    assert "takes the target as an argument" in body["instruction"]
-    assert "carries nothing of this lab in it" in body["instruction"]
+    assert "production-grade exploit" in body["instruction"]
+    assert "the target as an argument, nothing of this lab in it" in body["instruction"]
     assert "affected versions it works on" in body["instruction"]
 
 

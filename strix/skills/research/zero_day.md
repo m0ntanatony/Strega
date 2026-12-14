@@ -73,6 +73,11 @@ A bug that is already fixed upstream after this commit is a 1-day, not a
 
 - Root cause with file and function, affected entry point, required privileges,
   exact PoC requests, evidence, and impact.
+- Ship the exploit, not just the requests: one script per finding, taking the
+  target as an argument, with a real command line, timeouts, documented exit
+  codes and nothing of the lab left in it, plus the versions it covers and the
+  conditions it needs. It is meant to be run on an engagement by someone who
+  was not here. A marker payload, never damage.
 - Version tested (the commit in the lab), and whether the default
   configuration is affected.
 - A minimal fix at the right enforcement point.

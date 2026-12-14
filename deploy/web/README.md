@@ -248,11 +248,16 @@ instructions, which also tell them to check that the vulnerable build really
 is before trusting a proof-of-concept.
 
 Every lab run -- 1-day, 0-day and commit review alike -- is asked for the same
-deliverable: each vulnerability reported comes with one runnable exploit that
-takes the target as an argument and carries nothing of the lab in it, states
-the versions it covers and what the target has to look like, says for itself
-whether it worked, and proves impact without breaking anything. An exploit
-that only works against the lab instance has to be reported as exactly that.
+deliverable: each vulnerability reported comes with one production-grade
+exploit, written to be run on an engagement by someone who was not there. The
+target is an argument and nothing of the lab is left in it; it says which
+versions it covers and what the target has to look like; it is built like a
+tool rather than a snippet, with `--help`, timeouts and a bounded retry, a
+quiet default and a machine-readable mode, a proxy option, and documented exit
+codes for vulnerable, not vulnerable and could not tell; and it proves impact
+with a marker payload instead of damage, giving the same answer run twice. An
+exploit that only works against the lab instance has to be reported as exactly
+that.
 
 ### The local database
 
