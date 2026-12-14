@@ -66,6 +66,7 @@ import FeedbackView from "@/components/FeedbackView";
 import { ProInlineCta } from "@/components/ProCta";
 import { useWebMode } from "@/lib/web-mode";
 import { ScanLogView } from "@/components/web/RunControls";
+import { GoalsPanel } from "@/components/web/GoalsPanel";
 import { ScanHeader, ScanTabs } from "@/components/web/ScanHeader";
 import "@/components/web/motion.css";
 import WebSidebar from "@/components/web/WebSidebar";
@@ -434,6 +435,8 @@ export default function App() {
   );
   const pendingTitle = runs?.pending?.find((p) => p.name === shownRunName)?.title ?? null;
   const runListTitle = runs?.runs.find((r) => r.name === shownRunName)?.title ?? null;
+  // What this scan must reach before it may stop (web UI only; see goals.py).
+  const runGoals = runs?.runs.find((r) => r.name === shownRunName)?.goals ?? null;
 
   const onRunChanged = useCallback(() => {
     void refreshRuns();
@@ -776,6 +779,10 @@ export default function App() {
                 <SummaryHeader summary={run.summary} title={null} />
               )}
               <ActionApprovalBanner />
+
+              {web && shownRunName && runGoals ? (
+                <GoalsPanel run={shownRunName} goals={runGoals} onChanged={onRunChanged} />
+              ) : null}
 
               {web ? null : (
               /* Tab strip: shown on small screens where the sidebar is hidden. */

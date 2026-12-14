@@ -47,7 +47,7 @@ from strix.interface.viewer.transcript import (
     read_vulnerabilities,
     severity_counts,
 )
-from strix.interface.web import extensions, issues, lab_routes, settings_store, stops
+from strix.interface.web import extensions, goals, issues, lab_routes, settings_store, stops
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
@@ -167,6 +167,8 @@ class WebState:
         # ``cli`` starts the periodic check.
         self.versions = VersionService(data_dir)
         self.updater = Updater(data_dir, jobs, self.versions)
+        # Goals: what a scan must reach before it is allowed to stop.
+        self.goals = goals.GoalKeeper(data_dir, jobs)
 
     # -- run helpers -----------------------------------------------------------
 
@@ -311,6 +313,7 @@ class WebState:
                 status=activity["status"],
                 active=activity["active"],
                 resumable=activity["resumable"],
+                goals=self.goals.status(run_dir.name),
             )
             runs.append(entry)
         runs.sort(key=_list_order, reverse=True)
@@ -853,10 +856,14 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 except LaunchError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
+                state.goals.adopt(name)
                 self._send_json(HTTPStatus.OK, {"ok": True, "run": name})
             elif path in {"/api/scans/stop", "/api/scans/resume", "/api/scans/delete",
                           "/api/scans/retry", "/api/scans/rename"}:  # fmt: skip
                 self._scan_action(path.rsplit("/", 1)[1], body)
+            elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
+                          "/api/goals/waive"}:  # fmt: skip
+                self._goal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
             elif path.startswith("/api/lab/"):
@@ -921,6 +928,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                         return
                 elif action == "retry":
                     result["run"] = state.jobs.retry(name)
+                    state.goals.adopt(str(result["run"]))
                 elif action == "rename":
                     state.jobs.rename(name, str(body.get("title") or ""))
                 elif action == "resume":
@@ -931,11 +939,41 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 elif not state.jobs.delete(name):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
                     return
+                else:
+                    state.goals.forget(name)
             except LaunchError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
             except (TypeError, ValueError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid parameters"})
+                return
+            self._send_json(HTTPStatus.OK, result)
+
+        def _goal_action(self, action: str, body: dict[str, Any]) -> None:
+            """Set, pause, continue or waive the goals of one run."""
+            run = str(body.get("run") or "")
+            if not valid_run_name(run) or state.resolve_run(run) is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
+                return
+            try:
+                if action == "set":
+                    rounds = body.get("goal_rounds")
+                    result = state.goals.set_goals(
+                        run,
+                        goals.clean_goals(body.get("goals")),
+                        goals.clean_rounds(rounds) if rounds not in (None, "") else None,
+                    )
+                elif action == "continue":
+                    result = state.goals.resume_pursuit(run)
+                elif action == "pause":
+                    result = state.goals.pause(run)
+                else:
+                    result = state.goals.waive(run, str(body.get("goal") or ""))
+            except LaunchError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, result)
 

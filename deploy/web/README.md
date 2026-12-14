@@ -92,6 +92,31 @@ rebuilds.
   repository is private, save a GitHub token on that page first.
 - **By hand:** run `git pull`, then `bash deploy/web/install.sh`.
 
+## Goals: keeping a scan going until it is actually done
+
+A scan normally ends when its lead agent decides it is finished. **Goals**
+(on the New scan form, one per line) change what "finished" means:
+
+- The goals go to the lead agent with its instructions, so it works toward
+  them from the start.
+- Each time the scan process ends, the configured model reads the goals
+  against what the scan filed — findings, coverage rows, the final summary —
+  and marks a goal met only when it can cite a finding id or coverage entry
+  that really exists. A goal cannot be closed by assertion.
+- While a goal is open the **same run** is picked back up (never a new one,
+  so findings stay together) with what is missing and what to try next. The
+  agents keep everything they already know.
+- It stops when every goal is met or waived, after the round limit (10 by
+  default), when two rounds in a row file nothing new, or when you stop the
+  scan — stopping puts the goals on hold rather than resuming.
+
+The Goals panel on the run shows where it stands. **Waive** settles a goal
+that cannot be met (the access it needs does not exist), **Continue** gives
+it another stretch of rounds, and **Edit** changes the goals mid-run; a goal
+already met keeps its verdict while its wording is unchanged.
+
+Goals are a web-UI loop: the engine only ever sees them as instructions.
+
 ## Traffic and evidence
 
 - **Traffic tab:** every request the agents send through the scan's proxy

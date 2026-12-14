@@ -78,6 +78,11 @@ class LaunchRequest:
     diff_base: str | None = None
     skills: list[str] = field(default_factory=list)
     run_name: str | None = None
+    # What the scan must achieve before it may stop. They ride along with the
+    # instruction; the web server's goal keeper checks them each time the scan
+    # ends and resumes it while any stands open (see ``goals``).
+    goals: list[str] = field(default_factory=list)
+    goal_rounds: int = 0
     # Display name in the UI (e.g. the bug bounty program), not passed to strix.
     title: str | None = None
     # Restrict the run to these MCP connections (``--mcp-server``); empty = all.
@@ -148,6 +153,15 @@ class LaunchRequest:
         if run_name and not valid_run_name(run_name):
             raise LaunchError("Run name may contain letters, digits, '.', '_' and '-' only.")
 
+        # Imported here, not at module scope: ``goals`` needs this module.
+        from strix.interface.web import goals as goal_rules  # noqa: PLC0415
+
+        try:
+            goals = goal_rules.clean_goals(body.get("goals"))
+            goal_rounds = goal_rules.clean_rounds(body.get("goal_rounds")) if goals else 0
+        except ValueError as exc:
+            raise LaunchError(str(exc)) from exc
+
         title = str(body.get("title") or "").strip()[:200] or None
         raw_mcp = body.get("mcp_servers") or []
         if not isinstance(raw_mcp, list):
@@ -168,15 +182,28 @@ class LaunchRequest:
             diff_base=diff_base,
             skills=skills,
             run_name=run_name,
+            goals=goals,
+            goal_rounds=goal_rounds,
         )
+
+    def task(self) -> str:
+        """The instruction the scan starts with, goals included."""
+        if not self.goals:
+            return self.instruction
+        from strix.interface.web.goals import launch_block  # noqa: PLC0415 - import cycle
+
+        block = launch_block(self.goals)
+        joined = f"{self.instruction}\n\n{block}" if self.instruction else block
+        return joined[:MAX_INSTRUCTION_CHARS]
 
     def argv(self) -> list[str]:
         # ``--flag=value`` keeps a value that starts with '-' from being parsed
         # as an option. No shell is involved anywhere.
         args = ["-n", f"--scan-mode={self.scan_mode}", f"--scope-mode={self.scope_mode}"]
         args.extend(f"--target={t}" for t in self.targets)
-        if self.instruction:
-            args.append(f"--instruction={self.instruction}")
+        task = self.task()
+        if task:
+            args.append(f"--instruction={task}")
         if self.max_budget_usd is not None:
             args.append(f"--max-budget={self.max_budget_usd!r}")
         if self.max_turns is not None:
@@ -198,6 +225,8 @@ class LaunchRequest:
             "scope_mode": self.scope_mode,
             "diff_base": self.diff_base,
             "skills": self.skills,
+            "goals": self.goals,
+            "goal_rounds": self.goal_rounds,
             "title": self.title,
             "mcp_servers": self.mcp_servers,
             "sandbox_network": self.sandbox_network,

@@ -52,6 +52,8 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
   // Shared
   const [title, setTitle] = useState("");
   const [instruction, setInstruction] = useState("");
+  const [goals, setGoals] = useState("");
+  const [goalRounds, setGoalRounds] = useState("");
   const [mode, setMode] = useState<LaunchParams["scan_mode"]>("standard");
   const [budget, setBudget] = useState("");
   const [skills, setSkills] = useState<string[]>([]);
@@ -74,6 +76,10 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
     }
     return out;
   }, [source, targets, scope]);
+  const goalList = useMemo(
+    () => goals.split("\n").map((g) => g.trim()).filter(Boolean),
+    [goals]
+  );
   const canSubmit = !busy && targetList.length > 0;
 
   const analyze = async () => {
@@ -117,6 +123,8 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
       scope_mode: scopeMode,
       diff_base: diffBase.trim() || null,
       skills,
+      goals: goalList,
+      goal_rounds: goalList.length && goalRounds.trim() ? Number(goalRounds) : null,
       mcp_servers: mcpServers,
       run_name: runName.trim() || null,
       title: title.trim() || null,
@@ -259,6 +267,32 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
             placeholder="Focus on the authenticated API. Test user: alice / ••••. Do not touch /admin/billing."
             className={cn(inputClass, "resize-y", source === "scope" && "font-mono text-xs")}
           />
+        </Field>
+
+        <Field
+          label="Goals"
+          hint="One per line. The scan is not over when its agent stops: what it filed is checked against these, and it is picked up again with whatever is missing."
+        >
+          <textarea
+            value={goals}
+            onChange={(e) => setGoals(e.target.value)}
+            rows={3}
+            placeholder={"Read every public repository for secrets\nProve what each leaked credential unlocks"}
+            className={cn(inputClass, "resize-y")}
+          />
+          {goalList.length > 0 && (
+            <div className="mt-2 flex items-center gap-2 text-xs text-[#888]">
+              <span>Give up after</span>
+              <input
+                value={goalRounds}
+                onChange={(e) => setGoalRounds(e.target.value.replace(/[^0-9]/g, ""))}
+                inputMode="numeric"
+                placeholder="10"
+                className={cn(inputClass, "w-16 py-1 text-xs")}
+              />
+              <span>rounds with a goal still open (you can continue by hand).</span>
+            </div>
+          )}
         </Field>
 
         <Field label="Skills" hint="Knowledge packs preloaded into the lead agent. Agents can also load skills on their own.">

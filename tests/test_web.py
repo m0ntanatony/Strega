@@ -404,6 +404,61 @@ def test_a_resumed_run_is_live_before_the_engine_rewrites_run_json(
     assert summary["status"] == "interrupted"
 
 
+def test_the_goals_of_a_run_are_served_and_settled_over_http(
+    web: tuple[Client, WebState],
+) -> None:
+    client, state = web
+    client.login()
+    status, payload, _ = client.request(
+        "/api/scans",
+        {
+            "targets": ["https://example.com"],
+            "run_name": "goal-run",
+            "goals": ["Read every public repo for secrets", "Prove what the secrets unlock"],
+            "goal_rounds": 3,
+        },
+    )
+    assert status == 200, payload
+    _wait((state.runs_dir / "goal-run" / "run.json").is_file)
+
+    entry = next(r for r in client.request("/api/runs")[1]["runs"] if r["name"] == "goal-run")
+    assert entry["goals"]["total"] == 2
+    assert entry["goals"]["state"] == "pursuing"
+    assert entry["goals"]["max_rounds"] == 3
+    assert entry["goals"]["goals"][0]["text"] == "Read every public repo for secrets"
+    # The goals reached the scan as part of its instruction, not as a new flag.
+    argv = json.loads((state.data_dir / "argv.json").read_text(encoding="utf-8"))
+    assert any("Read every public repo for secrets" in a for a in argv)
+
+    status, payload, _ = client.request(
+        "/api/goals/waive", {"run": "goal-run", "goal": "g2"}
+    )
+    assert status == 200, payload
+    assert payload["goals"]["goals"][1]["waived"] is True
+
+    status, payload, _ = client.request(
+        "/api/goals/set", {"run": "goal-run", "goals": ["Read every public repo for secrets"]}
+    )
+    assert status == 200, payload
+    assert payload["goals"]["total"] == 1
+
+    status, payload, _ = client.request("/api/goals/pause", {"run": "goal-run"})
+    assert status == 200
+    assert payload["goals"]["state"] == "paused"
+
+    # Continuing while the scan is still running is refused, not queued.
+    status, payload, _ = client.request("/api/goals/continue", {"run": "goal-run"})
+    assert status == 409, payload
+
+    status, _, _ = client.request("/api/goals/set", {"run": "missing", "goals": ["x"]})
+    assert status == 404
+
+    client.request("/api/scans/stop", {"run": "goal-run"})
+    _wait(lambda: not state.jobs.is_active("goal-run"))
+    client.request("/api/scans/delete", {"run": "goal-run"})
+    assert state.goals.status("goal-run") is None
+
+
 def test_launch_validation() -> None:
     with pytest.raises(LaunchError):
         LaunchRequest.from_payload({"targets": []})

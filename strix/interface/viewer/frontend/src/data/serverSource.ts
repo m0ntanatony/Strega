@@ -269,6 +269,31 @@ export interface RunListEntry {
   severity_counts: RunSeverityCounts;
   /** When this scan last filed a finding; the server orders the list by it. */
   last_finding_at?: string | null;
+  /** Web UI only: what this scan must reach before it is allowed to stop. */
+  goals?: GoalStatus | null;
+}
+
+export interface Goal {
+  id: string;
+  text: string;
+  met: boolean;
+  waived: boolean;
+  evidence: string[];
+  missing: string;
+  next_steps: string;
+}
+
+export interface GoalStatus {
+  /** pursuing | judging | reached | paused | stopped */
+  state: string;
+  round: number;
+  max_rounds: number;
+  progress: string;
+  error: string;
+  met: number;
+  total: number;
+  goals: Goal[];
+  updated_at: string | null;
 }
 
 export interface LabRunMeta {
@@ -491,6 +516,9 @@ export interface LaunchParams {
   run_name?: string | null;
   title?: string | null;
   mcp_servers?: string[];
+  /** The scan is resumed until these are met with evidence (see goals.py). */
+  goals?: string[];
+  goal_rounds?: number | null;
 }
 
 export async function launchScan(params: LaunchParams): Promise<ActionResult> {
@@ -515,6 +543,34 @@ export async function retryScan(run: string): Promise<ActionResult> {
 
 export async function renameScan(run: string, title: string): Promise<ActionResult> {
   return toResult(await postJson("/api/scans/rename", { run, title }), "rename_failed");
+}
+
+// -- Goals (what the scan must reach before it may stop) ------------------------
+
+type GoalsReply = { ok: true; goals: GoalStatus | null } | { ok: false; error: string };
+
+async function goalAction(action: string, body: Record<string, unknown>): Promise<GoalsReply> {
+  const reply = (await postJson("/api/goals/" + action, body)) as Record<string, unknown> | null;
+  if (reply && reply.ok === true) return { ok: true, goals: (reply.goals as GoalStatus) ?? null };
+  return { ok: false, error: String(reply?.error ?? action + "_failed") };
+}
+
+export async function setGoals(run: string, goals: string[], rounds?: number | null): Promise<GoalsReply> {
+  return goalAction("set", { run, goals, ...(rounds ? { goal_rounds: rounds } : {}) });
+}
+
+/** Pursue the goals again after a pause or a limit: another stretch of rounds. */
+export async function continueGoals(run: string): Promise<GoalsReply> {
+  return goalAction("continue", { run });
+}
+
+export async function pauseGoals(run: string): Promise<GoalsReply> {
+  return goalAction("pause", { run });
+}
+
+/** Settle a goal that cannot be met, so it stops holding the scan open. */
+export async function waiveGoal(run: string, goal: string): Promise<GoalsReply> {
+  return goalAction("waive", { run, goal });
 }
 
 // -- Traffic (the scan's recorded HTTP exchanges) -------------------------------
