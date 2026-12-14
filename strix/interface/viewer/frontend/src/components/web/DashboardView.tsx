@@ -8,6 +8,7 @@ import {
 } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
 import { ScanStatusIcon, scanState } from "@/components/web/ScanStatusIcon";
+import { ExploitFeed } from "@/components/web/ExploitFeed";
 
 /**
  * Everything this instance has found, in one screen.
@@ -119,7 +120,11 @@ export function DashboardView({
             New scan
           </button>
         </div>
-      ) : (
+      ) : null}
+
+      {noRuns ? <ExploitFeed /> : null}
+
+      {noRuns ? null : (
         <>
           <Stats data={data} />
           <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
@@ -130,6 +135,7 @@ export function DashboardView({
             <Activity activity={data.activity} />
             <Recent runs={data.recent} onOpenRun={onOpenRun} />
           </div>
+          <ExploitFeed />
         </>
       )}
     </div>

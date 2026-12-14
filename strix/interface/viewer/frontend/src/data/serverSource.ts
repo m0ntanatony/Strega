@@ -271,6 +271,51 @@ export interface DashboardPayload {
   recent: RunListEntry[];
 }
 
+export interface FeedPoc {
+  name: string;
+  url: string;
+  stars: number;
+}
+
+export interface FeedItem {
+  cve: string;
+  title: string;
+  summary: string;
+  vendor: string;
+  date: string;
+  /** On CISA's known-exploited list. */
+  kev: boolean;
+  ransomware: boolean;
+  /** A nuclei template exists, so it can be tested for right away. */
+  nuclei: boolean;
+  pocs: FeedPoc[];
+  poc_count: number;
+  severity: string;
+  /** KEV only: the US federal remediation deadline. */
+  due?: string;
+}
+
+/** The exploit feed, fetched by the server from public sources on a timer. */
+export interface FeedPayload {
+  enabled: boolean;
+  loading?: boolean;
+  updated_at?: string;
+  kev_version?: string;
+  counts: {
+    last_7_days?: number;
+    last_30_days?: number;
+    kev_total?: number;
+    kev_last_30_days?: number;
+    nuclei_templates?: number;
+  };
+  items: FeedItem[];
+  sources: Record<string, { ok: boolean; error?: string; at?: string }>;
+}
+
+export async function fetchFeed(): Promise<FeedPayload> {
+  return (await getJson("/api/feed")) as FeedPayload;
+}
+
 export async function fetchDashboard(range: string): Promise<DashboardPayload> {
   return (await getJson("/api/dashboard?range=" + encodeURIComponent(range))) as DashboardPayload;
 }

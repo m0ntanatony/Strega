@@ -80,6 +80,7 @@ Everything is in `deploy/web/.env`. Every option is listed, with comments, in
 | `LLM_MAX_OUTPUT_TOKENS` | Most tokens one model reply may use, thinking included (also in Settings). Empty: the model's known limit, or 32000 for a model LiteLLM does not know on an `anthropic/` route. Lower it if your provider refuses the request. |
 | `STRIX_TRAFFIC_MAX_MB` | Size limit for one scan's recorded traffic (default 1024). |
 | `STRIX_LAB_*` | Lab limits: free-disk minimum, per-container memory and CPU, how long an app gets to start. |
+| `STRIX_WEB_FEEDS` | `0` switches off the exploit feed, so the UI makes no outbound requests at all. Default on. |
 
 **Settings, MCP servers and skills:** what you save in the UI (Settings →
 General, MCP servers, Skills) is kept in the data folder, so it survives
@@ -136,6 +137,49 @@ minutes.
 
 Goals are a web-UI loop: the engine only ever sees them as instructions and
 steering messages.
+
+## Dashboard
+
+The first thing you see: a security score, open issues, issues found, fix rate
+and scan count, with findings over time by severity, open issues by severity, a
+year of testing activity, and your recent scans.
+
+Nothing new is stored for it. Every number is derived from the `run.json` and
+`vulnerabilities.json` each scan already writes, plus your triage, so the
+Dashboard can never disagree with the **Issues** tab -- mark something fixed or
+dismissed there and it stops counting against you here. Dismissed findings
+(duplicate, false positive, accepted) count on neither side of the fix rate.
+
+The score is 100 less what is still open, weighted by severity. It is a
+consistent ordering of your own runs over time, not a claim about how secure a
+target is -- there is no honest absolute number for that. Open issues and the
+score cover every run rather than the selected window, because a critical from
+two months ago is no less open today; **Issues found** and **Scans** follow the
+window you pick.
+
+## What's new in the wild
+
+Under the Dashboard, what everyone else found today:
+
+- **CISA KEV** -- vulnerabilities known to be exploited, newest first, with the
+  US federal remediation deadline and whether ransomware crews are using them.
+- **NVD** -- how many CVEs were published in the last 7 and 30 days.
+- **nuclei-templates** -- whether projectdiscovery ships a template for a CVE,
+  so you can tell at a glance which of these you can test for right now.
+- **PoC-in-GitHub** -- recently published proof-of-concept repositories.
+
+This is the only part of the web UI that reaches the network. None of those
+sources is told anything about you: no targets, no run names, no account, and a
+generic `strix-web-feed/1.0` User-Agent. Your findings never leave the machine.
+The server fetches on a half-hourly timer and the UI reads its cache, so a page
+load never waits on the network and a source being down only costs its own row.
+
+Set `STRIX_WEB_FEEDS=0` in `deploy/web/.env` to turn it off; the UI then makes
+no outbound requests at all.
+
+The globe is scenery. Nothing on it is positioned by where anything happened --
+the feeds say nothing about that, and a globe that implied otherwise would be
+inventing it.
 
 ## Traffic and evidence
 

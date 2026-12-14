@@ -1651,3 +1651,48 @@ def test_traffic_tab_links_findings_and_report_evidence(web: tuple[Client, WebSt
     text = "".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages)
     assert "HTTP EVIDENCE" in text
     assert "/p3" in text
+
+
+def test_the_exploit_feed_is_served_from_cache_and_never_fetches_in_a_request(
+    web: tuple[Client, WebState],
+) -> None:
+    """The one network-facing panel must not put the network in a request's path."""
+    client, state = web
+    client.login()
+
+    # Nothing cached yet: the panel says it is loading rather than blocking.
+    status, payload, _ = client.request("/api/feed")
+    assert status == 200, payload
+    assert payload["enabled"] is True
+    assert payload["loading"] is True
+    assert payload["items"] == []
+
+    # Once the background refresh has written a cache, the same request serves it.
+    state.feeds._write(
+        {
+            "updated_at": "2026-12-14T12:00:00+00:00",
+            "counts": {"last_7_days": 11, "kev_total": 3},
+            "items": [{"cve": "CVE-2024-0001", "kev": True, "nuclei": False, "poc_count": 0}],
+            "sources": {"kev": {"ok": True}},
+        }
+    )
+    status, payload, _ = client.request("/api/feed")
+    assert status == 200
+    assert payload["loading"] is False
+    assert payload["counts"]["last_7_days"] == 11
+    assert [item["cve"] for item in payload["items"]] == ["CVE-2024-0001"]
+
+
+def test_the_exploit_feed_can_be_switched_off_entirely(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state = web
+    client.login()
+    state.feeds._write({"updated_at": "2026-12-14T12:00:00+00:00", "items": [{"cve": "x"}]})
+
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    status, payload, _ = client.request("/api/feed")
+    assert status == 200
+    assert payload["enabled"] is False
+    # Even with a cache sitting on disk, nothing is served.
+    assert payload["items"] == []

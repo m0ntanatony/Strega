@@ -126,6 +126,8 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.watcher.start()
     # Goals: review running scans and hand their agents the follow-up work.
     state.goals.watch()
+    # The exploit feed refreshes on a timer; off with STRIX_WEB_FEEDS=0.
+    state.feeds.start()
     # Version checks (Settings -> Version) and the optional install-when-idle.
     state.versions.on_tick = state.updater.maybe_auto
     state.versions.start()
@@ -163,6 +165,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     console.print("\n[dim]Stopping web UI; interrupting scans it started...[/]")
     state.watcher.stop()
     state.goals.stop()
+    state.feeds.stop()
     state.versions.stop()
     jobs.shutdown()
     httpd.shutdown()

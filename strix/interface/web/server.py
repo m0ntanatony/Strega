@@ -50,6 +50,7 @@ from strix.interface.viewer.transcript import (
 from strix.interface.web import (
     analytics,
     extensions,
+    feeds,
     goals,
     issues,
     lab_routes,
@@ -177,6 +178,8 @@ class WebState:
         self.updater = Updater(data_dir, jobs, self.versions)
         # Goals: what a scan must reach before it is allowed to stop.
         self.goals = goals.GoalKeeper(data_dir, jobs)
+        # The exploit feed: the only part of the UI that reaches the network.
+        self.feeds = feeds.FeedService(data_dir)
 
     # -- run helpers -----------------------------------------------------------
 
@@ -640,6 +643,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"verified": True, "email": None})
             elif path == "/api/runs":
                 self._send_json(HTTPStatus.OK, state.runs_payload())
+            elif path == "/api/feed":
+                self._send_json(HTTPStatus.OK, state.feeds.payload())
             elif path == "/api/dashboard":
                 self._send_json(
                     HTTPStatus.OK, state.dashboard_payload((query.get("range") or [""])[0])
