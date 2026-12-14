@@ -12,7 +12,6 @@ import {
   ScrollText,
   Search,
   LayoutDashboard,
-  MessageSquare,
   Settings,
   Square,
   Trash2,
@@ -143,8 +142,6 @@ export default function WebSidebar({
   onLab,
   onDashboard,
   dashboardActive,
-  onHome,
-  homeActive,
   onLogout,
   onChanged,
   onOpenLog,
@@ -162,8 +159,6 @@ export default function WebSidebar({
   onLab: () => void;
   onDashboard: () => void;
   dashboardActive: boolean;
-  onHome: () => void;
-  homeActive: boolean;
   onLogout: () => void;
   /** A row action changed a scan: refresh the list (and the open scan). */
   onChanged: () => void;
@@ -225,20 +220,9 @@ export default function WebSidebar({
           <Plus className="h-4 w-4" /> New scan
         </button>
         <button
-          onClick={onHome}
-          className={cn(
-            "mt-2 flex w-full items-center gap-2 rounded-md px-3 py-2 text-[13px] transition-colors",
-            homeActive
-              ? "bg-white/[0.1] text-white"
-              : "text-[#999] hover:bg-white/[0.06] hover:text-white"
-          )}
-        >
-          <MessageSquare className="h-4 w-4" /> Home
-        </button>
-        <button
           onClick={onDashboard}
           className={cn(
-            "flex w-full items-center gap-2 rounded-md px-3 py-2 text-[13px] transition-colors",
+            "mt-2 flex w-full items-center gap-2 rounded-md px-3 py-2 text-[13px] transition-colors",
             dashboardActive
               ? "bg-white/[0.1] text-white"
               : "text-[#999] hover:bg-white/[0.06] hover:text-white"

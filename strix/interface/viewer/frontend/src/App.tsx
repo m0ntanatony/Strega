@@ -77,7 +77,6 @@ const LaunchScanView = lazy(() => import("@/components/web/LaunchScanView"));
 const SettingsView = lazy(() => import("@/components/web/SettingsView"));
 const LabView = lazy(() => import("@/components/lab/LabView"));
 const DashboardView = lazy(() => import("@/components/web/DashboardView"));
-const ChatView = lazy(() => import("@/components/web/ChatView"));
 const TrafficView = lazy(() => import("@/components/web/TrafficView"));
 
 function ViewLoading() {
@@ -97,15 +96,13 @@ export type View =
   | "launch"
   | "settings"
   | "lab"
-  // Home: say what you want tested; the planner proposes, you approve.
-  | "chat"
   | "log"
   | "dashboard"
   // Web UI: the scan's recorded HTTP traffic.
   | "traffic";
 
 /** Views that do not render the active run's data. */
-const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "lab", "log", "dashboard", "chat"]);
+const STANDALONE_VIEWS: ReadonlySet<View> = new Set(["history", "email", "feedback", "launch", "settings", "lab", "log", "dashboard"]);
 
 const TRUST_BANNER =
   "Your findings stay on your machine. They're rendered here locally in your browser and never uploaded or stored by Strix.";
@@ -129,7 +126,7 @@ function settled(raw: Record<string, unknown>, finished: boolean): boolean {
 
 const VIEWS: ReadonlySet<string> = new Set<View>([
   "overview", "issues", "agents", "activity", "history", "email", "feedback", "launch", "settings", "lab", "log",
-  "traffic", "dashboard", "chat",
+  "traffic", "dashboard",
 ]);
 
 /** Where the web UI's address bar says to be, so a reload lands back there. */
@@ -147,14 +144,6 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(() => (web ? readParam("issue") : null));
   const [view, setView] = useState<View>(() => (web ? viewFromUrl() : null) ?? "overview");
-  // Which Home conversation is open; in the URL so a reload lands back in it.
-  const [chatThread, setChatThreadState] = useState<string | null>(() =>
-    web ? readParam("thread") : null
-  );
-  const setChatThread = useCallback((id: string | null) => {
-    setChatThreadState(id);
-    writeParams({ thread: id });
-  }, []);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [runs, setRuns] = useState<RunsPayload | null>(null);
   const [emailPurpose, setEmailPurpose] = useState<"report" | "verify">("report");
@@ -550,11 +539,6 @@ export default function App() {
             setSelectedId(null);
             userSetView("dashboard");
           }}
-          homeActive={view === "chat"}
-          onHome={() => {
-            setSelectedId(null);
-            userSetView("chat");
-          }}
           onLab={() => {
             setSelectedId(null);
             userSetView("lab");
@@ -681,15 +665,7 @@ export default function App() {
             key={web ? (activeRun ?? "launched") : `${activeRun ?? "launched"}:${view}:${selectedId ?? ""}`}
             className={cn("animate-page-in", web ? "space-y-4" : "space-y-6")}
           >
-          {view === "chat" && web ? (
-            <Suspense fallback={<ViewLoading />}>
-              <ChatView
-                onOpenRun={openRunFromList}
-                threadId={chatThread}
-                onThread={setChatThread}
-              />
-            </Suspense>
-          ) : view === "dashboard" && web ? (
+          {view === "dashboard" && web ? (
             <Suspense fallback={<ViewLoading />}>
               <DashboardView
                 onOpenRun={openRunFromList}
