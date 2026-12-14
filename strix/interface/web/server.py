@@ -67,6 +67,9 @@ from strix.interface.web.lab import Lab
 from strix.interface.web.lab_campaign import Campaigns
 from strix.interface.web.lab_projects import LabError
 from strix.interface.web.lab_watch import Watcher
+from strix.interface.web.research import Store
+from strix.interface.web.research_cve import CveKnowledge
+from strix.interface.web.research_harvest import Harvester
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
 from strix.interface.web.updater import ScansActive, UpdateError, Updater
@@ -176,6 +179,12 @@ class WebState:
         self.watcher = Watcher(self.lab)
         # Phased 0-day hunts; ``cli`` resumes any that outlived a restart.
         self.campaigns = Campaigns(data_dir, self.lab, jobs)
+        # Findings, exploits and what the lab learned, as a git repository
+        # under <data>/research: filed automatically as runs end.
+        self.research = Store(data_dir)
+        self.lab.research = self.research
+        self.harvester = Harvester(self.research, jobs, self.lab)
+        jobs.exit_hooks.append(self.harvester.on_scan_exit)
         self.transcripts = TranscriptCache()
         self.files = FileCache()
         self._encoded = EncodedCache()
@@ -193,7 +202,9 @@ class WebState:
         self.cves = cves.CveTracker(data_dir)
         self.feeds.tracker = self.cves
         # One-click 1-days: clone, deploy and hand a CVE's fix to the agents.
-        self.hunts = cve_lab.Hunts(data_dir, self.lab, self.cves)
+        self.hunts = cve_lab.Hunts(
+            data_dir, self.lab, self.cves, knowledge=CveKnowledge(self.research)
+        )
 
     # -- run helpers -----------------------------------------------------------
 

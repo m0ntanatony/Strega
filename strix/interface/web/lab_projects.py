@@ -649,6 +649,13 @@ class Projects:
 
     # -- worktrees -------------------------------------------------------------
 
+    def file_at(self, project_id: str, sha: str, path: str, *, max_chars: int = 200_000) -> str:
+        """One file's contents at a commit, without checking anything out."""
+        repo = self._ready_repo(project_id)
+        with contextlib.suppress(LabError):
+            return git(repo, "show", "--end-of-options", f"{sha}:{path}", timeout=60)[:max_chars]
+        return ""
+
     def tree_path(self, project_id: str, slot: str, sha: str) -> Path:
         return self.trees_dir / project_id / f"{slot}-{sha[:12]}"
 

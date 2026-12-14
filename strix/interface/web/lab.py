@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web import lab_advisory, lab_memory, lab_sast
+from strix.interface.web import lab_advisory, lab_memory, lab_sast, research_sources
 from strix.interface.web.jobs import LaunchError, LaunchRequest
 from strix.interface.web.lab_autodeploy import SetupAgent
 from strix.interface.web.lab_deploy import Deployer, network_name, run_command
@@ -120,6 +120,12 @@ _DELIVERABLE = (
 _PREPARE_PROBE_SECONDS = 60
 
 
+def _project_slug(project: dict[str, Any]) -> str:
+    from strix.interface.web.research import slug  # noqa: PLC0415 - cycle
+
+    return slug(str(project.get("name") or project.get("id") or "project"), 40)
+
+
 def _ids(advisory: dict[str, Any] | None) -> list[str]:
     """The advisory's own id and its aliases, for finding the fix by message."""
     advisory = advisory or {}
@@ -157,6 +163,8 @@ class Lab:
         # Somewhere for a blind bug to call back to, since the lab reaches nothing outside.
         self.oob = Oob(data_dir, runner=runner)
         self.deployer.resolver = self._resolver
+        # Set by the web state: the research repository, when there is one.
+        self.research: Any = None
         self._advisories: dict[str, tuple[float, list[dict[str, str]]]] = {}
         jobs.preparer = self.prepare
         jobs.exit_hooks.append(self.on_scan_exit)
@@ -819,6 +827,14 @@ class Lab:
         known = lab_memory.advisory_text(self.known_advisories(project))
         if known:
             lines += ["", _clip(known, 4000)]
+        profile = self.profile(project, sha)
+        if profile:
+            lines += ["", _clip(
+                "What the project says about itself (its own README and docs, read by the lab; "
+                "use it to find features and trust boundaries, not as a statement about "
+                "security):\n" + profile,
+                6000,
+            )]
         digest = self.memory.digest(project["id"])
         if digest:
             lines += ["", _clip(digest, 5000)]
@@ -834,6 +850,30 @@ class Lab:
         if phase != "map":
             lines += ["", _DELIVERABLE]
         return "\n".join(lines)
+
+    def profile(self, project: dict[str, Any], sha: str = "") -> str:
+        """What is known about this codebase, built once and reused.
+
+        The project's own documents say what it is for, where its features
+        are and which of them are dangerous. They sit in the checkout and
+        nothing has ever read them.
+        """
+        if self.research is None:
+            return ""
+        from strix.interface.web.research import profile_markdown  # noqa: PLC0415 - cycle
+
+        relative = f"projects/{_project_slug(project)}/profile.md"
+        try:
+            if self.research.exists(relative):
+                return str(self.research.read(relative))
+            at = sha or self.default_target(project["id"], project)
+            docs = research_sources.docs_at(self.projects.file_at, project["id"], at)
+            text = profile_markdown(project, docs, self.known_advisories(project))
+            self.research.write(relative, text, message=f"Profile: {project.get('name')}")
+        except (LabError, OSError):
+            logger.info("could not build a profile for %s", project.get("id"), exc_info=True)
+            return ""
+        return text
 
     def _changed_since(self, project_id: str, sha: str) -> str:
         """What moved since the last hunt, so a second run reads the diff first."""

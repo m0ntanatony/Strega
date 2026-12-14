@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING, Any
 
 from strix.interface.web.cves import NotFoundError, clean_cve
 from strix.interface.web.lab_projects import LabError, same_repo
+from strix.interface.web.research import Store
+from strix.interface.web.research_cve import CveKnowledge
 
 
 if TYPE_CHECKING:
@@ -156,11 +158,14 @@ class Hunts:
         *,
         sleep: Callable[[float], None] = time.sleep,
         slots: int | None = None,
+        knowledge: CveKnowledge | None = None,
     ) -> None:
         self.dir = data_dir / ".web" / "cves" / "hunts"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.lab = lab
         self.tracker = tracker
+        # What is already published about the CVE: read before the hunt starts.
+        self.knowledge = knowledge or CveKnowledge(Store(data_dir))
         self._sleep = sleep
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
@@ -447,11 +452,31 @@ class Hunts:
                 "fix": fix,
                 "advisory": advisory_of(wanted),
                 "reproduce": True,
-                "instruction": AUTO_INSTRUCTION,
+                "instruction": self._what_is_known(hunt, wanted),
             },
         )
         self._note(hunt, f"Agents started: {run}")
         self._save(hunt, stage="running", state="running", run=run)
+
+    def _what_is_known(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> str:
+        """The instruction, with whatever the world already published about this CVE.
+
+        Best effort by design: a hunt with no write-ups is the hunt we had
+        before, and an unreachable blog is not a reason to stop.
+        """
+        cve = str(wanted.get("cve") or "")
+        try:
+            self._note(hunt, "Reading what is already published about this CVE ...")
+            index = self.knowledge.gather(cve, self.tracker.detail(cve))
+            digest = self.knowledge.digest(cve)
+            found = len(index.get("writeups") or [])
+            pocs = len(index.get("public_pocs") or [])
+            if found or pocs:
+                self._note(hunt, f"Found {found} write-up(s) and {pocs} public PoC(s).")
+        except Exception:  # noqa: BLE001 - knowledge is a bonus, never a blocker
+            logger.info("could not gather what is known about %s", cve, exc_info=True)
+            digest = ""
+        return f"{AUTO_INSTRUCTION}\n\n{digest}" if digest else AUTO_INSTRUCTION
 
     def _until_cloned(self, hunt: dict[str, Any], pid: str) -> dict[str, Any]:
         deadline = time.monotonic() + CLONE_TIMEOUT
