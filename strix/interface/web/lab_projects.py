@@ -379,9 +379,10 @@ class Projects:
         return project
 
     def set_config(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        """Change the name, deployment recipe or watch settings."""
+        """Change the name, deployment recipe, watch settings or testing policy."""
         deploy = body.get("deploy")
         watch = body.get("watch")
+        testing = body.get("testing")
 
         def mutate(project: dict[str, Any]) -> None:
             if "name" in body:
@@ -392,6 +393,11 @@ class Projects:
                 project["deploy"] = {**project.get("deploy", {}), **_clean_deploy(deploy)}
             if isinstance(watch, dict):
                 project["watch"] = {**project.get("watch", {}), **_clean_watch(watch)}
+            if isinstance(testing, dict):
+                current = project.get("testing") or {}
+                for kind, policy in _clean_testing(testing).items():
+                    current[kind] = {**(current.get(kind) or {}), **policy}
+                project["testing"] = current
 
         return self.update(project_id, mutate)
 
@@ -866,6 +872,48 @@ def clean_recipe(raw: Any) -> dict[str, Any] | None:
     return out
 
 
+#: How a project gets tested, set for 0-days and 1-days separately because
+#: they answer to different signals. A 1-day follows commits: a fix that
+#: lands before its advisory is a 1-day for everyone still on the last
+#: release. A 0-day hunt is work the lab chooses to spend, so it runs when
+#: the code has moved, or on a clock, or not at all.
+TESTING_MODES = ("off", "commit", "timer")
+
+
+def _clean_testing(body: dict[str, Any]) -> dict[str, Any]:
+    """The two policies, each validated on its own."""
+    out: dict[str, Any] = {}
+    for kind in ("zero_day", "one_day"):
+        given = body.get(kind)
+        if not isinstance(given, dict):
+            continue
+        policy: dict[str, Any] = {}
+        if "mode" in given:
+            mode = str(given.get("mode") or "off").strip().lower()
+            if mode not in TESTING_MODES:
+                raise LabError(f"Testing mode must be one of {', '.join(TESTING_MODES)}.")
+            policy["mode"] = mode
+        if "every_days" in given:
+            try:
+                days = float(str(given.get("every_days")))
+            except ValueError as exc:
+                raise LabError("The timer is a number of days.") from exc
+            if not 0.25 <= days <= 365:
+                raise LabError("The timer must be between six hours and a year.")
+            policy["every_days"] = days
+        if "budget" in given:
+            try:
+                budget = float(str(given.get("budget")))
+            except ValueError as exc:
+                raise LabError("Budgets must be numbers.") from exc
+            if not 0 < budget <= 10_000:
+                raise LabError("Budgets must be positive.")
+            policy["budget"] = budget
+        if policy:
+            out[kind] = policy
+    return out
+
+
 def _clean_watch(body: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if "enabled" in body:
@@ -898,6 +946,7 @@ def _clean_watch(body: dict[str, Any]) -> dict[str, Any]:
 
 __all__ = [
     "DEPLOY_MODES",
+    "TESTING_MODES",
     "LabError",
     "Projects",
     "check_ref",

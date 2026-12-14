@@ -72,6 +72,7 @@ from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_harvest import Harvester
 from strix.interface.web.research_pocs import CHAINS, CLASSES, Pocs
 from strix.interface.web.research_scout import Scout
+from strix.interface.web.research_scout import policy_for as scout_policy
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
 from strix.interface.web.updater import ScansActive, UpdateError, Updater
@@ -178,9 +179,11 @@ class WebState:
         extensions.register_custom_skills_dir(data_dir)
         # The open-source research lab; ``cli`` starts its commit watcher.
         self.lab = lab or Lab(data_dir, jobs)
-        self.watcher = Watcher(self.lab)
         # Phased 0-day hunts; ``cli`` resumes any that outlived a restart.
         self.campaigns = Campaigns(data_dir, self.lab, jobs)
+        # The watcher runs both schedules: commits as they land, and the
+        # projects whose clock has come round.
+        self.watcher = Watcher(self.lab, self.campaigns)
         # Findings, exploits and what the lab learned, as a git repository
         # under <data>/research: filed automatically as runs end.
         self.research = Store(data_dir)
@@ -993,7 +996,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 else:
                     self._send_json(HTTPStatus.OK, hunt)
             elif path in {"/api/research/targets/refresh", "/api/research/targets/dismiss",
-                          "/api/research/targets/hunt"}:  # fmt: skip
+                          "/api/research/targets/hunt",
+                          "/api/research/targets/schedule"}:  # fmt: skip
                 self._research_post(path, body)
             elif path == "/api/cve/hunt":
                 try:
@@ -1134,6 +1138,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/research/targets/refresh":
                 self._send_json(HTTPStatus.OK, state.scout.refresh())
                 return
+            if path == "/api/research/targets/schedule":
+                self._schedule(body)
+                return
             if path == "/api/research/targets/dismiss":
                 self._send_json(HTTPStatus.OK, state.scout.dismiss(str(body.get("id") or "")))
                 return
@@ -1153,6 +1160,27 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except (LabError, LaunchError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _schedule(self, body: dict[str, Any]) -> None:
+            """Put a suggested cadence into effect for a project in the lab."""
+            candidate = self._candidate(str(body.get("id") or ""))
+            if candidate is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "No such candidate."})
+                return
+            project_id = str(candidate.get("project") or "")
+            policy = scout_policy(candidate)
+            if not project_id or not policy:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "This suggestion is a single pass, not a schedule."},
+                )
+                return
+            try:
+                project = state.lab.projects.set_config(project_id, policy)
+            except LabError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "project": project})
 
         def _candidate(self, candidate_id: str) -> dict[str, Any] | None:
             suggestions = state.scout.read()

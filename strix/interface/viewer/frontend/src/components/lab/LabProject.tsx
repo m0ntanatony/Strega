@@ -1430,7 +1430,18 @@ function WatchTab({
   const watch = project.watch;
   const [branch, setBranch] = useState(watch.branch ?? "");
   const [interval, setIntervalHours] = useState(String(watch.interval_hours ?? 6));
-  const [securityOnly, setSecurityOnly] = useState(!!watch.security_only);
+  // The policy a project has today: an unset one means what watching used to
+  // mean on its own, so the control opens showing what is actually happening.
+  const current = (kind: "zero_day" | "one_day") => {
+    const set = project.testing?.[kind]?.mode;
+    if (set) return set;
+    if (!watch.enabled) return "off";
+    if (kind === "zero_day" && watch.security_only) return "off";
+    return "commit";
+  };
+  const [zeroMode, setZeroMode] = useState<"off" | "commit" | "timer">(current("zero_day"));
+  const [oneMode, setOneMode] = useState<"off" | "commit">(current("one_day") === "off" ? "off" : "commit");
+  const [everyDays, setEveryDays] = useState(String(project.testing?.zero_day?.every_days ?? 14));
   const [deploy, setDeploy] = useState(!!watch.deploy);
   const [perScan, setPerScan] = useState(String(watch.per_scan_budget ?? 5));
   const [daily, setDaily] = useState(String(watch.daily_budget ?? 20));
@@ -1453,10 +1464,13 @@ function WatchTab({
         watch: {
           branch: branch || null,
           interval_hours: interval,
-          security_only: securityOnly,
           deploy,
           per_scan_budget: perScan,
           daily_budget: daily,
+        },
+        testing: {
+          zero_day: { mode: zeroMode, ...(zeroMode === "timer" ? { every_days: everyDays } : {}) },
+          one_day: { mode: oneMode },
         },
       })
     );
@@ -1465,9 +1479,8 @@ function WatchTab({
     <div className="space-y-5">
       <Card title="Watch new commits" icon={Eye}>
         <p className="text-[13px] text-[#888]">
-          The lab fetches the branch on a schedule. Each batch of new commits gets a diff-scoped review, and every commit
-          that looks like a security fix gets its own 1-day hunt: a fix that ships before its advisory is a 1-day, and an
-          incomplete one is a 0-day. Turning it on starts from the current head; history is not back-scanned.
+          The lab fetches the branch on a schedule and acts on what has landed, as set below. Turning it on starts from
+          the current head; history is not back-scanned.
         </p>
         <div className="flex flex-wrap items-center gap-3">
           <button
@@ -1528,10 +1541,44 @@ function WatchTab({
             <input value={daily} onChange={(e) => setDaily(e.target.value)} className={inputClass} />
           </Field>
         </div>
-        <label className="flex items-center gap-2 text-sm text-[#ccc]">
-          <input type="checkbox" checked={securityOnly} onChange={(e) => setSecurityOnly(e.target.checked)} />
-          Only chase commits that look like security fixes (skip the general diff review)
-        </label>
+        <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] p-3">
+          <p className="text-[13px] font-medium text-white">What to run, and when</p>
+          <p className="mt-0.5 text-[12px] text-[#888]">
+            The two kinds answer to different signals, so they are set separately. A 1-day follows commits: a fix that
+            lands before its advisory is a 1-day for everyone still on the last release. A 0-day hunt is work you choose
+            to spend — on every commit, on a clock, or not at all.
+          </p>
+          <div className="mt-3 grid gap-3 sm:grid-cols-3">
+            <Field label="1-day: silent security fixes">
+              <select value={oneMode} onChange={(e) => setOneMode(e.target.value as "off" | "commit")} className={inputClass}>
+                <option value="commit">Hunt on every commit that looks like a fix</option>
+                <option value="off">Off</option>
+              </select>
+            </Field>
+            <Field label="0-day: hunt the codebase">
+              <select
+                value={zeroMode}
+                onChange={(e) => setZeroMode(e.target.value as "off" | "commit" | "timer")}
+                className={inputClass}
+              >
+                <option value="commit">Review each batch of commits</option>
+                <option value="timer">Run a campaign on a timer</option>
+                <option value="off">Off</option>
+              </select>
+            </Field>
+            {zeroMode === "timer" && (
+              <Field label="Campaign every (days)">
+                <input value={everyDays} onChange={(e) => setEveryDays(e.target.value)} className={inputClass} />
+              </Field>
+            )}
+          </div>
+          {zeroMode === "timer" && (
+            <p className="mt-2 text-[12px] text-[#777]">
+              A scheduled campaign runs whether or not anything was committed — that is the point of it. It still waits
+              for a free slot, free disk, and the project&apos;s budget.
+            </p>
+          )}
+        </div>
         <label className="flex items-center gap-2 text-sm text-[#ccc]">
           <input
             type="checkbox"

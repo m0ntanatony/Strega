@@ -1557,7 +1557,19 @@ export interface LabProject {
     deploy: boolean;
     history: LabWatchEntry[];
   };
+  /** How this project is tested, set for each kind of bug on its own. */
+  testing?: {
+    zero_day?: TestingPolicy;
+    one_day?: TestingPolicy;
+  };
 }
+
+export type TestingPolicy = {
+  mode?: "off" | "commit" | "timer";
+  every_days?: number;
+  budget?: number;
+  last_run?: string;
+};
 
 /** What earlier hunts in this lab covered, found and left open. */
 export interface LabMemory {
@@ -1869,6 +1881,8 @@ export type TargetCandidate = {
   stars?: number;
   archived?: boolean;
   history?: string[];
+  /** Set when this candidate is a project already in the lab. */
+  project?: string;
   // 1-day
   cve?: string;
   title?: string;
@@ -1911,6 +1925,11 @@ export async function dismissTarget(id: string): Promise<ActionResult> {
 
 export async function huntTarget(id: string): Promise<ActionResult> {
   return toResult(await postJson("/api/research/targets/hunt", { id }), "hunt_failed");
+}
+
+/** Put a suggested cadence into effect for a project already in the lab. */
+export async function scheduleTarget(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/research/targets/schedule", { id }), "schedule_failed");
 }
 
 export async function fetchResearchFiles(under = ""): Promise<{ files: ResearchFile[] }> {

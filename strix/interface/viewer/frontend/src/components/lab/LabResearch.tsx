@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
+  Clock,
   ChevronRight,
   FileText,
   FlaskConical,
@@ -22,6 +23,7 @@ import {
   fetchResearchTargets,
   huntTarget,
   refreshResearchTargets,
+  scheduleTarget,
   type PocEntry,
   type PocRegister,
   type ResearchCommit,
@@ -59,7 +61,7 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
     return () => window.clearInterval(timer);
   }, [load]);
 
-  const act = async (action: "refresh" | "hunt" | "dismiss", id = "") => {
+  const act = async (action: "refresh" | "hunt" | "dismiss" | "schedule", id = "") => {
     setBusy(action + id);
     setNotice(null);
     const res =
@@ -67,7 +69,9 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
         ? await refreshResearchTargets()
         : action === "hunt"
           ? await huntTarget(id)
-          : await dismissTarget(id);
+          : action === "schedule"
+            ? await scheduleTarget(id)
+            : await dismissTarget(id);
     setBusy("");
     if (!res.ok) {
       setNotice({ kind: "bad", text: res.error });
@@ -75,6 +79,9 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
     }
     if (action === "hunt") {
       setNotice({ kind: "ok", text: "Started. It appears under Runs, and in the project's campaigns." });
+    }
+    if (action === "schedule") {
+      setNotice({ kind: "ok", text: "Scheduled. The project's Watch tab shows it and can change it." });
     }
     await load();
   };
@@ -140,6 +147,7 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
               candidate={candidate}
               busy={busy}
               onHunt={() => void act("hunt", candidate.id)}
+              onSchedule={() => void act("schedule", candidate.id)}
               onDismiss={() => void act("dismiss", candidate.id)}
             />
           ))}
@@ -158,6 +166,7 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
               candidate={candidate}
               busy={busy}
               onHunt={() => void act("hunt", candidate.id)}
+              onSchedule={() => void act("schedule", candidate.id)}
               onDismiss={() => void act("dismiss", candidate.id)}
               onOpenProject={onOpenProject}
             />
@@ -185,6 +194,7 @@ function CandidateCard({
   candidate,
   busy,
   onHunt,
+  onSchedule,
   onDismiss,
   onOpenProject,
 }: {
@@ -192,6 +202,7 @@ function CandidateCard({
   busy: string;
   onHunt: () => void;
   onDismiss: () => void;
+  onSchedule: () => void;
   onOpenProject?: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -247,6 +258,18 @@ function CandidateCard({
             {working ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FlaskConical className="h-3.5 w-3.5" />}
             {oneDay ? "Hunt this" : "Start a campaign"}
           </button>
+          {candidate.project && candidate.testing && candidate.testing.mode !== "once" && (
+            <button
+              type="button"
+              onClick={onSchedule}
+              disabled={!!busy}
+              title="Apply this cadence to the project"
+              className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white transition-colors hover:bg-white/[0.08] disabled:opacity-40"
+            >
+              {busy === `schedule${candidate.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Clock className="h-3.5 w-3.5" />}
+              Use this schedule
+            </button>
+          )}
           <button
             type="button"
             onClick={onDismiss}

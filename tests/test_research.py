@@ -20,6 +20,7 @@ from strix.interface.web.research_scout import (
     _weigh_deployment,
     _worth_hunting,
     _zero_day_testing,
+    policy_for,
 )
 
 
@@ -807,3 +808,26 @@ def test_a_class_is_read_from_words_not_from_letters() -> None:
     assert classify("Deserialization of untrusted data in the plug") == ["deserialization"], (
         "a stem still matches the word it is the stem of"
     )
+
+
+def test_a_suggested_cadence_becomes_a_policy() -> None:
+    """The suggestion and the setting are the same thing, or the suggestion is talk."""
+    watched = {
+        "project": "p1",
+        "history": ["CVE-2026-1111"],
+        "testing": {"mode": "watch", "every_hours": 6},
+    }
+    quiet = {"project": "p2", "history": [], "testing": {"mode": "watch", "every_hours": 12}}
+    ticking = {"project": "p3", "history": [], "testing": {"mode": "timer", "every_hours": 336}}
+    once = {"project": "p4", "history": [], "testing": {"mode": "once"}}
+
+    assert policy_for(watched) == {
+        "testing": {"zero_day": {"mode": "commit"}, "one_day": {"mode": "commit"}},
+        "watch": {"enabled": True, "interval_hours": 6.0},
+    }, "and shaped the way set_config reads it, or the button changes nothing"
+    assert policy_for(quiet) == {
+        "testing": {"zero_day": {"mode": "commit"}},
+        "watch": {"enabled": True, "interval_hours": 12.0},
+    }, "silent-fix hunting is only promised where the project has had CVEs"
+    assert policy_for(ticking) == {"testing": {"zero_day": {"mode": "timer", "every_days": 14.0}}}
+    assert policy_for(once) == {}, "a single pass is not a schedule"

@@ -324,6 +324,7 @@ class Scout:
                     reasons,
                     known=True,
                     history=history.get(repo) or [],
+                    project_id=str(project.get("id") or ""),
                 )
             )
 
@@ -536,6 +537,7 @@ def _zero_day_entry(
     *,
     known: bool,
     history: list[str] | None = None,
+    project_id: str = "",
 ) -> dict[str, Any]:
     match = _GITHUB.search(repo)
     return {
@@ -544,6 +546,7 @@ def _zero_day_entry(
         "repo": repo,
         "name": name or (match.group(2) if match else repo.rsplit("/", 1)[-1]),
         "in_lab": known,
+        "project": project_id,
         "bounty": False,
         "security_policy": False,
         "history": history or [],
@@ -638,6 +641,33 @@ def _age_seconds(stamp: Any) -> float | None:
     return (_now() - when).total_seconds()
 
 
+def policy_for(candidate: dict[str, Any]) -> dict[str, Any]:
+    """The suggested cadence as a body for ``Projects.set_config``.
+
+    Shaped the way that function reads it -- policies under ``testing`` --
+    rather than the way this module writes them. The first cut returned the
+    kinds at the top level, which set_config ignored in silence: the button
+    turned watching on and changed nothing else.
+
+    Only what the suggestion actually said. "Watch its commits" turns on the
+    diff review; it turns on silent-fix hunting too only when the reason
+    given was that this project has had CVEs, because that is the sentence
+    that promises it.
+    """
+    testing = candidate.get("testing") or {}
+    mode = str(testing.get("mode") or "")
+    if mode == "watch":
+        hours = float(testing.get("every_hours") or 6)
+        kinds: dict[str, Any] = {"zero_day": {"mode": "commit"}}
+        if candidate.get("history"):
+            kinds["one_day"] = {"mode": "commit"}
+        return {"testing": kinds, "watch": {"enabled": True, "interval_hours": hours}}
+    if mode == "timer":
+        days = float(testing.get("every_hours") or 24) / 24
+        return {"testing": {"zero_day": {"mode": "timer", "every_days": days}}}
+    return {}
+
+
 def _plan_line(testing: dict[str, Any]) -> str:
     """How the suggestion reads to the person deciding whether to start it."""
     mode = str(testing.get("mode") or "")
@@ -698,4 +728,4 @@ def markdown(state: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["Scout", "markdown"]
+__all__ = ["Scout", "markdown", "policy_for"]

@@ -471,9 +471,30 @@ scout rebuilds a ranked list every few hours:
   has produced several CVEs recently, a project already set up in the lab, and
   -- when its SECURITY.md says so -- one that pays a bounty.
 
+Only the bugs this lab is for are offered: server-side and high impact --
+injection, SSRF, the traversal and inclusion chains, deserialization, and
+unrestricted upload, which on a web application is a webshell away from being
+an RCE. A cross-site scripting bug is real work and somebody else's. A CVE
+whose advisory says nothing recognisable is offered only when it is being
+exploited, because then the class is worth finding out. How widely a project
+is deployed moves it up the list; an archived one drops off it.
+
+Each candidate also says **how often it is worth running**, which is the half
+that turns an opinion into something to do:
+
+- A published vulnerability is a single pass -- reproduce it, keep the exploit.
+  What changes is urgency: in CISA's exploited catalogue with a high EPSS means
+  reproduce the published exploit first.
+- A codebase in the lab, still moving, that has had CVEs is worth watching
+  every commit: a silent security fix is a 1-day nobody has published an
+  advisory for yet.
+- One that barely moves gets a fortnightly pass; one nobody has ever hunted
+  gets a single pass, and how it goes decides the rest.
+
 Every candidate says why it is there, in words. **Hunt this** starts the 1-day;
 **Start a campaign** clones the repository if needed and starts a phased 0-day;
-the **x** says never suggest this again. Nothing starts on its own: the list is
+**Use this schedule** puts the suggested cadence into effect for a project
+already in the lab; the **x** says never suggest this again. Nothing starts on its own: the list is
 built automatically, spending is still your decision. The same list is written
 to `targets/candidates.md` in the repository, so it is readable without the UI.
 
@@ -485,6 +506,33 @@ is already on the server.
 A query derived from an unpublished finding is never sent to a third party --
 asking a search engine whether a project sanitizes archive paths is the
 disclosure.
+
+### Exploits, under names, and how often each project is tested
+
+**Every exploit the lab holds is in one register**, in the repository as
+`pocs/index.json` and as a readable `pocs/README.md`, and in the browser under
+Lab → **Exploits this lab holds**. Our own discoveries get an internal
+identifier -- `HHV-2026-0001` -- allocated once and carried by the finding's
+folder, because a bug with no CVE still needs a name and titles get rewritten.
+Reproductions keep their CVE. Everything is tagged by bug class, so "what do we
+have for SSRF" is a question the register answers.
+
+The status column is the one that matters and is not self-assessed: an exploit
+reads as **reproduced** only when a separate verification run has seen it work,
+**did not reproduce** when one could not, and **not checked** when nobody but
+its author has seen it run.
+
+**Each project is tested on its own schedule, set for each kind of bug
+separately**, under the project's Watch tab:
+
+- *1-day: silent security fixes* -- on every commit that looks like one, or
+  off.
+- *0-day: hunt the codebase* -- review each batch of commits, run a campaign on
+  a timer (every N days, whether or not anything was committed), or off.
+
+A scheduled campaign still waits for a free slot, free disk and the project's
+budget, and the daily cap applies as before. Projects set up before this
+existed keep the behaviour they had.
 
 ## Troubleshooting
 

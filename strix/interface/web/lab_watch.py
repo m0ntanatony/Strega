@@ -30,6 +30,7 @@ from strix.interface.web.lab_projects import LabError, disk_free, min_free_bytes
 
 if TYPE_CHECKING:
     from strix.interface.web.lab import Lab
+    from strix.interface.web.lab_campaign import Campaigns
 
 
 logger = logging.getLogger(__name__)
@@ -62,9 +63,41 @@ def looks_like_security_fix(commit: dict[str, Any]) -> bool:
     return bool(_SECURITY_WORDS.search(text)) and touches_code(commit.get("files") or [])
 
 
+def policy(project: dict[str, Any], kind: str) -> dict[str, Any]:
+    """How this project is to be tested for one kind of bug.
+
+    Projects set up before there was a policy keep the behaviour they had:
+    watching meant diff reviews and silent-fix hunts on every commit, so that
+    is what an unset policy means. Saying "off" is how you turn it off.
+    """
+    given = (project.get("testing") or {}).get(kind)
+    if isinstance(given, dict) and given.get("mode"):
+        return given
+    watch = project.get("watch") or {}
+    if not watch.get("enabled"):
+        return {"mode": "off"}
+    if kind == "zero_day" and watch.get("security_only"):
+        return {"mode": "off"}
+    return {"mode": "commit"}
+
+
+def timer_due(project: dict[str, Any], kind: str, now: datetime) -> bool:
+    """Has this project's clock come round?"""
+    settings = policy(project, kind)
+    if settings.get("mode") != "timer":
+        return False
+    last = _parse_time(settings.get("last_run"))
+    if last is None:
+        return True
+    return now - last >= timedelta(days=float(settings.get("every_days") or 7))
+
+
 class Watcher:
-    def __init__(self, lab: Lab) -> None:
+    def __init__(self, lab: Lab, campaigns: Campaigns | None = None) -> None:
         self.lab = lab
+        # A scheduled 0-day pass is a campaign, not a single scan: mapping the
+        # attack surface and then working through it is what the clock is for.
+        self.campaigns = campaigns
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -87,8 +120,15 @@ class Watcher:
     def tick(self, now: datetime | None = None) -> None:
         now = now or datetime.now(UTC)
         for project in self.lab.projects.all():
+            if project.get("state") != "ready":
+                continue
+            # A hunt on a clock does not care whether anything was committed:
+            # that is the point of it. Run it before the commit check so a
+            # quiet week still gets its pass.
+            if timer_due(project, "zero_day", now):
+                self._run_timer(project["id"])
             watch = project.get("watch") or {}
-            if not watch.get("enabled") or project.get("state") != "ready":
+            if not watch.get("enabled"):
                 continue
             last = _parse_time(watch.get("last_checked"))
             interval = timedelta(hours=float(watch.get("interval_hours") or 6))
@@ -98,6 +138,44 @@ class Watcher:
                 self.check(project["id"])
             except LabError as exc:
                 logger.info("lab watch of %s: %s", project["id"], exc)
+
+    def _run_timer(self, project_id: str) -> dict[str, Any]:
+        """Start the scheduled 0-day pass, and remember that we did.
+
+        The clock is marked before the campaign starts. A campaign that
+        refuses to start is a thing to look at in the log; a clock that is
+        never marked would retry it every five minutes for a week.
+        """
+        self._mark_timer(project_id, "zero_day")
+        busy = [n for n in self._watch_runs(project_id) if self.lab.jobs.is_active(n)]
+        if busy:
+            return self._log(project_id, "skipped", f"a scan is still running ({busy[0]})")
+        if disk_free(self.lab.data_dir) < min_free_bytes():
+            return self._log(project_id, "skipped", "not enough free disk")
+        if self.campaigns is None:  # pragma: no cover - wired at startup
+            return self._log(project_id, "skipped", "campaigns are not available here")
+        settings = policy(self.lab.projects.require(project_id), "zero_day")
+        body: dict[str, Any] = {}
+        if settings.get("budget"):
+            body["max_budget_usd"] = float(settings["budget"])
+        try:
+            campaign = self.campaigns.start(project_id, body)
+        except LabError as exc:
+            return self._log(project_id, "failed", f"scheduled 0-day: {exc}")
+        every = float(settings.get("every_days") or 7)
+        return self._log(
+            project_id,
+            "launched",
+            f"scheduled 0-day campaign (every {every:g} day(s))",
+            campaign=campaign["id"],
+        )
+
+    def _mark_timer(self, project_id: str, kind: str) -> None:
+        def mutate(project: dict[str, Any]) -> None:
+            testing = project.setdefault("testing", {})
+            testing.setdefault(kind, {})["last_run"] = now_iso()
+
+        self.lab.projects.update(project_id, mutate)
 
     def enable(self, project_id: str, enabled: bool) -> dict[str, Any]:
         """Turn watching on (marking the current head as reviewed) or off."""
@@ -154,9 +232,13 @@ class Watcher:
             # Budget for this check: what is left today, spent one scan at a time.
             remaining = float(watch.get("daily_budget") or 0) - spent
             plan: list[tuple[str, Any]] = []
-            if code_commits and not watch.get("security_only"):
+            # Each kind answers to its own policy: a project can watch commits
+            # for silent fixes without paying for a diff review of every
+            # merge, or the other way round.
+            if code_commits and policy(project, "zero_day").get("mode") == "commit":
                 plan.append(("diff", None))
-            plan.extend(("silent_fix", c) for c in suspects[:3])
+            if policy(project, "one_day").get("mode") == "commit":
+                plan.extend(("silent_fix", c) for c in suspects[:3])
             for kind, commit in plan:
                 if remaining < float(body["max_budget_usd"]):
                     notes.append("daily budget reached; the rest waits for tomorrow")
@@ -171,7 +253,7 @@ class Watcher:
                     remaining -= float(body["max_budget_usd"])
                 except LabError as exc:
                     notes.append(f"{kind}: {exc}")
-            if len(suspects) > 3:
+            if len(suspects) > 3 and policy(project, "one_day").get("mode") == "commit":
                 notes.append(f"{len(suspects) - 3} more possible security fixes not launched")
             summary = (
                 f"{len(commits)} new commit(s), {len(code_commits)} touching code, "

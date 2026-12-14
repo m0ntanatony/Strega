@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -36,7 +37,7 @@ from strix.interface.web.lab_projects import (
     check_ref,
     normalize_repo_url,
 )
-from strix.interface.web.lab_watch import looks_like_security_fix
+from strix.interface.web.lab_watch import looks_like_security_fix, policy
 from strix.interface.web.server import WebState, serve_in_thread
 from tests.test_web import PASSWORD, Client
 
@@ -1644,3 +1645,101 @@ def test_the_check_runs_against_the_versions_the_hunt_used(
     assert sum(1 for c in docker.calls if "up" in c) == ups_before, "no second deployment"
     state.jobs.stop(name)
     _wait(lambda: any("down" in c for c in docker.calls), timeout=40.0)
+
+
+# -- continuous testing: what runs on commits, what runs on a clock ----------------
+
+
+def test_the_two_kinds_are_scheduled_separately(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    """A project can chase silent fixes without paying to review every merge."""
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream)
+    client.post(
+        "/api/lab/projects/update",
+        {
+            "id": project_id,
+            "watch": {"per_scan_budget": 2, "daily_budget": 10},
+            "testing": {"zero_day": {"mode": "off"}, "one_day": {"mode": "commit"}},
+        },
+    )
+    client.post("/api/lab/watch", {"id": project_id, "enabled": True})
+    _commit(upstream, {"app/ui.py": "dark\n"}, "Add dark mode")
+    fix = _commit(upstream, {"app/upload.py": "safe\n"}, "Sanitize upload paths (traversal)")
+
+    status, payload = client.post("/api/lab/watch/check", {"id": project_id})
+    assert status == 200, payload
+    assert [s["sha"] for s in payload["entry"]["suspects"]] == [fix]
+    _wait(lambda: len(_scans(state)) == 1)
+    (scan,) = _scans(state)
+    assert "--scope-mode=diff" not in " ".join(scan["argv"]), (
+        "the 0-day side is off, so no diff review was launched"
+    )
+    assert any(fix in a for a in scan["argv"] if a.startswith("--instruction="))
+
+
+def test_a_scheduled_pass_runs_without_waiting_for_a_commit(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    """The point of a clock: a quiet fortnight still gets looked at."""
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream)
+    client.post(
+        "/api/lab/projects/update",
+        {"id": project_id, "testing": {"zero_day": {"mode": "timer", "every_days": 14}}},
+    )
+
+    state.watcher.tick()
+    campaigns = state.campaigns.all()
+    assert len(campaigns) == 1, "the clock had never run, so it runs now"
+    assert campaigns[0]["project"] == project_id
+
+    state.watcher.tick()
+    assert len(state.campaigns.all()) == 1, "and not again until the fortnight is up"
+
+    due = datetime.now(UTC) + timedelta(days=15)
+    state.watcher.tick(now=due)
+    assert len(state.campaigns.all()) == 2, "when it is up, it runs again"
+
+
+def test_an_unset_policy_keeps_doing_what_it_did(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    """Projects set up before the policy existed are not quietly turned off."""
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream)
+    client.post("/api/lab/watch", {"id": project_id, "enabled": True})
+    project = state.lab.projects.require(project_id)
+
+    assert policy(project, "zero_day") == {"mode": "commit"}
+    assert policy(project, "one_day") == {"mode": "commit"}
+
+    client.post("/api/lab/projects/update", {"id": project_id, "watch": {"security_only": True}})
+    older = state.lab.projects.require(project_id)
+    assert policy(older, "zero_day") == {"mode": "off"}, "security-only still means 1-days only"
+    assert policy(older, "one_day") == {"mode": "commit"}
+
+    client.post("/api/lab/watch", {"id": project_id, "enabled": False})
+    off = state.lab.projects.require(project_id)
+    assert policy(off, "one_day") == {"mode": "off"}
+
+
+def test_a_testing_policy_is_checked_before_it_is_stored(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream)
+
+    status, payload = client.post(
+        "/api/lab/projects/update",
+        {"id": project_id, "testing": {"zero_day": {"mode": "whenever"}}},
+    )
+    assert status == 400 and "off, commit, timer" in payload["error"]
+
+    status, payload = client.post(
+        "/api/lab/projects/update",
+        {"id": project_id, "testing": {"zero_day": {"mode": "timer", "every_days": 900}}},
+    )
+    assert status == 400 and "six hours and a year" in payload["error"]
+    assert not (state.lab.projects.require(project_id).get("testing") or {}), "nothing was stored"
