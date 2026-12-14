@@ -1,0 +1,477 @@
+"""What to hunt next, worked out by the server instead of by hand.
+
+Yield in this work is decided mostly by target choice. The lab executes a
+hunt well and has never had an opinion about what to point it at, so the
+operator picks from memory and habit. This module keeps a ranked list of
+candidates, refreshed on a timer, for both kinds of hunt:
+
+- **1-day candidates** come out of the local CVE mirror: recent, severe,
+  exploited in the wild or likely to be, and -- the part that decides
+  whether a hunt can even start -- with a fix commit in a repository we can
+  clone. All of that is answered locally except the fix commit, which costs
+  one OSV lookup per candidate and is cached.
+- **0-day candidates** are repositories worth a hunt of their own. A project
+  that has produced several CVEs recently has a codebase that keeps
+  producing them; a project already in the lab costs nothing to start, and
+  one that has never been hunted there is the obvious place to begin; and a
+  project whose SECURITY.md mentions a bounty pays for the work.
+
+Every candidate carries its reasons in words, because a ranked list nobody
+understands is a list nobody uses. The whole thing is written to
+``targets/candidates.md`` in the research repository as well, so it is
+readable without the UI and its history shows how the picture changed.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from strix.interface.web import research_sources as sources
+from strix.interface.web.cves import Query
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from strix.interface.web.cves import CveTracker
+    from strix.interface.web.research import Store
+
+logger = logging.getLogger(__name__)
+
+#: How often the list is rebuilt, and how far back it looks.
+INTERVAL_HOURS = 12
+RECENT_DAYS = 60
+#: Caps, so a refresh is bounded in time and in outbound calls.
+MAX_SCANNED = 120
+MAX_OSV_LOOKUPS = 40
+MAX_ONE_DAY = 25
+MAX_ZERO_DAY = 15
+MAX_SECURITY_CHECKS = 8
+#: An EPSS below this says nothing; above it, exploitation is being seen.
+_EPSS_WORTH_NOTING = 0.1
+#: While patching is still in progress, a 1-day is worth more.
+_STILL_NEWS_DAYS = 14
+_RAW_SECURITY = "https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{name}"
+_SECURITY_NAMES = ("SECURITY.md", ".github/SECURITY.md", "docs/SECURITY.md")
+_BOUNTY = re.compile(
+    r"\b(bug bounty|bounty program|huntr|hackerone|bugcrowd|intigriti|yeswehack|"
+    r"security\s?lab|we pay|reward)\b",
+    re.IGNORECASE,
+)
+_GITHUB = re.compile(r"github\.com[/:]([^/]+)/([^/.]+)", re.IGNORECASE)
+
+
+def _interval_hours() -> float:
+    """How often to rebuild the list. Cheap, so the default is generous."""
+    raw = os.environ.get("STRIX_WEB_SCOUT_HOURS", "").strip()
+    try:
+        return float(raw) if raw else INTERVAL_HOURS
+    except ValueError:
+        return INTERVAL_HOURS
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso() -> str:
+    return _now().isoformat(timespec="seconds")
+
+
+class Scout:
+    """Keeps a ranked list of what is worth hunting, and refreshes it on a timer."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        tracker: CveTracker,
+        store: Store,
+        *,
+        already: Callable[[], set[str]] | None = None,
+        projects: Callable[[], list[dict[str, Any]]] | None = None,
+        hunted: Callable[[str], dict[str, Any] | None] | None = None,
+        interval_hours: float = 0.0,
+    ) -> None:
+        self.path = data_dir / ".web" / "research" / "scout.json"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.tracker = tracker
+        self.store = store
+        #: What has been hunted already: CVE ids and repository URLs.
+        self.already = already or set
+        #: The lab's own projects, which are the cheapest 0-day candidates.
+        self.projects = projects or list
+        #: The last 0-day run against a project, so a fresh one is preferred.
+        self.hunted = hunted or (lambda _project_id: None)
+        self.interval = max(0.5, interval_hours or _interval_hours()) * 3600
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # -- the timer -----------------------------------------------------------------
+
+    def start(self) -> None:
+        if self._thread is not None or not sources.enabled():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="scout", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread = None
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            state = self.read()
+            age = _age_seconds(state.get("refreshed_at"))
+            if age is None or age >= self.interval:
+                try:
+                    self.refresh()
+                except Exception:  # noqa: BLE001 - a scout that dies stops suggesting
+                    logger.warning("scout: refresh failed", exc_info=True)
+            self._stop.wait(min(self.interval, 1800))
+
+    # -- the list ------------------------------------------------------------------
+
+    def read(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("one_day", [])
+        data.setdefault("zero_day", [])
+        data.setdefault("dismissed", [])
+        return data
+
+    def _save(self, state: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+            tmp.replace(self.path)
+        return state
+
+    def dismiss(self, candidate_id: str) -> dict[str, Any]:
+        """Take a candidate off the list for good."""
+        state = self.read()
+        dismissed = set(state["dismissed"]) | {candidate_id}
+        state["dismissed"] = sorted(dismissed)[-500:]
+        state["one_day"] = [c for c in state["one_day"] if c["id"] != candidate_id]
+        state["zero_day"] = [c for c in state["zero_day"] if c["id"] != candidate_id]
+        return self._save(state)
+
+    def refresh(self) -> dict[str, Any]:
+        """Rebuild both lists. Safe to call by hand; the timer calls it too."""
+        state = self.read()
+        dismissed = set(state["dismissed"])
+        done = self.already()
+        one_day = self._one_day_candidates(dismissed, done)
+        zero_day = self._zero_day_candidates(one_day, dismissed, done)
+        state.update(
+            {
+                "one_day": one_day,
+                "zero_day": zero_day,
+                "refreshed_at": _iso(),
+                "error": "",
+            }
+        )
+        self._save(state)
+        self._publish(state)
+        logger.info("scout: %d 1-day and %d 0-day candidates", len(one_day), len(zero_day))
+        return state
+
+    # -- 1-day: a CVE we could hunt today --------------------------------------------
+
+    def _one_day_candidates(self, dismissed: set[str], done: set[str]) -> list[dict[str, Any]]:
+        rows = self._recent_rows()
+        looked_up = 0
+        found: list[dict[str, Any]] = []
+        for row in rows:
+            cve = str(row.get("cve") or "")
+            if not cve or cve in dismissed or cve in done:
+                continue
+            if looked_up >= MAX_OSV_LOOKUPS or len(found) >= MAX_ONE_DAY:
+                break
+            looked_up += 1
+            try:
+                plan = self.tracker.one_day(cve).get("one_day") or {}
+            except Exception:  # noqa: BLE001 - one CVE's lookup failing is not fatal
+                logger.info("scout: no plan for %s", cve, exc_info=True)
+                continue
+            # A hunt needs a repository and the commit that fixed it; without
+            # both there is nothing to diff and nothing to deploy.
+            if not (plan.get("repo") and plan.get("fix")):
+                continue
+            score, reasons = _one_day_score(row)
+            found.append(
+                {
+                    "id": cve,
+                    "kind": "one_day",
+                    "cve": cve,
+                    "title": _summary(row),
+                    "repo": str(plan.get("repo") or ""),
+                    "fix": str(plan.get("fix") or ""),
+                    "severity": str(row.get("severity") or ""),
+                    "cvss": row.get("score"),
+                    "epss": _epss(row),
+                    "kev": bool(row.get("kev")),
+                    "published": str(row.get("published") or "")[:10],
+                    "score": score,
+                    "reasons": reasons,
+                }
+            )
+        found.sort(key=lambda c: -c["score"])
+        return found[:MAX_ONE_DAY]
+
+    def _recent_rows(self) -> list[dict[str, Any]]:
+        """Recent CVEs worth looking at, severe ones and exploited ones first."""
+        since = (_now() - timedelta(days=RECENT_DAYS)).date().isoformat()
+        seen: dict[str, dict[str, Any]] = {}
+        for wanted in (
+            Query(kev=True, since=since),
+            Query(severity="critical", since=since, min_epss=0.02),
+            Query(nuclei=True, since=since),
+            Query(severity="high", since=since, min_epss=0.1),
+        ):
+            try:
+                page = self.tracker.search(wanted, size=MAX_SCANNED // 2)
+            except Exception:  # noqa: BLE001 - the mirror may be rebuilding
+                logger.info("scout: a query failed", exc_info=True)
+                continue
+            for row in page.get("rows") or []:
+                if isinstance(row, dict) and row.get("cve"):
+                    seen.setdefault(str(row["cve"]), row)
+            if len(seen) >= MAX_SCANNED:
+                break
+        return list(seen.values())[:MAX_SCANNED]
+
+    # -- 0-day: a codebase worth a hunt of its own ------------------------------------
+
+    def _zero_day_candidates(
+        self, one_day: list[dict[str, Any]], dismissed: set[str], done: set[str]
+    ) -> list[dict[str, Any]]:
+        history: dict[str, list[str]] = {}
+        for candidate in one_day:
+            repo = _normalise(candidate["repo"])
+            if repo:
+                history.setdefault(repo, []).append(candidate["cve"])
+
+        found: list[dict[str, Any]] = []
+        for project in self.projects():
+            repo = _normalise(str(project.get("repo_url") or ""))
+            if not repo or repo in dismissed:
+                continue
+            score, reasons = 40.0, ["Already set up in the lab: a hunt costs nothing to start."]
+            previous = self.hunted(str(project.get("id") or ""))
+            if previous:
+                # It has had its turn. Worth another only once the code moves.
+                score -= 20
+                when = str(previous.get("at") or previous.get("finished_at") or "")[:10]
+                reasons.append(
+                    f"Last hunted at {str(previous.get('sha') or '')[:12]}"
+                    + (f" on {when}" if when else "")
+                    + ": worth another pass mainly if the code has moved since."
+                )
+            else:
+                score += 15
+                reasons.append("Never hunted in the lab: nothing here has been looked at yet.")
+            if history.get(repo):
+                score += 25
+                reasons.append(f"Recent CVEs here: {', '.join(history[repo][:4])}.")
+            found.append(_zero_day_entry(repo, project.get("name"), score, reasons, known=True))
+
+        known = {c["repo"] for c in found}
+        for repo, cves in sorted(history.items(), key=lambda kv: -len(kv[1])):
+            if repo in known or repo in dismissed or repo in done:
+                continue
+            score = 20.0 + 18 * len(cves)
+            reasons = [
+                f"{len(cves)} recent CVE(s) in this project ({', '.join(cves[:4])}): a codebase "
+                "that has produced bugs recently tends to hold more.",
+                "Not in the lab yet; hunting it starts with a clone.",
+            ]
+            found.append(_zero_day_entry(repo, None, score, reasons, known=False))
+
+        found.sort(key=lambda c: -c["score"])
+        return self._add_bounty_signal(found[:MAX_ZERO_DAY])
+
+    def _add_bounty_signal(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Does this project pay? SECURITY.md usually says so."""
+        if not sources.enabled():
+            return candidates
+        for candidate in candidates[:MAX_SECURITY_CHECKS]:
+            text = _security_policy(candidate["repo"])
+            if not text:
+                continue
+            candidate["security_policy"] = True
+            if _BOUNTY.search(text):
+                candidate["bounty"] = True
+                candidate["score"] += 30
+                candidate["reasons"].insert(
+                    0, "Its security policy mentions a bounty: the work can pay."
+                )
+        candidates.sort(key=lambda c: -c["score"])
+        return candidates
+
+    # -- publishing ------------------------------------------------------------------
+
+    def _publish(self, state: dict[str, Any]) -> None:
+        try:
+            self.store.write(
+                "targets/candidates.md", markdown(state), message="Targets: what to hunt next"
+            )
+        except Exception:  # noqa: BLE001 - the list is already saved; this is the readable copy
+            logger.info("scout: could not write the readable list", exc_info=True)
+
+
+def _zero_day_entry(
+    repo: str, name: str | None, score: float, reasons: list[str], *, known: bool
+) -> dict[str, Any]:
+    match = _GITHUB.search(repo)
+    return {
+        "id": repo,
+        "kind": "zero_day",
+        "repo": repo,
+        "name": name or (match.group(2) if match else repo.rsplit("/", 1)[-1]),
+        "in_lab": known,
+        "bounty": False,
+        "security_policy": False,
+        "score": score,
+        "reasons": reasons,
+    }
+
+
+def _one_day_score(row: dict[str, Any]) -> tuple[float, list[str]]:
+    score, reasons = 0.0, []
+    if row.get("kev"):
+        score += 50
+        reasons.append("In CISA's exploited catalogue: it is being used against people now.")
+    epss = _epss(row)
+    if epss >= _EPSS_WORTH_NOTING:
+        score += min(30, epss * 60)
+        reasons.append(f"EPSS {epss:.0%}: exploitation is likely in the next month.")
+    cvss = float(row.get("score") or 0)
+    if cvss:
+        score += cvss * 2
+        reasons.append(f"CVSS {cvss}.")
+    if row.get("nuclei"):
+        score += 8
+        reasons.append("A nuclei template exists: detection is public, exploitation often is too.")
+    published = str(row.get("published") or "")[:10]
+    if published:
+        age = _days_since(published)
+        if age is not None and age <= _STILL_NEWS_DAYS:
+            score += 15
+            reasons.append(f"Published {age} day(s) ago: patching is still in progress.")
+    reasons.append(
+        "The fix commit is known, so the lab can build the vulnerable and the fixed version."
+    )
+    return score, reasons
+
+
+def _epss(row: dict[str, Any]) -> float:
+    """The mirror carries EPSS as a score and a percentile together."""
+    value = row.get("epss")
+    if isinstance(value, dict):
+        value = value.get("score")
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _summary(row: dict[str, Any]) -> str:
+    text = " ".join(str(row.get("description") or "").split())
+    return text[:200] or str(row.get("cve") or "")
+
+
+def _normalise(repo: str) -> str:
+    match = _GITHUB.search(repo or "")
+    if match:
+        return f"https://github.com/{match.group(1)}/{match.group(2)}"
+    return (repo or "").strip().rstrip("/")
+
+
+def _security_policy(repo: str) -> str:
+    match = _GITHUB.search(repo)
+    if not match:
+        return ""
+    for name in _SECURITY_NAMES:
+        url = _RAW_SECURITY.format(owner=match.group(1), repo=match.group(2), name=name)
+        request = urllib.request.Request(url, headers={"User-Agent": "strix-web-research/1.0"})  # noqa: S310
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:  # noqa: S310
+                return str(response.read(200_000).decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+            continue
+    return ""
+
+
+def _days_since(day: str) -> int | None:
+    try:
+        when = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return max(0, (_now() - when).days)
+
+
+def _age_seconds(stamp: Any) -> float | None:
+    try:
+        when = datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return (_now() - when).total_seconds()
+
+
+def markdown(state: dict[str, Any]) -> str:
+    """The candidate list as a page somebody can read."""
+    lines = [
+        "# What to hunt next",
+        "",
+        f"_Worked out by the lab on {state.get('refreshed_at') or _iso()}. "
+        "Rebuilt every few hours; the git history shows how it changed._",
+        "",
+        "## 1-day: a published vulnerability the lab can reproduce today",
+        "",
+    ]
+    for candidate in state.get("one_day") or []:
+        lines += [
+            f"### {candidate['cve']} ({candidate.get('severity') or 'unrated'})",
+            "",
+            candidate.get("title") or "",
+            "",
+            f"- Repository: {candidate.get('repo')}",
+            f"- Fix commit: `{str(candidate.get('fix') or '')[:12]}`",
+            *[f"- {reason}" for reason in candidate.get("reasons") or []],
+            "",
+        ]
+    if not state.get("one_day"):
+        lines += ["_Nothing right now._", ""]
+    lines += ["## 0-day: a codebase worth hunting", ""]
+    for candidate in state.get("zero_day") or []:
+        lines += [
+            f"### {candidate.get('name')}",
+            "",
+            f"- {candidate.get('repo')}",
+            *[f"- {reason}" for reason in candidate.get("reasons") or []],
+            "",
+        ]
+    if not state.get("zero_day"):
+        lines += ["_Nothing right now._", ""]
+    return "\n".join(lines)
+
+
+__all__ = ["Scout", "markdown"]

@@ -1,0 +1,401 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  BookOpen,
+  CheckCircle2,
+  ChevronRight,
+  FileText,
+  FlaskConical,
+  GitCommit,
+  Loader2,
+  RefreshCw,
+  Target,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  dismissTarget,
+  fetchResearchFile,
+  fetchResearchFiles,
+  fetchResearchLog,
+  fetchResearchTargets,
+  huntTarget,
+  refreshResearchTargets,
+  type ResearchCommit,
+  type ResearchFile,
+  type ResearchTargets,
+  type TargetCandidate,
+} from "@/data/serverSource";
+import { cn } from "@/lib/utils";
+
+/**
+ * What the lab knows and what it suggests hunting next.
+ *
+ * The suggestions are worked out by the server on a timer, so this page is a
+ * view of a decision already made rather than a form to fill in: each
+ * candidate says why it is here, and the only choices are to hunt it or to
+ * say no. Below that is the research repository itself -- findings as
+ * folders, published analysis, and the commit log of how it got there.
+ */
+export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (id: string) => void }) {
+  const [targets, setTargets] = useState<ResearchTargets | null>(null);
+  const [busy, setBusy] = useState<string>("");
+  const [notice, setNotice] = useState<{ kind: "ok" | "bad"; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setTargets(await fetchResearchTargets());
+    } catch {
+      setNotice({ kind: "bad", text: "Could not load the suggestions." });
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 15000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  const act = async (action: "refresh" | "hunt" | "dismiss", id = "") => {
+    setBusy(action + id);
+    setNotice(null);
+    const res =
+      action === "refresh"
+        ? await refreshResearchTargets()
+        : action === "hunt"
+          ? await huntTarget(id)
+          : await dismissTarget(id);
+    setBusy("");
+    if (!res.ok) {
+      setNotice({ kind: "bad", text: res.error });
+      return;
+    }
+    if (action === "hunt") {
+      setNotice({ kind: "ok", text: "Started. It appears under Runs, and in the project's campaigns." });
+    }
+    await load();
+  };
+
+  const refreshed = targets?.refreshed_at ? new Date(targets.refreshed_at).toLocaleString() : "";
+  const nothing = targets && !targets.one_day.length && !targets.zero_day.length;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
+            <Target className="h-5 w-5 text-emerald-400" /> What to hunt next
+          </h2>
+          <p className="mt-1 max-w-2xl text-[13px] text-[#888]">
+            Worked out by the lab from its CVE mirror and from projects with a recent history of bugs. Rebuilt every few
+            hours; nothing here is hunted until you say so.
+            {refreshed && <span className="text-[#666]"> Last rebuilt {refreshed}.</span>}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void act("refresh")}
+          disabled={!!busy}
+          className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white transition-colors hover:bg-white/[0.08] disabled:opacity-40"
+        >
+          {busy === "refresh" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+          Rebuild now
+        </button>
+      </div>
+
+      {notice && (
+        <div
+          className={cn(
+            "rounded-lg border px-3 py-2 text-[13px]",
+            notice.kind === "ok"
+              ? "border-emerald-500/30 bg-emerald-500/[0.06] text-emerald-200"
+              : "border-red-500/30 bg-red-500/[0.06] text-red-300"
+          )}
+        >
+          {notice.text}
+        </div>
+      )}
+
+      {targets === null && <div className="text-[13px] text-[#666]">Loading…</div>}
+
+      {nothing && (
+        <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-6 text-center text-[13px] text-[#888]">
+          Nothing suggested yet. The first list is built a few minutes after the server starts, once the CVE mirror is
+          in place — or press “Rebuild now”.
+        </div>
+      )}
+
+      {!!targets?.one_day.length && (
+        <section className="space-y-2">
+          <SectionTitle
+            title="1-day: published, and reproducible today"
+            hint="A fix commit exists, so the lab can build the vulnerable and patched versions and diff them."
+          />
+          {targets.one_day.map((candidate) => (
+            <CandidateCard
+              key={candidate.id}
+              candidate={candidate}
+              busy={busy}
+              onHunt={() => void act("hunt", candidate.id)}
+              onDismiss={() => void act("dismiss", candidate.id)}
+            />
+          ))}
+        </section>
+      )}
+
+      {!!targets?.zero_day.length && (
+        <section className="space-y-2">
+          <SectionTitle
+            title="0-day: a codebase worth looking at"
+            hint="Nothing is published for these. A phased campaign maps the attack surface, then reviews it area by area."
+          />
+          {targets.zero_day.map((candidate) => (
+            <CandidateCard
+              key={candidate.id}
+              candidate={candidate}
+              busy={busy}
+              onHunt={() => void act("hunt", candidate.id)}
+              onDismiss={() => void act("dismiss", candidate.id)}
+              onOpenProject={onOpenProject}
+            />
+          ))}
+        </section>
+      )}
+
+      <Repository />
+    </div>
+  );
+}
+
+function SectionTitle({ title, hint }: { title: string; hint: string }) {
+  return (
+    <div className="pt-1">
+      <div className="text-sm font-medium text-white">{title}</div>
+      <div className="text-[12px] text-[#666]">{hint}</div>
+    </div>
+  );
+}
+
+function CandidateCard({
+  candidate,
+  busy,
+  onHunt,
+  onDismiss,
+  onOpenProject,
+}: {
+  candidate: TargetCandidate;
+  busy: string;
+  onHunt: () => void;
+  onDismiss: () => void;
+  onOpenProject?: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const oneDay = candidate.kind === "one_day";
+  const heading = oneDay ? candidate.cve : candidate.name;
+  const working = busy === `hunt${candidate.id}`;
+
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-sm text-white">{heading}</span>
+            {candidate.kev && <Chip tone="red">exploited in the wild</Chip>}
+            {candidate.severity && (
+              <Chip tone="amber" caps>
+                {candidate.severity}
+              </Chip>
+            )}
+            {typeof candidate.cvss === "number" && candidate.cvss > 0 && <Chip>CVSS {candidate.cvss}</Chip>}
+            {typeof candidate.epss === "number" && candidate.epss > 0 && (
+              <Chip>EPSS {Math.round(candidate.epss * 100)}%</Chip>
+            )}
+            {candidate.bounty && <Chip tone="emerald">pays a bounty</Chip>}
+            {candidate.in_lab && <Chip tone="emerald">in the lab</Chip>}
+          </div>
+          {oneDay && candidate.title && <p className="mt-1 text-[13px] leading-relaxed text-[#aaa]">{candidate.title}</p>}
+          {candidate.repo && (
+            <a
+              href={candidate.repo}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-1 inline-block truncate font-mono text-[12px] text-[#777] hover:text-[#aaa]"
+            >
+              {candidate.repo.replace("https://github.com/", "")}
+            </a>
+          )}
+        </div>
+        <div className="flex flex-shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={onHunt}
+            disabled={!!busy}
+            className="inline-flex items-center gap-2 rounded-lg bg-white px-3 py-1.5 text-[13px] font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
+          >
+            {working ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FlaskConical className="h-3.5 w-3.5" />}
+            {oneDay ? "Hunt this" : "Start a campaign"}
+          </button>
+          <button
+            type="button"
+            onClick={onDismiss}
+            disabled={!!busy}
+            title="Not this one — never suggest it again"
+            aria-label={`Dismiss ${heading ?? "candidate"}`}
+            className="rounded-lg border border-white/[0.08] p-1.5 text-[#888] transition-colors hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="mt-2 inline-flex items-center gap-1 text-[12px] text-[#777] transition-colors hover:text-[#aaa]"
+      >
+        <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", open && "rotate-90")} />
+        Why this one
+      </button>
+      {open && (
+        <ul className="mt-2 space-y-1 border-l border-white/[0.08] pl-3 text-[12px] leading-relaxed text-[#999]">
+          {candidate.reasons.map((reason) => (
+            <li key={reason}>{reason}</li>
+          ))}
+          {candidate.fix && (
+            <li className="font-mono text-[#777]">fix commit {candidate.fix.slice(0, 12)}</li>
+          )}
+        </ul>
+      )}
+      {candidate.in_lab && onOpenProject && (
+        <div className="mt-2 text-[12px] text-[#666]">Already set up — open it from the project list to see its runs.</div>
+      )}
+    </div>
+  );
+}
+
+function Chip({
+  children,
+  tone = "grey",
+  caps = false,
+}: {
+  children: React.ReactNode;
+  tone?: "grey" | "red" | "amber" | "emerald";
+  caps?: boolean;
+}) {
+  const tones = {
+    grey: "border-white/[0.08] bg-white/[0.04] text-[#aaa]",
+    red: "border-red-500/30 bg-red-500/[0.08] text-red-300",
+    amber: "border-amber-500/30 bg-amber-500/[0.08] text-amber-200",
+    emerald: "border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300",
+  };
+  // Only a one-word chip is capitalised: "Exploited In The Wild" reads badly.
+  return <span className={cn("rounded-full border px-2 py-0.5 text-[11px]", caps && "capitalize", tones[tone])}>{children}</span>;
+}
+
+/** The repository itself: what the lab has written down, and when. */
+function Repository() {
+  const [files, setFiles] = useState<ResearchFile[] | null>(null);
+  const [commits, setCommits] = useState<ResearchCommit[]>([]);
+  const [open, setOpen] = useState<string>("");
+  const [text, setText] = useState<string>("");
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [tree, log] = await Promise.all([fetchResearchFiles(), fetchResearchLog()]);
+        setFiles(tree.files);
+        setCommits(log.commits);
+      } catch {
+        setFiles([]);
+      }
+    })();
+  }, []);
+
+  const show = async (path: string) => {
+    if (open === path) {
+      setOpen("");
+      return;
+    }
+    setOpen(path);
+    setLoading(true);
+    try {
+      setText((await fetchResearchFile(path)).text);
+    } catch {
+      setText("Could not read that file.");
+    }
+    setLoading(false);
+  };
+
+  // Folders first, so a finding reads as the unit it is.
+  const grouped = useMemo(() => {
+    const byFolder = new Map<string, ResearchFile[]>();
+    for (const file of files ?? []) {
+      const folder = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : ".";
+      const list = byFolder.get(folder) ?? [];
+      list.push(file);
+      byFolder.set(folder, list);
+    }
+    return [...byFolder.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }, [files]);
+
+  if (files !== null && !files.length) return null;
+
+  return (
+    <section className="space-y-3 pt-2">
+      <SectionTitle
+        title="The lab's notebook"
+        hint="A git repository on this server. Every reported finding is a folder with a runnable exploit, its evidence and what the check found."
+      />
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+          {grouped.map(([folder, entries]) => (
+            <div key={folder}>
+              <div className="flex items-center gap-1.5 px-1 py-1 text-[12px] font-medium text-[#999]">
+                <BookOpen className="h-3.5 w-3.5 text-[#666]" />
+                {folder === "." ? "/" : folder}
+              </div>
+              {entries.map((file) => (
+                <div key={file.path}>
+                  <button
+                    type="button"
+                    onClick={() => void show(file.path)}
+                    className={cn(
+                      "flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[12px] transition-colors hover:bg-white/[0.05]",
+                      open === file.path ? "text-white" : "text-[#888]"
+                    )}
+                  >
+                    <FileText className="h-3.5 w-3.5 flex-shrink-0 text-[#666]" />
+                    <span className="truncate font-mono">{file.path.split("/").pop()}</span>
+                    <span className="ml-auto flex-shrink-0 text-[11px] text-[#555]">{file.size} B</span>
+                  </button>
+                  {open === file.path && (
+                    <pre className="mt-1 max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-black/40 p-3 font-mono text-[11.5px] leading-relaxed text-[#bbb]">
+                      {loading ? "Loading…" : text}
+                    </pre>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div className="space-y-1 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+          <div className="px-1 pb-1 text-[12px] font-medium text-[#999]">Recent commits</div>
+          {commits.map((commit) => (
+            <div key={commit.sha} className="flex items-start gap-2 px-1 py-1 text-[12px]">
+              <GitCommit className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-[#666]" />
+              <div className="min-w-0">
+                <div className="truncate text-[#aaa]">{commit.subject}</div>
+                <div className="text-[11px] text-[#555]">{new Date(commit.at).toLocaleString()}</div>
+              </div>
+            </div>
+          ))}
+          {!commits.length && (
+            <div className="flex items-center gap-1.5 px-1 py-2 text-[12px] text-[#666]">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Nothing written down yet.
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

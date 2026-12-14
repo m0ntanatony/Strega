@@ -101,7 +101,12 @@ class Store:
                 git(None, "init", "-q", "-b", "main", str(self.dir))
                 git(self.dir, "config", "user.name", "strix lab")
                 git(self.dir, "config", "user.email", "lab@localhost")
-                (self.dir / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+                # .index.json is bookkeeping -- which run filed which folder, so a
+                # verification run can find them again. It is not research, and
+                # leaving it untracked kept the tree permanently dirty.
+                (self.dir / ".gitignore").write_text(
+                    "*.tmp\nprojects/.index.json\n", encoding="utf-8"
+                )
                 (self.dir / "README.md").write_text(_ROOT_README, encoding="utf-8")
                 git(self.dir, "add", "-A")
                 self._commit("The lab's research repository")

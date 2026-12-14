@@ -134,6 +134,8 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.hunts.resume()
     # ... as do phased 0-day campaigns in the research lab.
     state.campaigns.resume()
+    # What to hunt next, worked out in the background rather than from memory.
+    state.scout.start()
     # Version checks (Settings -> Version) and the optional install-when-idle.
     state.versions.on_tick = state.updater.maybe_auto
     state.versions.start()
@@ -173,6 +175,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.goals.stop()
     state.feeds.stop()
     state.cves.stop()
+    state.scout.stop()
     state.versions.stop()
     jobs.shutdown()
     httpd.shutdown()

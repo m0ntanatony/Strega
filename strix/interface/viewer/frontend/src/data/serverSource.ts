@@ -1854,3 +1854,66 @@ export async function setLabWatch(id: string, enabled: boolean): Promise<ActionR
 export async function checkLabWatch(id: string): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/watch/check", { id }), "check_failed");
 }
+
+// -- what to hunt next, and the lab's research repository ----------------------
+
+export type TargetCandidate = {
+  id: string;
+  kind: "one_day" | "zero_day";
+  score: number;
+  reasons: string[];
+  // 1-day
+  cve?: string;
+  title?: string;
+  repo?: string;
+  fix?: string;
+  severity?: string;
+  cvss?: number | null;
+  epss?: number | null;
+  kev?: boolean;
+  published?: string;
+  // 0-day
+  name?: string;
+  in_lab?: boolean;
+  bounty?: boolean;
+  security_policy?: boolean;
+};
+
+export type ResearchTargets = {
+  one_day: TargetCandidate[];
+  zero_day: TargetCandidate[];
+  dismissed: string[];
+  refreshed_at?: string;
+  error?: string;
+};
+
+export type ResearchFile = { path: string; size: number; modified: string };
+export type ResearchCommit = { sha: string; at: string; subject: string };
+
+export async function fetchResearchTargets(): Promise<ResearchTargets> {
+  return (await getJson("/api/research/targets")) as ResearchTargets;
+}
+
+export async function refreshResearchTargets(): Promise<ActionResult> {
+  return toResult(await postJson("/api/research/targets/refresh", {}), "refresh_failed");
+}
+
+export async function dismissTarget(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/research/targets/dismiss", { id }), "dismiss_failed");
+}
+
+export async function huntTarget(id: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/research/targets/hunt", { id }), "hunt_failed");
+}
+
+export async function fetchResearchFiles(under = ""): Promise<{ files: ResearchFile[] }> {
+  return (await getJson(`/api/research/files?under=${encodeURIComponent(under)}`)) as { files: ResearchFile[] };
+}
+
+export async function fetchResearchFile(path: string): Promise<{ path: string; text: string }> {
+  return (await getJson(`/api/research/file?path=${encodeURIComponent(path)}`)) as { path: string; text: string };
+}
+
+export async function fetchResearchLog(): Promise<{ commits: ResearchCommit[] }> {
+  return (await getJson("/api/research/log")) as { commits: ResearchCommit[] };
+}

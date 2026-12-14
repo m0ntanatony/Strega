@@ -55,7 +55,8 @@ MAX_WRITEUPS = 4
 _ENOUGH_TO_BE_A_WRITEUP = 400
 MAX_POCS = 5
 _GITHUB_SEARCH = "https://api.github.com/search/repositories"
-_CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+#: A published advisory id. Shared: other modules decide on it too.
+CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 
 #: NVD reference tags, best first: these say what a link is.
 _TAG_RANK = {
@@ -213,7 +214,7 @@ def writeups(
 
 def public_pocs(cve: str, *, finder: Any = None) -> list[dict[str, str]]:
     """Repositories that claim to exploit this CVE, newest and most-starred first."""
-    if not enabled() or not _CVE_ID.match(cve or ""):
+    if not enabled() or not CVE_ID.match(cve or ""):
         return []
     query = urllib.parse.quote(f"{cve} in:name,description,readme")
     url = f"{_GITHUB_SEARCH}?q={query}&sort=stars&order=desc&per_page={MAX_POCS}"
@@ -269,10 +270,13 @@ def _poc_rank(cve: str, name: str, description: str) -> int:
 
 # -- what a project says about itself -------------------------------------------------
 
+#: Git paths are case-sensitive, and projects disagree about the convention,
+#: so both spellings are tried. Each miss is one cheap ``git show``.
 _DOC_NAMES = (
     "README.md", "README.rst", "README", "SECURITY.md", "ARCHITECTURE.md",
     "CONTRIBUTING.md", "docs/README.md", "docs/index.md", "docs/architecture.md",
-    "docs/security.md", "docs/configuration.md", "docs/api.md",
+    "docs/ARCHITECTURE.md", "docs/security.md", "docs/SECURITY.md",
+    "docs/configuration.md", "docs/api.md", "docs/development.md", "doc/README.md",
 )  # fmt: skip
 MAX_DOC_CHARS = 12_000
 
@@ -426,6 +430,7 @@ def as_data(label: str, text: str) -> str:
 
 
 __all__ = [
+    "CVE_ID",
     "as_data",
     "docs_at",
     "enabled",

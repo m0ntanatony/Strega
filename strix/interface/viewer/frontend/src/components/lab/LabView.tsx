@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { useUrlParam } from "@/lib/urlState";
 import LabProjectView from "./LabProject";
 import LabHostsPanel from "./LabHosts";
+import LabResearchPanel from "./LabResearch";
 
 /**
  * The research lab: open-source projects the operator hunts 0-days and
@@ -111,6 +112,9 @@ function ProjectList({ onOpen }: { onOpen: (id: string) => void }) {
       </div>
 
       <DiskWarning disk={disk} />
+
+      {/* What to hunt next comes before the list: it is the decision this page exists to make. */}
+      <LabResearchPanel onOpenProject={onOpen} />
 
       <form onSubmit={add} className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
         <div className="mb-3 text-sm font-medium text-white">Add a project</div>

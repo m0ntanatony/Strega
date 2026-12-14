@@ -154,16 +154,53 @@ class CveKnowledge:
         return (text + "\n".join(parts))[:limit]
 
     def save_our_poc(self, cve: str, *, script: str, notes: str, run: str) -> None:
-        """Keep the lab's own exploit beside the published ones."""
+        """Keep the lab's own exploit beside the published ones, and say what it is up against.
+
+        The point of gathering public PoCs is to have something to measure
+        against. That only works if the two end up in the same place, so the
+        lab's exploit is filed next to the list it should be compared with --
+        whoever reads this folder later can see both without going looking.
+        """
         if not script.strip():
             return
+        pocs = (self.read(cve).get("public_pocs") or [])[:5]
+        lines = [
+            f"# {cve} -- the lab's own exploit",
+            "",
+            f"Written by run `{run}` on {now_iso()}.",
+            "",
+            "Run it from this folder: `python exploit.py <target-url>`.",
+            "",
+        ]
+        if notes.strip():
+            lines += ["## What it does", "", notes.strip(), ""]
+        if pocs:
+            lines += [
+                "## Measured against",
+                "",
+                "These were public when the lab wrote the exploit above. If one of them "
+                "handles a version, an authentication state or an option that ours does not, "
+                "ours is the weaker exploit and should be extended.",
+                "",
+                *[
+                    f"- [{p.get('name')}]({p.get('url')}) -- {p.get('stars')} stars, "
+                    f"updated {p.get('updated')}"
+                    for p in pocs
+                ],
+                "",
+            ]
+        else:
+            lines += [
+                "## Measured against",
+                "",
+                "Nothing public was found for this CVE, so this is the only exploit the lab "
+                "knows of. Treat the absence as a reason to be more careful, not less.",
+                "",
+            ]
         self.store.write_all(
             {
                 f"{folder(cve)}/poc/exploit.py": script,
-                f"{folder(cve)}/poc/README.md": (
-                    f"# {cve} -- the lab's exploit\n\nWritten by run `{run}` on {now_iso()}.\n\n"
-                    f"{notes.strip()}\n"
-                ),
+                f"{folder(cve)}/poc/README.md": "\n".join(lines),
             },
             message=f"{cve}: the lab's own exploit (from {run})",
         )

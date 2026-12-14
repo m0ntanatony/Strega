@@ -70,6 +70,7 @@ from strix.interface.web.lab_watch import Watcher
 from strix.interface.web.research import Store
 from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_harvest import Harvester
+from strix.interface.web.research_scout import Scout
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
 from strix.interface.web.updater import ScansActive, UpdateError, Updater
@@ -205,8 +206,25 @@ class WebState:
         self.hunts = cve_lab.Hunts(
             data_dir, self.lab, self.cves, knowledge=CveKnowledge(self.research)
         )
+        # What to hunt next, worked out on a timer; ``cli`` starts it.
+        self.scout = Scout(
+            data_dir,
+            self.cves,
+            self.research,
+            already=self._hunted,
+            projects=self.lab.projects.all,
+            hunted=self.lab.memory.hunted,
+        )
 
     # -- run helpers -----------------------------------------------------------
+
+    def _hunted(self) -> set[str]:
+        """CVEs and repositories the lab has already been pointed at."""
+        done = {str(hunt.get("cve") or "") for hunt in self.hunts.all()}
+        done |= {
+            str(project.get("repo_url") or "").rstrip("/") for project in self.lab.projects.all()
+        }
+        return {item for item in done if item}
 
     def run_dirs(self) -> list[Path]:
         if not self.runs_dir.is_dir():
@@ -690,6 +708,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/cve", "/api/cve/search", "/api/cve/status", "/api/cve/osv",
                           "/api/cve/hunt", "/api/cve/hunts"}:  # fmt: skip
                 self._cve_get(path, query)
+            elif path in {"/api/research/targets", "/api/research/files", "/api/research/file",
+                          "/api/research/log"}:  # fmt: skip
+                self._research_get(path, query)
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
             elif path == "/api/dashboard":
@@ -970,6 +991,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 else:
                     self._send_json(HTTPStatus.OK, hunt)
+            elif path in {"/api/research/targets/refresh", "/api/research/targets/dismiss",
+                          "/api/research/targets/hunt"}:  # fmt: skip
+                self._research_post(path, body)
             elif path == "/api/cve/hunt":
                 try:
                     hunt = state.hunts.start(body.get("cve"))
@@ -1070,8 +1094,60 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 return
             self._send_json(HTTPStatus.OK, result)
 
+        def _research_get(self, path: str, query: dict[str, list[str]]) -> None:
+            """What the lab has learned, and what it suggests hunting next."""
+            first = (query.get("path") or [""])[0]
+            if path == "/api/research/targets":
+                self._send_json(HTTPStatus.OK, state.scout.read())
+            elif path == "/api/research/files":
+                self._send_json(
+                    HTTPStatus.OK, {"files": state.research.tree((query.get("under") or [""])[0])}
+                )
+            elif path == "/api/research/log":
+                self._send_json(HTTPStatus.OK, {"commits": state.research.log()})
+            else:
+                try:
+                    text = state.research.read(first)
+                except LabError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"path": first, "text": text})
+
+        def _research_post(self, path: str, body: dict[str, Any]) -> None:
+            """Refresh the suggestions, drop one, or act on one."""
+            if path == "/api/research/targets/refresh":
+                self._send_json(HTTPStatus.OK, state.scout.refresh())
+                return
+            if path == "/api/research/targets/dismiss":
+                self._send_json(HTTPStatus.OK, state.scout.dismiss(str(body.get("id") or "")))
+                return
+            candidate = self._candidate(str(body.get("id") or ""))
+            if candidate is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "No such candidate."})
+                return
+            try:
+                if candidate["kind"] == "one_day":
+                    hunt = state.hunts.start(candidate["cve"])
+                    self._send_json(HTTPStatus.OK, {"ok": True, "hunt": hunt})
+                    return
+                project, _created = cve_lab.ensure_project(state.lab, candidate["repo"])
+                campaign = state.campaigns.start(project["id"], dict(body.get("options") or {}))
+                self._send_json(HTTPStatus.OK, {"ok": True, "campaign": campaign})
+            except cves.NotFoundError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except (LabError, LaunchError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _candidate(self, candidate_id: str) -> dict[str, Any] | None:
+            suggestions = state.scout.read()
+            for entry in [*suggestions.get("one_day", []), *suggestions.get("zero_day", [])]:
+                if isinstance(entry, dict) and entry.get("id") == candidate_id:
+                    return dict(entry)
+            return None
+
         def _cve_get(self, path: str, query: dict[str, list[str]]) -> None:
             """Look a CVE up, search for one, or ask what a 1-day would be."""
+
             def first(key: str, default: str = "") -> str:
                 return (query.get(key) or [default])[0]
 
@@ -1128,9 +1204,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 else:
                     since = (query.get("since") or ["0"])[0]
                     shell = state.shells.get(run, (query.get("shell") or [""])[0])
-                    self._send_json(
-                        HTTPStatus.OK, shell.read(int(since) if since.isdigit() else 0)
-                    )
+                    self._send_json(HTTPStatus.OK, shell.read(int(since) if since.isdigit() else 0))
             except sandbox.SandboxUnavailableError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             except ValueError as exc:

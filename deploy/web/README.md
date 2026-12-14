@@ -425,6 +425,67 @@ and a branch moves under you.
   authorization bugs need a victim with something to steal, and an agent that
   has to invent that spends the budget on registration flows.
 
+### What the lab knows, and what it suggests hunting next
+
+The lab used to begin every hunt as though nothing had ever been published
+about the target. Three things changed that, and they all write to one place.
+
+**A git repository on the server, at `<data>/research`.** Not a database: real
+files, committed as the work happens, so `git log` shows how the lab's picture
+of a target changed. Lab → **The lab's notebook** reads it in the browser, and
+`docker compose exec web git -C /data/research log` reads it from a shell.
+
+**Every reported finding becomes a folder that works somewhere else.** The
+exploit is written out as a real script with its dependencies pinned, next to a
+README that says how to run it and what it proved, the evidence, and a
+`meta.json` for machines. Copy the folder onto an engagement machine and it
+runs there. When the verification run finishes, its verdict is written onto the
+same folder, so a finding carries whether anybody other than its author has
+seen the exploit work.
+
+**A 1-day reads what is already published before it reads the diff.** The CVE
+mirror has always carried each advisory's references, with NVD's tags marking
+which is an analysis and which is a tracker entry; nothing opened them. Now the
+best few are fetched, stored under `cves/<CVE-ID>/writeups/`, and handed to the
+agents -- together with the public proof-of-concepts for that CVE, as a
+yardstick: write your own, then check it does at least what theirs does. The
+lab's own exploit is filed beside them, with the list it should be measured
+against. Fetched pages are given to the agents as data, clearly marked, never
+as instructions.
+
+**A project's own documents are read.** Its README, SECURITY.md, architecture
+and configuration docs are read straight out of the clone -- no checkout needed
+-- into a profile that every 0-day hunt is given. They say what the thing is
+for and which of its features are dangerous, which is the context an agent
+otherwise spends budget rediscovering.
+
+**The lab suggests what to hunt next, for both labs.** Target choice decides
+yield more than anything the agents do, and it was being made from memory. A
+scout rebuilds a ranked list every few hours:
+
+- *1-day candidates* come out of the local mirror: recent, severe, exploited in
+  the wild or likely to be -- and, the part that decides whether a hunt can
+  start at all, with a fix commit in a repository the lab can clone. Anything
+  without one is not offered.
+- *0-day candidates* are codebases worth a hunt of their own: a project that
+  has produced several CVEs recently, a project already set up in the lab, and
+  -- when its SECURITY.md says so -- one that pays a bounty.
+
+Every candidate says why it is there, in words. **Hunt this** starts the 1-day;
+**Start a campaign** clones the repository if needed and starts a phased 0-day;
+the **x** says never suggest this again. Nothing starts on its own: the list is
+built automatically, spending is still your decision. The same list is written
+to `targets/candidates.md` in the repository, so it is readable without the UI.
+
+With `STRIX_WEB_FEEDS=0` none of this reaches the network: no write-ups, no
+PoC lookups, no SECURITY.md, and no OSV lookups -- so 1-day candidates are
+limited to CVEs whose fix commit the mirror already knows. The repository, the
+finding folders and the profiles still work, because they are built from what
+is already on the server.
+A query derived from an unpublished finding is never sent to a third party --
+asking a search engine whether a project sanitizes archive paths is the
+disclosure.
+
 ## Troubleshooting
 
 - **Panel logs:** `docker logs -f strix-web`.

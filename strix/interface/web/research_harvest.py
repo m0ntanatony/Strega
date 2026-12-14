@@ -20,7 +20,10 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from strix.interface.web import lab_memory
+from strix.interface.web.lab_projects import LabError
 from strix.interface.web.research import Store
+from strix.interface.web.research_cve import CveKnowledge
+from strix.interface.web.research_sources import CVE_ID
 
 
 if TYPE_CHECKING:
@@ -100,6 +103,26 @@ class Harvester:
         ]
         logger.info("research: filed %d finding(s) from %s", len(folders), name)
         self._remember_folders(name, folders)
+        self._file_our_poc(str(context["advisory"]), findings, run=name)
+
+    def _file_our_poc(self, advisory: str, findings: list[dict[str, Any]], *, run: str) -> None:
+        """A 1-day's exploit belongs beside the public ones it was measured against."""
+        cve = advisory.strip().upper()
+        if not CVE_ID.match(cve):
+            return
+        best = max(findings, key=lambda f: len(str(f.get("poc_script_code") or "")))
+        script = str(best.get("poc_script_code") or "")
+        if not script.strip():
+            return
+        notes = "\n\n".join(
+            str(best.get(field) or "").strip()
+            for field in ("poc_description", "assumptions")
+            if str(best.get(field) or "").strip()
+        )
+        try:
+            CveKnowledge(self.store).save_our_poc(cve, script=script, notes=notes, run=run)
+        except (LabError, OSError):
+            logger.info("research: could not file our exploit for %s", cve, exc_info=True)
 
     # -- the verification verdict ----------------------------------------------------
 

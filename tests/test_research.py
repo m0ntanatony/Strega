@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -12,6 +13,7 @@ from strix.interface.web.lab_projects import git
 from strix.interface.web.research import Store, slug
 from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_harvest import Harvester
+from strix.interface.web.research_scout import Scout
 
 
 if TYPE_CHECKING:
@@ -352,3 +354,219 @@ def test_with_feeds_off_the_lab_asks_the_internet_nothing(
     knowledge = CveKnowledge(Store(tmp_path))
     index = knowledge.gather("CVE-2026-0009", {"references": [{"url": "https://x/y"}]}, reader=boom)
     assert index["writeups"] == [] and index["public_pocs"] == []
+
+
+# -- what to hunt next ------------------------------------------------------------
+
+
+def _today() -> str:
+    return datetime.now(UTC).date().isoformat()
+
+
+class _StubTracker:
+    """A CVE mirror with three recent advisories, one of them unhuntable."""
+
+    def __init__(self) -> None:
+        self.plans = {
+            "CVE-2026-1111": {"repo": "https://github.com/acme/api", "fix": "a" * 40},
+            "CVE-2026-2222": {"repo": "https://github.com/acme/api", "fix": "b" * 40},
+            "CVE-2026-3333": {"repo": "https://github.com/other/thing", "fix": "c" * 40},
+        }
+        self.looked_up: list[str] = []
+
+    def search(self, _wanted: Any, *, start: int = 0, size: int = 50) -> dict[str, Any]:
+        rows = [
+            {
+                "cve": "CVE-2026-1111", "severity": "critical", "score": 9.8, "kev": 1,
+                "epss": {"score": 0.5, "percentile": 0.99},
+                "published": _today(), "description": "RCE in the api",
+            },
+            {
+                "cve": "CVE-2026-2222", "severity": "high", "score": 7.5, "kev": 0, "nuclei": 1,
+                "epss": {"score": 0.2, "percentile": 0.9},
+                "published": "2026-11-02", "description": "SSRF in the api",
+            },
+            {
+                "cve": "CVE-2026-3333", "severity": "high", "score": 7.0, "kev": 0, "epss": None,
+                "published": "2026-11-01", "description": "XSS in thing",
+            },
+            {
+                "cve": "CVE-2026-4444", "severity": "critical", "score": 9.0, "kev": 1,
+                "epss": {"score": 0.4, "percentile": 0.95},
+                "published": "2026-11-20", "description": "No fix commit anywhere",
+            },
+        ]  # fmt: skip
+        return {"total": len(rows), "rows": rows[: max(size, 1)], "start": start}
+
+    def one_day(self, cve: str) -> dict[str, Any]:
+        self.looked_up.append(cve)
+        return {"one_day": self.plans.get(cve)}
+
+
+def _scout(tmp_path: Path, **kwargs: Any) -> Scout:
+    return Scout(tmp_path, _StubTracker(), Store(tmp_path), **kwargs)
+
+
+def test_it_suggests_what_can_actually_be_hunted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")  # no SECURITY.md lookups in a test
+    state = _scout(tmp_path).refresh()
+
+    one_day = state["one_day"]
+    assert [c["cve"] for c in one_day] == ["CVE-2026-1111", "CVE-2026-2222", "CVE-2026-3333"], (
+        "a CVE with no fix commit cannot be hunted, so it is not suggested"
+    )
+    assert one_day[0]["kev"] is True, "the exploited one comes first"
+    assert any("exploited catalogue" in r for r in one_day[0]["reasons"])
+    assert any("fix commit is known" in r for r in one_day[0]["reasons"])
+    assert one_day[0]["repo"] == "https://github.com/acme/api"
+
+
+def test_a_codebase_with_several_recent_bugs_is_worth_a_hunt_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    state = _scout(tmp_path).refresh()
+
+    zero_day = state["zero_day"]
+    assert zero_day[0]["repo"] == "https://github.com/acme/api", (
+        "two recent CVEs beat one when picking where to look for an unknown bug"
+    )
+    assert "CVE-2026-1111" in " ".join(zero_day[0]["reasons"])
+    assert [c["repo"] for c in zero_day] == [
+        "https://github.com/acme/api",
+        "https://github.com/other/thing",
+    ]
+
+
+def test_a_project_already_in_the_lab_is_offered_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    projects = [{"id": "p1", "name": "api", "repo_url": "https://github.com/acme/api"}]
+    state = _scout(tmp_path, projects=lambda: projects).refresh()
+
+    top = state["zero_day"][0]
+    assert top["in_lab"] is True and top["name"] == "api"
+    assert any("costs nothing to start" in r for r in top["reasons"])
+    assert any("Never hunted" in r for r in top["reasons"])
+    assert [c["repo"] for c in state["zero_day"]].count(top["repo"]) == 1, "listed once"
+
+
+def test_a_project_that_has_had_its_turn_ranks_below_one_that_has_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    projects = [
+        {"id": "p1", "name": "api", "repo_url": "https://github.com/acme/api"},
+        {"id": "p2", "name": "fresh", "repo_url": "https://github.com/acme/fresh"},
+    ]
+    runs = {"p1": {"sha": "d" * 40, "at": "2026-12-01T10:00:00+00:00", "kind": "zero_day"}}
+    state = _scout(tmp_path, projects=lambda: projects, hunted=runs.get).refresh()
+
+    names = [c["name"] for c in state["zero_day"] if c["in_lab"]]
+    assert names == ["fresh", "api"], "an untouched codebase beats one already gone over"
+    api = next(c for c in state["zero_day"] if c["name"] == "api")
+    assert any("Last hunted at dddddddddddd on 2026-12-01" in r for r in api["reasons"])
+    assert any("if the code has moved" in r for r in api["reasons"])
+
+
+def test_it_does_not_suggest_what_has_been_hunted_already(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    done = {"CVE-2026-1111", "https://github.com/other/thing"}
+    state = _scout(tmp_path, already=lambda: done).refresh()
+
+    assert "CVE-2026-1111" not in [c["cve"] for c in state["one_day"]]
+    assert "https://github.com/other/thing" not in [c["repo"] for c in state["zero_day"]]
+
+
+def test_a_dismissed_candidate_stays_dismissed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    scout = _scout(tmp_path)
+    scout.refresh()
+    scout.dismiss("CVE-2026-2222")
+    assert "CVE-2026-2222" not in [c["cve"] for c in scout.read()["one_day"]]
+
+    after = scout.refresh()
+    assert "CVE-2026-2222" not in [c["cve"] for c in after["one_day"]], (
+        "the operator said no; a refresh must not bring it back"
+    )
+    assert "CVE-2026-1111" in [c["cve"] for c in after["one_day"]]
+
+
+def test_the_suggestions_are_readable_without_the_dashboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    scout = _scout(tmp_path)
+    scout.refresh()
+
+    page = (tmp_path / "research" / "targets" / "candidates.md").read_text(encoding="utf-8")
+    assert "# What to hunt next" in page
+    assert "CVE-2026-1111" in page and "github.com/acme/api" in page
+    assert "exploited catalogue" in page
+    assert git(tmp_path / "research", "status", "--porcelain").strip() == "", (
+        "the list is committed, so its history shows how the picture changed"
+    )
+
+
+def test_a_one_days_exploit_is_filed_beside_the_public_ones(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    knowledge = CveKnowledge(store)
+    # The lab gathered what was public before the hunt.
+    knowledge.gather(
+        "CVE-2026-0009",
+        {"description": "Path traversal.", "references": []},
+        reader=lambda _url: "",
+        finder=lambda _url: {
+            "items": [
+                {
+                    "full_name": "mistymntncop/CVE-2026-0009",
+                    "stargazers_count": 320,
+                    "description": "working exploit",
+                    "html_url": "https://github.com/mistymntncop/CVE-2026-0009",
+                    "pushed_at": "2026-02-01T00:00:00Z",
+                }
+            ]
+        },
+    )
+    jobs = _Jobs(tmp_path / "strix_runs")
+    harvester = Harvester(store, jobs, lab=None)  # type: ignore[arg-type]
+    _run(jobs.runs_dir, "1day-acme-7", [FINDING])
+    jobs.jobs["1day-acme-7"] = {
+        "request": {"lab": {"project_name": "acme", "advisory_id": "CVE-2026-0009"}}
+    }
+
+    harvester.on_scan_exit("1day-acme-7")
+
+    poc = tmp_path / "research" / "cves" / "CVE-2026-0009" / "poc"
+    assert (poc / "exploit.py").is_file(), "ours sits with the public ones, not only in the run"
+    compile((poc / "exploit.py").read_text(), "exploit.py", "exec")
+    readme = (poc / "README.md").read_text()
+    assert "python exploit.py <target-url>" in readme
+    assert "mistymntncop/CVE-2026-0009" in readme, "it says what ours should be measured against"
+    assert "the weaker exploit" in readme
+    assert git(tmp_path / "research", "status", "--porcelain").strip() == ""
+
+
+def test_a_zero_day_run_files_no_cve_exploit(tmp_path: Path) -> None:
+    jobs = _Jobs(tmp_path / "strix_runs")
+    harvester = Harvester(Store(tmp_path), jobs, lab=None)  # type: ignore[arg-type]
+    _run(jobs.runs_dir, "0day-acme-1", [FINDING])
+    jobs.jobs["0day-acme-1"] = {"request": {"lab": {"project_name": "acme"}}}
+
+    harvester.on_scan_exit("0day-acme-1")
+
+    assert not (tmp_path / "research" / "cves").exists(), "there is no advisory to compare with"
+
+
+def test_how_often_it_rebuilds_can_be_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRIX_WEB_SCOUT_HOURS", "3")
+    assert _scout(tmp_path).interval == 3 * 3600
+    monkeypatch.setenv("STRIX_WEB_SCOUT_HOURS", "nonsense")
+    assert _scout(tmp_path).interval == 12 * 3600, "a bad value falls back, it does not crash"

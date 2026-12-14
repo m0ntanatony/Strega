@@ -1440,6 +1440,17 @@ def _campaign_setup(
     return Campaigns(tmp_path, cast("Any", lab), cast("Any", jobs)), lab, jobs
 
 
+def _launched(campaigns: Campaigns, campaign_id: str, count: int = 1) -> dict[str, Any] | None:
+    """Wait until the campaign itself knows about its runs, not just the lab.
+
+    The stub lab records a launch first; the campaign writes it to disk a moment
+    later. Acting on the campaign before that is a race in the test, not a bug
+    in the product -- stop() and resume() both read the record.
+    """
+    record = campaigns.get(campaign_id)
+    return record if record and len(record.get("runs") or []) >= count else None
+
+
 def _stopped(campaigns: Campaigns, campaign_id: str) -> dict[str, Any] | None:
     record = campaigns.get(campaign_id)
     return record if record and record["state"] == "stopped" else None
@@ -1517,7 +1528,7 @@ def test_stopping_a_campaign_stops_the_runs_it_has_in_flight(
 ) -> None:
     campaigns, lab, jobs = _campaign_setup(tmp_path, monkeypatch)
     campaign = campaigns.start("p1", {"parallel": 1})
-    _wait(lambda: len(lab.launched) == 1)
+    _wait(lambda: _launched(campaigns, campaign["id"]))
 
     campaigns.stop(campaign["id"])
     assert jobs.stopped == ["run-0"]
@@ -1531,7 +1542,7 @@ def test_a_campaign_that_outlived_the_server_is_picked_up_again(
 ) -> None:
     campaigns, lab, jobs = _campaign_setup(tmp_path, monkeypatch)
     campaign = campaigns.start("p1", {"parallel": 1})
-    _wait(lambda: len(lab.launched) == 1)
+    _wait(lambda: _launched(campaigns, campaign["id"]))
     # As if the server stopped here: the record says working, no thread is left.
     campaigns._threads.clear()  # that is what a restart looks like
     jobs.active.clear()
