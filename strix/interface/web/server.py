@@ -70,6 +70,7 @@ from strix.interface.web.lab_watch import Watcher
 from strix.interface.web.research import Store
 from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_harvest import Harvester
+from strix.interface.web.research_pocs import CHAINS, CLASSES, Pocs
 from strix.interface.web.research_scout import Scout
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.transcripts import TranscriptCache
@@ -709,7 +710,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                           "/api/cve/hunt", "/api/cve/hunts"}:  # fmt: skip
                 self._cve_get(path, query)
             elif path in {"/api/research/targets", "/api/research/files", "/api/research/file",
-                          "/api/research/log"}:  # fmt: skip
+                          "/api/research/log", "/api/research/pocs"}:  # fmt: skip
                 self._research_get(path, query)
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
@@ -1105,6 +1106,21 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 )
             elif path == "/api/research/log":
                 self._send_json(HTTPStatus.OK, {"commits": state.research.log()})
+            elif path == "/api/research/pocs":
+                register = Pocs(state.research)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "entries": register.find(
+                            kind=(query.get("kind") or [""])[0],
+                            bug_class=(query.get("class") or [""])[0],
+                            status=(query.get("status") or [""])[0],
+                            target=(query.get("target") or [""])[0],
+                        ),
+                        "summary": register.summary(),
+                        "classes": sorted(set(CLASSES) | {c for _, _, c in CHAINS}),
+                    },
+                )
             else:
                 try:
                     text = state.research.read(first)

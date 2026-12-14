@@ -13,6 +13,7 @@ from strix.interface.web.lab_projects import git
 from strix.interface.web.research import Store, slug
 from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_harvest import Harvester
+from strix.interface.web.research_pocs import Pocs, classify
 from strix.interface.web.research_scout import Scout
 
 
@@ -84,7 +85,8 @@ def test_a_finding_becomes_a_folder_that_works_somewhere_else(tmp_path: Path) ->
     folders = list((tmp_path / "research" / "projects" / "widget" / "findings").iterdir())
     assert len(folders) == 1
     folder = folders[0]
-    assert folder.name.startswith("20") and "zip-slip-in-the-project-importer" in folder.name
+    assert folder.name.startswith("HHV-"), "a bug with no CVE is named by us, not by its date"
+    assert "zip-slip-in-the-project-importer" in folder.name
     files = {p.name for p in folder.iterdir()}
     assert files == {"README.md", "meta.json", "exploit.py", "requirements.txt", "evidence.md"}
 
@@ -101,6 +103,7 @@ def test_a_finding_becomes_a_folder_that_works_somewhere_else(tmp_path: Path) ->
     assert "requests>=2.32,<3" in (folder / "requirements.txt").read_text(), "pinned, not implied"
 
     meta = json.loads((folder / "meta.json").read_text())
+    assert meta["id"] == folder.name.split("-zip-slip")[0], "the identifier is in the metadata too"
     assert meta["severity"] == "high" and meta["cvss"] == 8.1
     assert meta["run"] == "0day-widget-1" and meta["verification"] is None
     assert "overwrite application files" in (folder / "evidence.md").read_text() or True
@@ -570,3 +573,116 @@ def test_how_often_it_rebuilds_can_be_set(tmp_path: Path, monkeypatch: pytest.Mo
     assert _scout(tmp_path).interval == 3 * 3600
     monkeypatch.setenv("STRIX_WEB_SCOUT_HOURS", "nonsense")
     assert _scout(tmp_path).interval == 12 * 3600, "a bad value falls back, it does not crash"
+
+
+# -- the register of exploits -----------------------------------------------------
+
+
+def test_our_own_bugs_get_a_name_and_published_ones_keep_theirs(tmp_path: Path) -> None:
+    jobs = _Jobs(tmp_path / "strix_runs")
+    harvester = Harvester(Store(tmp_path), jobs, lab=None)  # type: ignore[arg-type]
+    _run(jobs.runs_dir, "0day-acme-1", [FINDING])
+    jobs.jobs["0day-acme-1"] = {"request": {"lab": {"project_name": "acme"}}}
+    _run(jobs.runs_dir, "1day-acme-2", [FINDING])
+    jobs.jobs["1day-acme-2"] = {
+        "request": {"lab": {"project_name": "acme", "advisory_id": "CVE-2026-0009"}}
+    }
+
+    harvester.on_scan_exit("0day-acme-1")
+    harvester.on_scan_exit("1day-acme-2")
+
+    register = Pocs(Store(tmp_path))
+    ours = register.find(kind="zero_day")
+    theirs = register.find(kind="one_day")
+    assert [e["id"] for e in ours] == ["HHV-2026-0001"]
+    assert [e["id"] for e in theirs] == ["CVE-2026-0009"], "a CVE is already a name"
+    assert ours[0]["status"] == "unverified", "nobody but its author has seen it run"
+    assert register.summary() == {
+        "total": 2, "zero_day": 1, "one_day": 1, "reproduced": 0,
+        "by_class": {"pt2rce": 2},
+    }  # fmt: skip
+
+
+def test_identifiers_do_not_collide(tmp_path: Path) -> None:
+    register = Pocs(Store(tmp_path))
+    first = register.allocate()
+    register.record(identifier=first, kind="zero_day", path="p/1", title="one")
+    second = register.allocate()
+    register.record(identifier=second, kind="zero_day", path="p/2", title="two")
+
+    assert [first, second] == ["HHV-2026-0001", "HHV-2026-0002"]
+    assert len({e["id"] for e in register.all()}) == 2
+    assert register.allocate(year=2027) == "HHV-2027-0001", "the count is per year"
+
+
+def test_an_exploit_is_tagged_by_what_the_bug_is() -> None:
+    assert classify("SQL injection in the search parameter") == ["sqli"]
+    assert classify("SSRF to RCE through the gopher handler") == ["ssrf2rce"], (
+        "the chain is the label, not its first step"
+    )
+    assert "deserialization" in classify("Unsafe pickle.loads of a cookie")
+    assert classify("Zip-slip writes outside the extraction root") == ["traversal"], (
+        "a write with nothing executed is a traversal, not a chain"
+    )
+    assert classify("Zip-slip to remote code execution") == ["pt2rce"]
+    assert classify("The copy is a bit slow") == []
+
+
+def test_the_register_says_which_exploits_somebody_else_has_run(tmp_path: Path) -> None:
+    jobs = _Jobs(tmp_path / "strix_runs")
+    store = Store(tmp_path)
+    harvester = Harvester(store, jobs, lab=None)  # type: ignore[arg-type]
+    _run(jobs.runs_dir, "0day-acme-1", [FINDING])
+    jobs.jobs["0day-acme-1"] = {"request": {"lab": {"project_name": "acme"}}}
+    harvester.on_scan_exit("0day-acme-1")
+
+    check = _run(jobs.runs_dir, "verify-acme-1", [])
+    (check / "report.md").write_text(
+        "Ran the exploit against a clean instance: it reproduced, twice.", encoding="utf-8"
+    )
+    jobs.jobs["verify-acme-1"] = {
+        "request": {"lab": {"phase": "verify", "verify_of": "0day-acme-1"}}
+    }
+    harvester.on_scan_exit("verify-acme-1")
+
+    register = Pocs(store)
+    assert register.find(status="reproduced")[0]["id"] == "HHV-2026-0001"
+    assert register.summary()["reproduced"] == 1
+    page = store.read("pocs/README.md")
+    assert "HHV-2026-0001" in page and "reproduced" in page
+
+
+def test_a_failed_check_is_not_recorded_as_unchecked(tmp_path: Path) -> None:
+    jobs = _Jobs(tmp_path / "strix_runs")
+    store = Store(tmp_path)
+    harvester = Harvester(store, jobs, lab=None)  # type: ignore[arg-type]
+    _run(jobs.runs_dir, "0day-acme-1", [FINDING])
+    jobs.jobs["0day-acme-1"] = {"request": {"lab": {"project_name": "acme"}}}
+    harvester.on_scan_exit("0day-acme-1")
+
+    check = _run(jobs.runs_dir, "verify-acme-1", [])
+    (check / "report.md").write_text(
+        "The exploit did not reproduce against a clean instance.", encoding="utf-8"
+    )
+    jobs.jobs["verify-acme-1"] = {
+        "request": {"lab": {"phase": "verify", "verify_of": "0day-acme-1"}}
+    }
+    harvester.on_scan_exit("verify-acme-1")
+
+    register = Pocs(store)
+    assert register.find(status="failed"), "a failed check must not read as 'nobody looked'"
+    assert register.summary()["reproduced"] == 0
+
+
+def test_the_register_answers_what_do_we_have_for_this_class(tmp_path: Path) -> None:
+    register = Pocs(Store(tmp_path))
+    register.record(identifier="HHV-2026-0001", kind="zero_day", path="p/1", title="a",
+                    classes=["ssrf"], target="widget", status="reproduced")  # fmt: skip
+    register.record(identifier="CVE-2026-0009", kind="one_day", path="p/2", title="b",
+                    classes=["sqli"], target="acme")  # fmt: skip
+
+    assert [e["id"] for e in register.find(bug_class="ssrf")] == ["HHV-2026-0001"]
+    assert [e["id"] for e in register.find(target="acme")] == ["CVE-2026-0009"]
+    assert [e["id"] for e in register.find(status="reproduced")] == ["HHV-2026-0001"]
+    assert register.get("CVE-2026-0009")["kind"] == "one_day"  # type: ignore[index]
+    assert git(tmp_path / "research", "status", "--porcelain").strip() == ""

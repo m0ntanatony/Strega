@@ -215,16 +215,23 @@ class Store:
         finding: dict[str, Any],
         run: str,
         context: dict[str, Any] | None = None,
+        identifier: str = "",
     ) -> str:
-        """Write one finding as a folder that works on its own. Returns its path."""
+        """Write one finding as a folder that works on its own. Returns its path.
+
+        ``identifier`` is our own name for a bug that has no CVE. It leads the
+        folder name because that is where somebody looking for it will read
+        it, and a title is not a name: titles get rewritten, references do not.
+        """
         context = context or {}
         title = str(finding.get("title") or "untitled finding")
-        folder = f"projects/{slug(project, 40)}/findings/{datetime.now(UTC):%Y-%m-%d}-{slug(title)}"
+        stamp = f"{identifier}-" if identifier else f"{datetime.now(UTC):%Y-%m-%d}-"
+        folder = f"projects/{slug(project, 40)}/findings/{stamp}{slug(title)}"
         script, extension = _exploit_of(finding)
         files = {
-            f"{folder}/README.md": _finding_readme(finding, run, context, extension),
+            f"{folder}/README.md": _finding_readme(finding, run, context, extension, identifier),
             f"{folder}/meta.json": json.dumps(
-                _finding_meta(finding, run, context), indent=1, sort_keys=True
+                _finding_meta(finding, run, context, identifier), indent=1, sort_keys=True
             ),
         }
         if script:
@@ -323,8 +330,11 @@ def _requirements(script: str) -> str:
     return "# Pinned so this folder runs the same way next year.\n" + "\n".join(pins) + "\n"
 
 
-def _finding_meta(finding: dict[str, Any], run: str, context: dict[str, Any]) -> dict[str, Any]:
+def _finding_meta(
+    finding: dict[str, Any], run: str, context: dict[str, Any], identifier: str = ""
+) -> dict[str, Any]:
     return {
+        "id": identifier,
         "title": str(finding.get("title") or ""),
         "severity": str(finding.get("severity") or ""),
         "cvss": finding.get("cvss_score") or finding.get("cvss"),
@@ -342,11 +352,15 @@ def _finding_meta(finding: dict[str, Any], run: str, context: dict[str, Any]) ->
 
 
 def _finding_readme(
-    finding: dict[str, Any], run: str, context: dict[str, Any], extension: str
+    finding: dict[str, Any],
+    run: str,
+    context: dict[str, Any],
+    extension: str,
+    identifier: str = "",
 ) -> str:
     title = str(finding.get("title") or "Untitled finding")
     severity = str(finding.get("severity") or "unknown")
-    lines = [f"# {title}", "", f"**Severity:** {severity}"]
+    lines = [f"# {identifier + ': ' if identifier else ''}{title}", "", f"**Severity:** {severity}"]
     if context.get("project_name"):
         lines.append(f"**Project:** {context['project_name']} ({context.get('repo_url') or ''})")
     if context.get("ref") or context.get("sha"):

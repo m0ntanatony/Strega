@@ -1917,3 +1917,32 @@ export async function fetchResearchFile(path: string): Promise<{ path: string; t
 export async function fetchResearchLog(): Promise<{ commits: ResearchCommit[] }> {
   return (await getJson("/api/research/log")) as { commits: ResearchCommit[] };
 }
+
+export type PocEntry = {
+  id: string;
+  kind: "one_day" | "zero_day";
+  path: string;
+  title: string;
+  target: string;
+  severity: string;
+  cvss?: number | null;
+  classes: string[];
+  status: "unverified" | "reproduced" | "failed";
+  status_detail?: string;
+  run: string;
+  advisory: string;
+  recorded_at: string;
+};
+
+export type PocRegister = {
+  entries: PocEntry[];
+  summary: { total: number; zero_day: number; one_day: number; reproduced: number; by_class: Record<string, number> };
+  classes: string[];
+};
+
+export async function fetchPocs(filters: { kind?: string; class?: string; status?: string } = {}): Promise<PocRegister> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
+  const suffix = query.toString();
+  return (await getJson(`/api/research/pocs${suffix ? `?${suffix}` : ""}`)) as PocRegister;
+}

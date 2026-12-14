@@ -1,0 +1,311 @@
+"""The lab's exploits, in one place, under names we can refer to.
+
+A finding folder is good for the person holding it and useless for the
+question people actually ask six months later: *do we have a working exploit
+for this class of bug, on this kind of target, that somebody other than its
+author has seen run?* The folders were scattered across projects and CVE
+directories with no shared index and no identifiers.
+
+So: one register, kept in the research repository as JSON and as a readable
+page, with an entry per exploit.
+
+- **Our own discoveries get an internal identifier** -- ``HHV-2026-0001`` --
+  allocated once, carried by the finding folder, the register and anything
+  that cites it. A bug with no CVE still needs a name, or it gets referred to
+  by its title and the title changes.
+- **Reproductions of published vulnerabilities keep the CVE id**, because
+  that is already the name everyone uses. What they gain is a status: we have
+  reproduced it, or we have not. That distinction is the whole value of
+  having done the work.
+- **Everything is tagged by bug class** -- rce, sqli, ssrf, lfi, pt2rce and
+  the rest -- so the register answers "what do we have for SSRF" without
+  anybody having opened a folder.
+
+Status is not self-assessed. It moves to ``reproduced`` when a separate
+verification run has seen the exploit work, which is the same evidence the
+finding folder carries.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from strix.interface.web.research import Store
+
+logger = logging.getLogger(__name__)
+
+#: Where the register lives inside the research repository.
+INDEX = "pocs/index.json"
+PAGE = "pocs/README.md"
+
+#: Our own identifiers. The year is the year of discovery, the counter runs
+#: from one and never restarts within a year.
+PREFIX = "HHV"
+_ID = re.compile(rf"^{PREFIX}-(\d{{4}})-(\d{{4,}})$")
+
+#: What a working exploit has been shown to do.
+UNVERIFIED = "unverified"
+REPRODUCED = "reproduced"
+FAILED = "failed"
+
+#: Bug classes worth separating, with the words that give each one away.
+#: Deliberately server-side and high-impact: that is the work this lab is for.
+CLASSES: dict[str, tuple[str, ...]] = {
+    "rce": (
+        "remote code execution",
+        "command injection",
+        "command execution",
+        "code execution",
+        "arbitrary code",
+        "runs code",
+        "rce",
+        "webshell",
+    ),
+    "ssrf": ("ssrf", "server-side request forgery", "request forgery"),
+    "sqli": ("sql injection", "sqli", "sqlmap", "union select", "blind sql"),
+    "lfi": ("local file inclusion", "lfi", "arbitrary file read", "include"),
+    "traversal": (
+        "path traversal",
+        "directory traversal",
+        "zip slip",
+        "zip-slip",
+        "arbitrary file write",
+        "writes outside",
+    ),
+    "deserialization": ("deserializ", "pickle", "unmarshal", "objectinputstream", "yaml.load"),
+    "xxe": ("xxe", "xml external entity"),
+    "ssti": ("ssti", "template injection"),
+    "auth": ("authentication bypass", "auth bypass", "privilege escalation", "idor"),
+    "upload": ("file upload", "unrestricted upload"),
+}
+
+#: A chain is its two ends. The one on the left plus evidence of execution is
+#: what the chain names mean, which is also how the write-ups name them: a
+#: zip-slip that lands a file somewhere executed is a pt2rce, and it is not
+#: worth a separate keyword list that would disagree with this one.
+CHAINS: tuple[tuple[str, str, str], ...] = (
+    ("ssrf", "rce", "ssrf2rce"),
+    ("lfi", "rce", "lfi2rce"),
+    ("traversal", "rce", "pt2rce"),
+)
+
+_lock = threading.RLock()
+
+
+def classify(*texts: str) -> list[str]:
+    """Bug classes a finding's own words point at.
+
+    A guess from text, and labelled as such wherever it is shown. It is still
+    better than nothing: the alternative is an unsearchable register, and the
+    agent that wrote the finding already said what the bug is.
+    """
+    blob = " ".join(t for t in texts if t).lower()
+    found = [name for name, words in CLASSES.items() if any(w in blob for w in words)]
+    for left, right, chain in CHAINS:
+        if left in found and right in found:
+            found = [name for name in found if name not in (left, right)]
+            found.append(chain)
+    return sorted(found)
+
+
+class Pocs:
+    """The register. Reads and writes through the research repository."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+
+    # -- reading -------------------------------------------------------------------
+
+    def all(self) -> list[dict[str, Any]]:
+        try:
+            data = json.loads(self.store.read(INDEX) or "{}")
+        except ValueError:
+            return []
+        entries = data.get("entries") if isinstance(data, dict) else None
+        return [e for e in entries or [] if isinstance(e, dict)]
+
+    def find(
+        self, *, kind: str = "", bug_class: str = "", status: str = "", target: str = ""
+    ) -> list[dict[str, Any]]:
+        """The register, filtered the way somebody looking for an exploit asks."""
+        found = []
+        for entry in self.all():
+            if kind and entry.get("kind") != kind:
+                continue
+            if bug_class and bug_class not in (entry.get("classes") or []):
+                continue
+            if status and entry.get("status") != status:
+                continue
+            if target and target.lower() not in str(entry.get("target") or "").lower():
+                continue
+            found.append(entry)
+        return found
+
+    def get(self, identifier: str) -> dict[str, Any] | None:
+        for entry in self.all():
+            if entry.get("id") == identifier:
+                return entry
+        return None
+
+    def summary(self) -> dict[str, Any]:
+        entries = self.all()
+        by_class: dict[str, int] = {}
+        for entry in entries:
+            for name in entry.get("classes") or []:
+                by_class[name] = by_class.get(name, 0) + 1
+        return {
+            "total": len(entries),
+            "zero_day": sum(1 for e in entries if e.get("kind") == "zero_day"),
+            "one_day": sum(1 for e in entries if e.get("kind") == "one_day"),
+            "reproduced": sum(1 for e in entries if e.get("status") == REPRODUCED),
+            "by_class": dict(sorted(by_class.items(), key=lambda kv: -kv[1])),
+        }
+
+    # -- writing -------------------------------------------------------------------
+
+    def allocate(self, year: int | None = None) -> str:
+        """The next internal identifier.
+
+        Derived from the register rather than from a counter file: a counter
+        that drifts from the entries hands out an id somebody already has, and
+        the register is the thing that must not collide.
+        """
+        year = year or datetime.now(UTC).year
+        with _lock:
+            highest = 0
+            for entry in self.all():
+                match = _ID.match(str(entry.get("id") or ""))
+                if match and int(match.group(1)) == year:
+                    highest = max(highest, int(match.group(2)))
+            return f"{PREFIX}-{year}-{highest + 1:04d}"
+
+    def record(
+        self,
+        *,
+        identifier: str,
+        kind: str,
+        path: str,
+        title: str,
+        target: str = "",
+        severity: str = "",
+        cvss: Any = None,
+        classes: list[str] | None = None,
+        status: str = UNVERIFIED,
+        run: str = "",
+        advisory: str = "",
+    ) -> dict[str, Any]:
+        """Add an exploit to the register, or update what we know about it."""
+        entry = {
+            "id": identifier,
+            "kind": kind,
+            "path": path,
+            "title": title[:300],
+            "target": target,
+            "severity": severity,
+            "cvss": cvss,
+            "classes": classes or [],
+            "status": status,
+            "run": run,
+            "advisory": advisory,
+            "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        with _lock:
+            entries = [e for e in self.all() if e.get("id") != identifier]
+            entries.append(entry)
+            entries.sort(key=lambda e: str(e.get("id")))
+            self._write(entries, message=f"PoC register: {identifier} ({title[:80]})")
+        return entry
+
+    def set_status(self, identifier: str, status: str, *, detail: str = "") -> bool:
+        """Record what an independent check made of this exploit."""
+        with _lock:
+            entries = self.all()
+            for entry in entries:
+                if entry.get("id") == identifier:
+                    entry["status"] = status
+                    if detail:
+                        entry["status_detail"] = detail[:500]
+                    self._write(entries, message=f"PoC register: {identifier} is {status}")
+                    return True
+        return False
+
+    def status_for_path(self, path: str, status: str, *, detail: str = "") -> int:
+        """Move every exploit filed under a folder -- the verifier works by folder."""
+        changed = 0
+        with _lock:
+            entries = self.all()
+            for entry in entries:
+                if entry.get("path") == path:
+                    entry["status"] = status
+                    if detail:
+                        entry["status_detail"] = detail[:500]
+                    changed += 1
+            if changed:
+                self._write(entries, message=f"PoC register: {path} is {status}")
+        return changed
+
+    def _write(self, entries: list[dict[str, Any]], *, message: str) -> None:
+        self.store.write_all(
+            {
+                INDEX: json.dumps({"entries": entries}, indent=1, sort_keys=True),
+                PAGE: markdown(entries),
+            },
+            message=message,
+        )
+
+
+def markdown(entries: list[dict[str, Any]]) -> str:
+    """The register as a page, because JSON is not a thing people read."""
+    lines = [
+        "# Exploits this lab holds",
+        "",
+        "_Written by the lab. `HHV-` identifiers are our own, for bugs with no CVE._",
+        "",
+        "| Id | Class | Target | Severity | Checked | Exploit |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for entry in sorted(entries, key=lambda e: str(e.get("id"))):
+        classes = ", ".join(entry.get("classes") or []) or "-"
+        checked = {
+            REPRODUCED: "reproduced",
+            FAILED: "did not reproduce",
+        }.get(str(entry.get("status")), "not checked")
+        lines.append(
+            f"| `{entry.get('id')}` | {classes} | {entry.get('target') or '-'} "
+            f"| {entry.get('severity') or '-'} | {checked} | [{entry.get('path')}]"
+            f"(../{entry.get('path')}) |"
+        )
+    if not entries:
+        lines.append("| _nothing yet_ | | | | | |")
+    lines += ["", "## What the statuses mean", ""]
+    lines += [
+        "- **reproduced** — a separate run, with no knowledge of the first, ran this "
+        "exploit and saw it work. This is the only status worth trusting.",
+        "- **did not reproduce** — that run could not make it work. Either the exploit "
+        "is wrong or its conditions are not written down. Both are worth knowing.",
+        "- **not checked** — nobody but its author has seen it run.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+__all__ = [
+    "CHAINS",
+    "CLASSES",
+    "FAILED",
+    "INDEX",
+    "PAGE",
+    "PREFIX",
+    "REPRODUCED",
+    "UNVERIFIED",
+    "Pocs",
+    "classify",
+    "markdown",
+]

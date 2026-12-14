@@ -19,10 +19,11 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web import lab_memory
+from strix.interface.web import lab_memory, research_pocs
 from strix.interface.web.lab_projects import LabError
 from strix.interface.web.research import Store
 from strix.interface.web.research_cve import CveKnowledge
+from strix.interface.web.research_pocs import Pocs, classify
 from strix.interface.web.research_sources import CVE_ID
 
 
@@ -97,13 +98,58 @@ class Harvester:
             "advisory": lab.get("advisory_id") or request.get("advisory_id") or "",
         }
         project = str(context["project_name"] or "scans")
-        folders = [
-            self.store.save_finding(project=project, finding=finding, run=name, context=context)
-            for finding in findings
-        ]
+        advisory = str(context["advisory"] or "").strip().upper()
+        pocs = Pocs(self.store)
+        folders = []
+        for finding in findings:
+            # A bug with a CVE already has a name everybody uses. One without
+            # needs ours, allocated now and carried by everything that cites it.
+            identifier = advisory if CVE_ID.match(advisory) else pocs.allocate()
+            folder = self.store.save_finding(
+                project=project,
+                finding=finding,
+                run=name,
+                context=context,
+                identifier="" if CVE_ID.match(advisory) else identifier,
+            )
+            folders.append(folder)
+            self._register(pocs, identifier, folder, finding, context, run=name)
         logger.info("research: filed %d finding(s) from %s", len(folders), name)
         self._remember_folders(name, folders)
-        self._file_our_poc(str(context["advisory"]), findings, run=name)
+        self._file_our_poc(advisory, findings, run=name)
+
+    def _register(
+        self,
+        pocs: Pocs,
+        identifier: str,
+        folder: str,
+        finding: dict[str, Any],
+        context: dict[str, Any],
+        *,
+        run: str,
+    ) -> None:
+        """Put the exploit in the register, so it can be found by class later."""
+        advisory = str(context.get("advisory") or "").strip().upper()
+        try:
+            pocs.record(
+                identifier=identifier,
+                kind="one_day" if CVE_ID.match(advisory) else "zero_day",
+                path=folder,
+                title=str(finding.get("title") or ""),
+                target=str(context.get("project_name") or ""),
+                severity=str(finding.get("severity") or ""),
+                cvss=finding.get("cvss_score") or finding.get("cvss"),
+                classes=classify(
+                    str(finding.get("title") or ""),
+                    str(finding.get("description") or ""),
+                    str(finding.get("impact") or ""),
+                    str(finding.get("technical_analysis") or ""),
+                ),
+                run=run,
+                advisory=advisory,
+            )
+        except (LabError, OSError):
+            logger.info("research: could not register %s", identifier, exc_info=True)
 
     def _file_our_poc(self, advisory: str, findings: list[dict[str, Any]], *, run: str) -> None:
         """A 1-day's exploit belongs beside the public ones it was measured against."""
@@ -136,8 +182,18 @@ class Harvester:
             return
         text = _report_text(run_dir, findings)
         verdict = _verdict(text)
+        pocs = Pocs(self.store)
+        # Keyed off the constants, not off the wording: a verdict string that
+        # drifts from the map would file a failed check as "never checked".
+        status = {
+            REPRODUCED: research_pocs.REPRODUCED,
+            NOT_REPRODUCED: research_pocs.FAILED,
+        }.get(verdict, research_pocs.UNVERIFIED)
         for folder in folders:
             self.store.mark_verified(folder, verdict=verdict, detail=text, run=name)
+            # An exploit nobody but its author has seen run is worth less than
+            # one that has been reproduced, and the register should say which.
+            pocs.status_for_path(folder, status, detail=text[:400])
         logger.info("research: %s checked %d folder(s): %s", name, len(folders), verdict)
 
     def _remember_folders(self, run: str, folders: list[str]) -> None:

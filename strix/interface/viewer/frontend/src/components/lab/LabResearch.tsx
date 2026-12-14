@@ -7,6 +7,7 @@ import {
   FlaskConical,
   GitCommit,
   Loader2,
+  ShieldCheck,
   RefreshCw,
   Target,
   Trash2,
@@ -14,12 +15,15 @@ import {
 } from "lucide-react";
 import {
   dismissTarget,
+  fetchPocs,
   fetchResearchFile,
   fetchResearchFiles,
   fetchResearchLog,
   fetchResearchTargets,
   huntTarget,
   refreshResearchTargets,
+  type PocEntry,
+  type PocRegister,
   type ResearchCommit,
   type ResearchFile,
   type ResearchTargets,
@@ -161,6 +165,8 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
         </section>
       )}
 
+      <PocRegisterPanel />
+
       <Repository />
     </div>
   );
@@ -289,6 +295,123 @@ function Chip({
   };
   // Only a one-word chip is capitalised: "Exploited In The Wild" reads badly.
   return <span className={cn("rounded-full border px-2 py-0.5 text-[11px]", caps && "capitalize", tones[tone])}>{children}</span>;
+}
+
+/** Every exploit the lab holds, under a name, tagged by what the bug is.
+ *
+ * The question this answers is "do we have a working exploit for this class
+ * of bug" -- which no amount of reading finding folders answers quickly. The
+ * status column is the one that matters: an exploit nobody but its author has
+ * seen run is a claim, not a tool.
+ */
+function PocRegisterPanel() {
+  const [register, setRegister] = useState<PocRegister | null>(null);
+  const [kind, setKind] = useState("");
+  const [bugClass, setBugClass] = useState("");
+  const [status, setStatus] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      try {
+        const data = await fetchPocs({ kind, class: bugClass, status });
+        if (live) setRegister(data);
+      } catch {
+        if (live) setRegister(null);
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [kind, bugClass, status]);
+
+  const summary = register?.summary;
+  const entries = register?.entries ?? [];
+
+  return (
+    <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="flex items-center gap-2 text-[15px] font-semibold text-white">
+            <ShieldCheck className="h-4 w-4 text-emerald-400" /> Exploits this lab holds
+          </h3>
+          <p className="mt-1 max-w-2xl text-[13px] text-[#888]">
+            Our own bugs get an <code className="text-[#aaa]">HHV-</code> identifier; reproductions keep their CVE.
+            {summary ? (
+              <span className="text-[#666]">
+                {" "}
+                {summary.total} in all — {summary.zero_day} ours, {summary.one_day} reproductions,{" "}
+                {summary.reproduced} confirmed by a second run.
+              </span>
+            ) : null}
+          </p>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-2">
+        {[
+          { value: kind, set: setKind, blank: "Any kind", options: [["zero_day", "Ours (0-day)"], ["one_day", "Reproductions (1-day)"]] },
+          { value: status, set: setStatus, blank: "Any status", options: [["reproduced", "Reproduced"], ["unverified", "Not checked"], ["failed", "Did not reproduce"]] },
+          { value: bugClass, set: setBugClass, blank: "Any class", options: (register?.classes ?? []).map((c) => [c, c] as [string, string]) },
+        ].map((filter, index) => (
+          <select
+            key={index}
+            value={filter.value}
+            onChange={(event) => filter.set(event.target.value)}
+            className="rounded-lg border border-white/[0.08] bg-[#0f0f0f] px-2.5 py-1.5 text-[12px] text-white outline-none focus:border-white/20"
+          >
+            <option value="">{filter.blank}</option>
+            {filter.options.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        ))}
+      </div>
+
+      {entries.length === 0 ? (
+        <p className="mt-4 text-[13px] text-[#666]">
+          {register ? "Nothing matches. Exploits land here as findings are filed." : "Loading…"}
+        </p>
+      ) : (
+        <div className="mt-4 space-y-2">
+          {entries.map((entry) => (
+            <PocRow key={entry.id} entry={entry} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PocRow({ entry }: { entry: PocEntry }) {
+  const checked =
+    entry.status === "reproduced"
+      ? { label: "reproduced", tone: "emerald" as const }
+      : entry.status === "failed"
+        ? { label: "did not reproduce", tone: "red" as const }
+        : { label: "not checked", tone: "grey" as const };
+  return (
+    <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <code className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[12px] text-emerald-300">{entry.id}</code>
+        <span className="text-[13px] text-white">{entry.title || "untitled"}</span>
+        <Chip tone={checked.tone}>{checked.label}</Chip>
+        {entry.classes.map((name) => (
+          <Chip key={name} tone="grey">
+            {name}
+          </Chip>
+        ))}
+        {entry.severity ? <Chip tone={entry.severity === "critical" ? "red" : "amber"} caps>{entry.severity}</Chip> : null}
+      </div>
+      <p className="mt-1.5 text-[12px] text-[#777]">
+        {entry.target ? <span>{entry.target} · </span> : null}
+        <span className="text-[#555]">{entry.path}</span>
+      </p>
+      {entry.status_detail ? <p className="mt-1 text-[12px] text-[#888]">{entry.status_detail}</p> : null}
+    </div>
+  );
 }
 
 /** The repository itself: what the lab has written down, and when. */
