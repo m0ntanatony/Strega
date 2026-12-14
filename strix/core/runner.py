@@ -388,10 +388,16 @@ async def run_strix_scan(
     coordinator.set_budget_policy(budget_policy)
     coordinator.root_finish_tool = root_finish_tool.name
 
+    from strix.tools.coverage.frontier import (
+        hydrate_frontier_from_disk,
+        seed,
+        surfaces_from_targets,
+    )
     from strix.tools.coverage.tools import hydrate_coverage_from_disk
     from strix.tools.notes.tools import hydrate_notes_from_disk
     from strix.tools.test_objects.tools import (
         hydrate_test_objects_from_disk,
+        provisioned_accounts,
         seed_provisioned_accounts,
     )
     from strix.tools.threat_model.tools import hydrate_threat_models_from_disk
@@ -403,6 +409,13 @@ async def run_strix_scan(
     seed_provisioned_accounts(str(scan_config.get("user_instructions") or ""))
     hydrate_coverage_from_disk(state_dir)
     hydrate_threat_models_from_disk(state_dir)
+    # The frontier is built from the scan's own targets and accounts, before any
+    # agent speaks, so what the scan owes is not a thing the scan decides.
+    hydrate_frontier_from_disk(state_dir)
+    seed(
+        surfaces_from_targets(scan_config.get("targets") or []),
+        actors=["anonymous", *provisioned_accounts()],
+    )
 
     root_id: str | None = None
     if is_resume:

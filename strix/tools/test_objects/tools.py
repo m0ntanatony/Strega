@@ -176,6 +176,21 @@ def seed_provisioned_accounts(instructions: str) -> int:
     return sum(register(name, "account", "provisioned") for name in names)
 
 
+def provisioned_accounts() -> list[str]:
+    """The accounts this scan was given, for seeding the coverage frontier.
+
+    An account the operator provisioned is an identity the scan is expected to
+    test from. Naming them as actors is what makes "we never logged in" a
+    visible row rather than an omission.
+    """
+    with _lock:
+        return sorted(
+            identifier
+            for identifier, entry in _objects.items()
+            if entry.get("kind") == "account" and entry.get("source") == "provisioned"
+        )
+
+
 def matching_test_objects(text: str) -> list[dict[str, str]]:
     """Registered identifiers that appear in ``text`` as whole tokens."""
     with _lock:

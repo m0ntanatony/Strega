@@ -94,14 +94,37 @@ def _open_work(agent_graph: dict[str, Any]) -> dict[str, Any]:
     publish unexamined ground as if it were clean.
     """
     from strix.report.coverage import agents_from_graph, skill_coverage_gaps
+    from strix.tools.coverage import frontier
     from strix.tools.coverage.tools import get_coverage_entries
 
     entries = get_coverage_entries()
     unresolved = [e for e in entries if e.get("outcome") == "needs_follow_up"]
     gaps = skill_coverage_gaps(entries, agents_from_graph(agent_graph))
-    if not unresolved and not gaps:
+    # The frontier is the part the agent does not author: cells seeded from the
+    # scan's own targets and accounts. A scan that tested nothing as a given
+    # identity has those cells sitting untested however tidy its ledger is.
+    # Only seeded cells count here -- a cell that exists because an agent
+    # recorded unpredicted ground is that agent's own row, and the ledger
+    # rules above already speak for it.
+    owed = frontier.open_cells(origin=frontier.SEEDED)
+    if not unresolved and not gaps and not owed:
         return {}
     open_work: dict[str, Any] = {}
+    if owed:
+        open_work["untested_cells"] = [
+            {
+                "cell_id": c.get("cell_id", ""),
+                "surface": c.get("surface", ""),
+                "risk_area": c.get("risk_area", ""),
+                "actor": c.get("actor", ""),
+                "state": c.get("state", ""),
+            }
+            for c in owed[:40]
+        ]
+        open_work["untested_total"] = len(owed)
+        never_touched = frontier.untested_actors()
+        if never_touched:
+            open_work["actors_never_tested"] = never_touched
     if unresolved:
         open_work["unresolved_surfaces"] = [
             {
@@ -120,6 +143,8 @@ def _open_work(agent_graph: dict[str, Any]) -> dict[str, Any]:
 
 def _refuse_open_work(open_work: dict[str, Any]) -> dict[str, Any]:
     counts = []
+    if open_work.get("untested_cells"):
+        counts.append(f"{open_work.get('untested_total', 0)} frontier cell(s) still untested")
     if open_work.get("unresolved_surfaces"):
         counts.append(f"{len(open_work['unresolved_surfaces'])} surface(s) left needs_follow_up")
     if open_work.get("unexamined_risk_classes"):
@@ -140,7 +165,14 @@ def _refuse_open_work(open_work: dict[str, Any]) -> dict[str, Any]:
             "outcome with update_coverage and say why in its evidence.\n"
             "  (c) If every remaining item is blocked and you have said so in its row, call "
             "finish_scan again with unresolved_justification set to the reason. The report "
-            "will carry these as areas needing further review."
+            "will carry these as areas needing further review.\n\n"
+            "Untested frontier cells are different, and unresolved_justification does NOT "
+            "clear them. Each one is a (surface, risk area, actor) the scan was set up to "
+            "cover: test it and record_coverage with that actor, or waive_coverage_cell "
+            "with a reason, which is published. One paragraph cannot stand in for forty "
+            "decisions. If whole actors appear under actors_never_tested, nothing was "
+            "tested while holding those credentials at all -- that is usually the largest "
+            "part of the attack surface, not a detail."
         ),
         **open_work,
     }
@@ -423,11 +455,20 @@ async def finish_scan(
         )
 
     graph = await coordinator.snapshot() if coordinator is not None else {}
-    if not str(unresolved_justification or "").strip():
-        open_work = await asyncio.to_thread(_open_work, graph)
-        if open_work:
-            logger.info("finish_scan refused: open work on record (%s)", sorted(open_work))
-            return json.dumps(_refuse_open_work(open_work), ensure_ascii=False, default=str)
+    open_work = await asyncio.to_thread(_open_work, graph)
+    justified = bool(str(unresolved_justification or "").strip())
+    # A justification can speak for the agent's own ledger: those rows are its
+    # account of its own work, and a blocked item is a judgement. It cannot
+    # speak for the frontier. Those cells were seeded from the scan's targets
+    # and accounts, each is one concrete (surface, risk area, actor), and
+    # waiving one is a decision with a reason attached. Letting a paragraph
+    # clear forty of them is how a scan ends up reporting ground it never
+    # reached as clean.
+    if open_work and (open_work.get("untested_cells") or not justified):
+        if justified:
+            open_work = {k: v for k, v in open_work.items() if k.startswith(("untested", "actors"))}
+        logger.info("finish_scan refused: open work on record (%s)", sorted(open_work))
+        return json.dumps(_refuse_open_work(open_work), ensure_ascii=False, default=str)
 
     result = await asyncio.to_thread(
         _do_finish,

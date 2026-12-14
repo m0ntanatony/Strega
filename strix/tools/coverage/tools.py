@@ -27,6 +27,8 @@ from typing import Any
 
 from agents import RunContextWrapper, function_tool
 
+from strix.tools.coverage import frontier
+
 
 logger = logging.getLogger(__name__)
 
@@ -168,8 +170,10 @@ def _validate(
     return normalized, errors
 
 
-def _duplicate_of_locked(surface: str, risk_area: str) -> tuple[str, dict[str, Any]] | None:
-    """Find an existing row for this exact surface and risk area.
+def _duplicate_of_locked(
+    surface: str, risk_area: str, actor: str = frontier.ANONYMOUS
+) -> tuple[str, dict[str, Any]] | None:
+    """Find an existing row for this exact surface, risk area and actor.
 
     Callers must already hold ``_coverage_lock``. The uniqueness check and the
     insertion that depends on it have to be one critical section: otherwise
@@ -177,11 +181,16 @@ def _duplicate_of_locked(surface: str, risk_area: str) -> tuple[str, dict[str, A
     duplicate", and the ledger ends up with exactly the parallel rows this
     rejection exists to prevent.
     """
-    key = (surface.strip().lower(), risk_area.strip().lower())
+    # The actor is part of the identity: the same endpoint tested anonymously
+    # and as a logged-in user are two tests with different answers, and
+    # treating the second as a duplicate of the first is how a scan comes to
+    # believe it covered ground it never reached.
+    key = (surface.strip().lower(), risk_area.strip().lower(), (actor or "").strip().lower())
     for entry_id, entry in _coverage_storage.items():
         existing = (
             str(entry.get("surface", "")).strip().lower(),
             str(entry.get("risk_area", "")).strip().lower(),
+            str(entry.get("actor", frontier.ANONYMOUS)).strip().lower(),
         )
         if existing == key:
             return entry_id, dict(entry)
@@ -196,6 +205,7 @@ def _record_impl(
     evidence: str,
     agent_id: str | None,
     agent_name: str | None,
+    actor: str = frontier.ANONYMOUS,
 ) -> dict[str, Any]:
     normalized, errors = _validate(
         surface=surface, risk_area=risk_area, outcome=outcome, evidence=evidence
@@ -206,6 +216,7 @@ def _record_impl(
     entry: dict[str, Any] = {
         "surface": surface.strip(),
         "risk_area": risk_area.strip(),
+        "actor": (actor or frontier.ANONYMOUS).strip() or frontier.ANONYMOUS,
         "outcome": normalized,
         "created_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
     }
@@ -217,7 +228,7 @@ def _record_impl(
         entry["agent_name"] = agent_name
 
     with _coverage_lock:
-        duplicate = _duplicate_of_locked(surface, risk_area)
+        duplicate = _duplicate_of_locked(surface, risk_area, entry["actor"])
         if duplicate is not None:
             existing_id, existing = duplicate
             owner = existing.get("agent_name") or "another agent"
@@ -242,6 +253,17 @@ def _record_impl(
             return {"success": False, "error": "Could not allocate a coverage entry id"}
         _coverage_storage[entry_id] = entry
         _persist_locked()
+    # The ledger says what was reviewed; the frontier says what is still owed.
+    # Closing the cell here is the only way a cell gets closed by work.
+    frontier.cover(
+        entry["surface"],
+        entry["risk_area"],
+        actor=entry["actor"],
+        outcome=normalized,
+        evidence=evidence,
+        entry_id=entry_id,
+        agent=agent_name or agent_id or "",
+    )
     logger.info(
         "Coverage recorded: id=%s outcome=%s surface=%s",
         entry_id,
@@ -304,6 +326,19 @@ def _update_impl(
         if agent_name:
             existing["agent_name"] = agent_name
         _persist_locked()
+        actor = str(existing.get("actor") or frontier.ANONYMOUS)
+    # Resolving a parked surface has to close its cell too, or picking up
+    # somebody's needs_follow_up would leave the frontier owing work that was
+    # in fact done -- and a cell nobody can close is a gate nobody can pass.
+    frontier.cover(
+        surface,
+        risk_area,
+        actor=actor,
+        outcome=normalized,
+        evidence=evidence or str(existing.get("evidence") or ""),
+        entry_id=key,
+        agent=agent_name or agent_id or "",
+    )
     logger.info(
         "Coverage updated: id=%s %s -> %s surface=%s",
         key,
@@ -381,6 +416,7 @@ async def record_coverage(
     risk_area: str,
     outcome: str,
     evidence: str = "",
+    actor: str = "anonymous",
 ) -> str:
     """Record that you reviewed a surface, and how that review closed.
 
@@ -435,6 +471,13 @@ async def record_coverage(
             ``not_applicable``, and ``needs_follow_up``; recommended
             otherwise. Keep it to a sentence or two — name the control,
             the test performed, or the missing piece.
+        actor: Whose session you held while testing — ``anonymous`` for
+            no credentials, otherwise the account (e.g. ``"user-a"``,
+            ``"admin"``). The same surface tested as two identities is
+            two different tests, and the one you did not do is the one
+            that usually holds the bug: an endpoint cleared anonymously
+            says nothing about what a low-privileged user can reach
+            through it. Coverage closes the cell for this actor only.
     """
     agent_id, agent_name = _caller_identity(ctx)
     result = await asyncio.to_thread(
@@ -445,6 +488,7 @@ async def record_coverage(
         evidence=evidence,
         agent_id=agent_id,
         agent_name=agent_name,
+        actor=actor,
     )
     return json.dumps(result, ensure_ascii=False, default=str)
 
@@ -532,4 +576,63 @@ async def list_coverage(
     result = await asyncio.to_thread(
         _list_impl, outcome=outcome, surface=surface, caller_agent_id=caller_agent_id
     )
+    return json.dumps(result, ensure_ascii=False, default=str)
+
+
+@function_tool(timeout=30)
+async def list_frontier(ctx: RunContextWrapper, state: str = "untested") -> str:
+    """What this scan still owes — the work list you did not write yourself.
+
+    The frontier is seeded from the scan's own targets and the accounts it was
+    given: one cell per surface, risk class and actor. Your ledger says what
+    you reviewed; this says what nobody has reviewed yet. ``finish_scan``
+    refuses while any cell is untested, and a justification does not clear
+    them, so this list is the shortest path to actually being finished.
+
+    Read it when you are deciding what to do next, and especially before you
+    conclude a scan is done. If an actor appears here with nothing tested at
+    all, the scan has never held those credentials — that is usually the
+    biggest gap, not a detail.
+
+    Args:
+        state: ``untested`` (default), ``running``, ``tested``, ``waived``,
+            or empty for every cell.
+    """
+    _ = _caller_identity(ctx)
+    found = await asyncio.to_thread(frontier.cells, state)
+    summary = await asyncio.to_thread(frontier.summary)
+    return json.dumps(
+        {
+            "success": True,
+            "cells": found[:200],
+            "shown": min(len(found), 200),
+            "matching": len(found),
+            "summary": summary,
+            "actors_never_tested": frontier.untested_actors(),
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+@function_tool(timeout=30)
+async def waive_coverage_cell(ctx: RunContextWrapper, cell_id: str, reason: str) -> str:
+    """Set a frontier cell aside, on the record and with your name on it.
+
+    For ground that genuinely cannot be tested in this engagement: the
+    component is not deployed, the actor could not be provisioned, the vector
+    needs a device you do not have. The reason is published with the report,
+    so write it for the person who will read the report and ask why this was
+    skipped.
+
+    This is not a way to be quiet about work you simply did not get to. An
+    inventory you enumerated and never worked through is unfinished, not
+    waived — dispatch it instead.
+
+    Args:
+        cell_id: From ``list_frontier``.
+        reason: Why this cannot be tested here. Published.
+    """
+    _, agent_name = _caller_identity(ctx)
+    result = await asyncio.to_thread(frontier.waive, cell_id, reason, agent_name or "an agent")
     return json.dumps(result, ensure_ascii=False, default=str)

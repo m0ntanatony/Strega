@@ -10,6 +10,7 @@ from agents.tool_context import ToolContext
 
 from strix.core.agents import AgentCoordinator
 from strix.report.state import ReportState, set_global_report_state
+from strix.tools.coverage.frontier import hydrate_frontier_from_disk
 from strix.tools.coverage.tools import _record_impl, hydrate_coverage_from_disk
 from strix.tools.finish.tool import (
     _coverage_summary,
@@ -34,6 +35,9 @@ _GRAPH = {
 @pytest.fixture(autouse=True)
 def _empty_ledger(tmp_path: Path) -> None:
     hydrate_coverage_from_disk(tmp_path)
+    # The frontier is per-run global state like the ledger: without this the
+    # cells one test creates are still owed by the next one.
+    hydrate_frontier_from_disk(tmp_path)
 
 
 def _record(risk_area: str) -> None:

@@ -30,7 +30,13 @@ from strix.tools.agents_graph.tools import (
     view_agent_graph,
     wait_for_agents,
 )
-from strix.tools.coverage.tools import list_coverage, record_coverage, update_coverage
+from strix.tools.coverage.tools import (
+    list_coverage,
+    list_frontier,
+    record_coverage,
+    update_coverage,
+    waive_coverage_cell,
+)
 from strix.tools.cve.tool import cve_lookup, cve_search
 from strix.tools.finish.tool import finish_scan
 from strix.tools.load_skill.tool import load_skill
@@ -680,7 +686,13 @@ def _finish_tool_use_behavior(
     return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
 
 
-_COVERAGE_TOOLS: tuple[Tool, ...] = (record_coverage, update_coverage, list_coverage)
+_COVERAGE_TOOLS: tuple[Tool, ...] = (
+    record_coverage,
+    update_coverage,
+    list_coverage,
+    list_frontier,
+    waive_coverage_cell,
+)
 _FINISH_SCAN_COVERAGE_STEP = re.compile(
     r"\n5\. \*\*Coverage reconciliation\.\*\*.*?(?=\n\n)", re.DOTALL
 )
@@ -733,6 +745,8 @@ _BASE_TOOLS: tuple[Tool, ...] = (
     record_coverage,
     update_coverage,
     list_coverage,
+    list_frontier,
+    waive_coverage_cell,
     get_threat_model,
     save_threat_model,
     amend_threat_model,
