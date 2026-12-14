@@ -128,6 +128,8 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.goals.watch()
     # The exploit feed refreshes on a timer; off with STRIX_WEB_FEEDS=0.
     state.feeds.start()
+    # The CVE tracker's local copy of NVD: built once, then kept current.
+    state.cves.start()
     # Version checks (Settings -> Version) and the optional install-when-idle.
     state.versions.on_tick = state.updater.maybe_auto
     state.versions.start()
@@ -166,6 +168,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.watcher.stop()
     state.goals.stop()
     state.feeds.stop()
+    state.cves.stop()
     state.versions.stop()
     jobs.shutdown()
     httpd.shutdown()

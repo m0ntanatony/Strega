@@ -693,6 +693,11 @@ export default function App() {
               <DashboardView
                 onOpenRun={openRunFromList}
                 onNewScan={() => userSetView("launch")}
+                onOpenCve={(id) => {
+                  setSelectedId(null);
+                  setOpenCve(id);
+                  userSetView("cves");
+                }}
               />
             </Suspense>
           ) : view === "launch" && web ? (

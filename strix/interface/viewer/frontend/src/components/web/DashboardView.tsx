@@ -44,9 +44,11 @@ function scoreTone(score: number): string {
 export function DashboardView({
   onOpenRun,
   onNewScan,
+  onOpenCve,
 }: {
   onOpenRun: (name: string) => void;
   onNewScan: () => void;
+  onOpenCve?: (cve: string) => void;
 }) {
   const [range, setRange] = useState("30d");
   const [data, setData] = useState<DashboardPayload | null>(null);
@@ -122,7 +124,7 @@ export function DashboardView({
         </div>
       ) : null}
 
-      {noRuns ? <ExploitFeed /> : null}
+      {noRuns ? <ExploitFeed onOpenCve={onOpenCve} /> : null}
 
       {noRuns ? null : (
         <>
@@ -135,7 +137,7 @@ export function DashboardView({
             <Activity activity={data.activity} />
             <Recent runs={data.recent} onOpenRun={onOpenRun} />
           </div>
-          <ExploitFeed />
+          <ExploitFeed onOpenCve={onOpenCve} />
         </>
       )}
     </div>

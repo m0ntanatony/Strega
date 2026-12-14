@@ -213,14 +213,27 @@ def test_a_git_range_pointing_somewhere_unclonable_is_dropped(
     assert osv["fixes"] == []
 
 
-def test_osv_being_down_is_not_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A CVE is still worth reading without its 1-day pair."""
+def test_osv_being_down_raises_so_it_is_asked_again_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An outage is not an answer: storing it would hide the 1-day for good."""
 
     def boom(*_a: Any, **_k: Any) -> Any:
         raise OSError("no route to host")
 
     monkeypatch.setattr(cves, "_get_json", boom)
-    assert cves.fetch_osv("CVE-2021-44228") is None
+    with pytest.raises(OSError):
+        cves.fetch_osv("CVE-2021-44228")
+
+
+def test_osv_not_knowing_a_cve_is_an_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(*_a: Any, **_k: Any) -> Any:
+        raise urllib.error.HTTPError("u", 404, "Not Found", {}, None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cves, "_get_json", missing)
+    found = cves.fetch_osv("CVE-2026-0001")
+    assert found["missing"] is True
+    assert found["fixes"] == []
 
 
 def test_no_fixing_commit_means_no_one_day() -> None:
@@ -293,93 +306,99 @@ def test_an_empty_database_is_not_fatal(tmp_path: Path) -> None:
     assert tracker._enrich({"cve": "CVE-2026-1"})["kev"] is None
 
 
-def test_the_list_view_marks_kev_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    tracker = _tracker(tmp_path, kev=[{"cve": "CVE-1"}], nuclei=["CVE-2"])
-    monkeypatch.setattr(
-        cves, "fetch_epss", lambda _ids: {"CVE-1": {"score": 0.9, "percentile": 1.0}}
-    )
-    rows = tracker.enrich_rows([{"cve": "CVE-1"}, {"cve": "CVE-2"}])
-    assert [r["kev"] for r in rows] == [True, False]
-    assert [r["nuclei"] for r in rows] == [False, True]
-    assert rows[0]["epss"] == {"score": 0.9, "percentile": 1.0}
-    assert rows[1]["epss"] is None
-
-
-def test_epss_being_down_does_not_lose_the_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tracker = _tracker(tmp_path, kev=[{"cve": "CVE-1"}])
-
-    def boom(_ids: Any) -> Any:
-        raise OSError("timed out")
-
-    monkeypatch.setattr(cves, "fetch_epss", boom)
-    rows = tracker.enrich_rows([{"cve": "CVE-1"}])
-    assert rows[0]["kev"] is True
-    assert rows[0]["epss"] is None
-
-
-def test_the_sync_fills_the_database_from_the_feeds_fetch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The feed already fetched KEV and nuclei; the tracker must not re-fetch."""
-    tracker = cves.CveTracker(tmp_path)
-    monkeypatch.setattr(
-        cves,
-        "_page",
-        lambda _p: {"total": 1, "rows": [{"cve": "CVE-1", "severity": "critical"}]},
-    )
-    monkeypatch.setattr(cves, "fetch_epss_many", lambda _ids: {})
-    kev = {
-        "version": "2026.12.14",
-        "entries": [
-            {"cve": "CVE-1", "added": "2026-01-01", "due": "2026-01-15", "ransomware": True}
-        ],
+def _record(cve: str, **over: Any) -> dict[str, Any]:
+    return {
+        "cve": cve,
+        "published": "2026-06-01",
+        "description": f"Something in {cve}",
+        "severity": "high",
+        "score": 8.0,
+        "vendor": "microsoft",
+        "weaknesses": [],
+        "affected": [],
+        "references": [],
+        **over,
     }
-    done = tracker.sync(kev=kev, nuclei={"CVE-1", "CVE-2"})
-    assert done == {"kev": 1, "nuclei": 2, "cves": 1}
-    assert tracker.db.counts() == {"cves": 1, "kev": 1, "nuclei": 2, "epss": 0}
-
-    # The catalogue has not moved, so the heavy NVD pull is skipped.
-    again = tracker.sync(kev=kev, nuclei={"CVE-1", "CVE-2"})
-    assert again["cves"] == 0
 
 
-# -- caching -------------------------------------------------------------------------
+def test_the_list_carries_kev_nuclei_and_epss(tmp_path: Path) -> None:
+    tracker = _tracker(tmp_path, kev=[{"cve": "CVE-2026-0001"}], nuclei=["CVE-2026-0002"])
+    tracker.db.store([_record("CVE-2026-0001"), _record("CVE-2026-0002")])
+    tracker.db.store_epss({"CVE-2026-0001": {"score": 0.9, "percentile": 1.0}})
+    rows = {r["cve"]: r for r in tracker.search(cves.Query())["rows"]}
+    assert rows["CVE-2026-0001"]["kev"] is True
+    assert rows["CVE-2026-0001"]["nuclei"] is False
+    assert rows["CVE-2026-0001"]["epss"] == {"score": 0.9, "percentile": 1.0}
+    assert rows["CVE-2026-0002"]["nuclei"] is True
+    assert rows["CVE-2026-0002"]["epss"] is None
 
 
-def test_a_cve_is_fetched_once_and_then_read_from_the_database(
+def test_searching_never_touches_the_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CVE records barely change; re-fetching one per page view is waste."""
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("a search went to the network")
+
+    monkeypatch.setattr(cves, "_get_json", boom)
+    monkeypatch.setattr(cves, "nvd", boom)
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-0001", description="heap overflow in the parser")])
+    assert tracker.search(cves.Query("overflow"))["total"] == 1
+    assert tracker.search(cves.Query(vendor="nobody"))["total"] == 0
+
+
+def test_a_page_never_exceeds_the_cap(tmp_path: Path) -> None:
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record(f"CVE-2026-{i:04d}") for i in range(150)])
+    found = tracker.search(cves.Query(), size=10_000)
+    assert len(found["rows"]) == cves.MAX_PAGE_SIZE
+    assert found["total"] == 150
+
+
+def test_the_feeds_handover_stores_kev_and_nuclei(tmp_path: Path) -> None:
+    """The feed already fetched KEV and nuclei; the tracker only files them."""
+    tracker = cves.CveTracker(tmp_path)
+    kev = {"entries": [{"cve": "CVE-1", "added": "2026-01-01", "ransomware": True}]}
+    assert tracker.sync(kev=kev, nuclei={"CVE-1", "CVE-2"}) == {"kev": 1, "nuclei": 2}
+    assert tracker.db.counts()["kev"] == 1
+    assert tracker.db.kev_entry("CVE-1")["ransomware"] is True  # type: ignore[index]
+
+
+# -- one CVE -------------------------------------------------------------------------
+
+
+def test_a_stored_cve_is_served_without_the_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("went to the network")
+
+    monkeypatch.setattr(cves, "fetch_nvd", boom)
+    monkeypatch.setattr(cves, "fetch_osv", boom)
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-1234")])
+    found = tracker.detail("CVE-2026-1234")
+    assert found["cve"] == "CVE-2026-1234"
+    # OSV has not been asked yet, and the page knows to ask.
+    assert found["osv_checked"] is False
+    assert found["one_day"] is None
+
+
+def test_a_cve_newer_than_the_last_sync_is_fetched_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     calls: list[str] = []
 
     def fetch(cve: str) -> dict[str, Any]:
         calls.append(cve)
-        return {"cve": cve, "vendor": "Microsoft", "description": "x"}
+        return _record(cve)
 
     monkeypatch.setattr(cves, "fetch_nvd", fetch)
-    monkeypatch.setattr(cves, "fetch_epss", lambda _ids: {})
-    monkeypatch.setattr(cves, "fetch_osv", lambda _cve: {"id": "x", "fixes": []})
     tracker = _tracker(tmp_path)
-
-    first = tracker.detail("CVE-2026-1234")
-    second = tracker.detail("CVE-2026-1234")
+    tracker.detail("CVE-2026-1234")
+    tracker.detail("CVE-2026-1234")
     assert calls == ["CVE-2026-1234"]
-    assert first["cve"] == second["cve"] == "CVE-2026-1234"
-
-
-def test_refresh_goes_back_to_the_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(
-        cves, "fetch_nvd", lambda cve: (calls.append(cve), {"cve": cve, "vendor": ""})[1]
-    )
-    monkeypatch.setattr(cves, "fetch_epss", lambda _ids: {})
-    monkeypatch.setattr(cves, "fetch_osv", lambda _cve: {"id": "x", "fixes": []})
-    tracker = _tracker(tmp_path)
-    tracker.detail("CVE-2026-1111")
-    tracker.detail("CVE-2026-1111", refresh=True)
-    assert len(calls) == 2
+    assert tracker.search(cves.Query("CVE-2026-1234"))["total"] == 1
 
 
 def test_a_cve_nvd_has_never_heard_of_says_so(
@@ -390,30 +409,242 @@ def test_a_cve_nvd_has_never_heard_of_says_so(
         _tracker(tmp_path).detail("CVE-2026-9999")
 
 
+def test_nvd_down_for_an_unknown_cve_is_a_not_found_not_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(_cve: str) -> Any:
+        raise OSError("timed out")
+
+    monkeypatch.setattr(cves, "fetch_nvd", boom)
+    with pytest.raises(cves.NotFoundError, match="could not be asked"):
+        _tracker(tmp_path).detail("CVE-2026-9999")
+
+
+def test_osv_is_asked_once_and_remembered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def osv(cve: str) -> dict[str, Any]:
+        calls.append(cve)
+        return {"id": cve, "fixes": [{"repo": "https://github.com/a/b", "fix": "abcdef1"}]}
+
+    monkeypatch.setattr(cves, "fetch_osv", osv)
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-1234")])
+    first = tracker.one_day("CVE-2026-1234")
+    again = tracker.one_day("CVE-2026-1234")
+    assert calls == ["CVE-2026-1234"]
+    assert first == again
+    assert first["one_day"]["fix"] == "abcdef1"
+    assert tracker.detail("CVE-2026-1234")["osv_checked"] is True
+
+
+def test_with_feeds_off_nothing_reaches_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """STRIX_WEB_FEEDS=0 means no outbound request, from any path."""
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("went to the network with feeds off")
+
+    monkeypatch.setattr(cves, "fetch_nvd", boom)
+    monkeypatch.setattr(cves, "fetch_osv", boom)
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-1234")])
+    # What is stored is still served in full.
+    assert tracker.detail("CVE-2026-1234")["cve"] == "CVE-2026-1234"
+    assert tracker.one_day("CVE-2026-1234")["checked"] is False
+    with pytest.raises(cves.NotFoundError, match="outbound feeds are off"):
+        tracker.detail("CVE-2026-9999")
+
+
+def test_an_osv_outage_is_not_remembered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(_cve: str) -> Any:
+        raise OSError("down")
+
+    monkeypatch.setattr(cves, "fetch_osv", boom)
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-1234")])
+    assert tracker.one_day("CVE-2026-1234") == {
+        "cve": "CVE-2026-1234", "checked": False, "one_day": None,
+    }  # fmt: skip
+    assert tracker.detail("CVE-2026-1234")["osv_checked"] is False
+
+
+# -- keeping the copy current --------------------------------------------------------
+
+
+class _Feeds:
+    def __init__(self, fail: set[str] | None = None) -> None:
+        self.loaded: list[str] = []
+        self.fail = fail or set()
+
+    def load_feed(self, _db: Any, name: str, **_k: Any) -> int:
+        if name in self.fail:
+            raise OSError(f"{name} unreachable")
+        self.loaded.append(name)
+        return 10
+
+    def load_epss(self, _db: Any, **_k: Any) -> int:
+        self.loaded.append("epss")
+        return 5
+
+
+def _sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feeds: _Feeds) -> cves.CveSync:
+    from strix.interface.web import nvdfeeds  # noqa: PLC0415
+
+    monkeypatch.setattr(nvdfeeds, "load_feed", feeds.load_feed)
+    monkeypatch.setattr(nvdfeeds, "load_epss", feeds.load_epss)
+    return cves.CveTracker(tmp_path).updater
+
+
+def test_the_first_sync_builds_every_year_newest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeds = _Feeds()
+    sync = _sync(tmp_path, monkeypatch, feeds)
+    status = sync.run_once()
+    years = [n for n in feeds.loaded if n.isdigit()]
+    assert years == sorted(years, reverse=True)
+    assert years[-1] == "2002"
+    assert feeds.loaded[-1] == "epss"
+    assert status["built"] is True
+    assert status["state"] == "idle"
+
+
+def test_later_syncs_only_read_the_rolling_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeds = _Feeds()
+    sync = _sync(tmp_path, monkeypatch, feeds)
+    sync.run_once()
+    feeds.loaded.clear()
+    sync.run_once()
+    assert feeds.loaded == ["modified", "recent", "epss"]
+
+
+def test_a_failed_year_means_the_build_is_not_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeds = _Feeds(fail={"2019"})
+    sync = _sync(tmp_path, monkeypatch, feeds)
+    status = sync.run_once()
+    assert status["built"] is False
+    assert status["state"] == "failed"
+    assert "2019" in status["error"]
+    # The other years still loaded, and the next run tries the whole set again.
+    assert "2018" in feeds.loaded
+    feeds.fail.clear()
+    feeds.loaded.clear()
+    sync.run_once()
+    assert "2019" in feeds.loaded
+
+
+def test_an_instance_off_for_longer_than_the_rolling_window_rebuilds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeds = _Feeds()
+    sync = _sync(tmp_path, monkeypatch, feeds)
+    sync.run_once()
+    sync.db.mark("synced_at", "2026-01-01T00:00:00+00:00")
+    feeds.loaded.clear()
+    sync.run_once()
+    assert "2002" in feeds.loaded
+
+
+def test_with_feeds_off_nothing_is_fetched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    feeds = _Feeds()
+    sync = _sync(tmp_path, monkeypatch, feeds)
+    sync.start()
+    assert sync._thread is None
+    assert sync.status()["state"] == "off"
+
+
 # -- the lab hand-off ----------------------------------------------------------------
 
 
 class _Projects:
     def __init__(self, existing: list[dict[str, Any]] | None = None) -> None:
-        self.items = list(existing or [])
+        self.items = {p["id"]: p for p in existing or []}
         self.created: list[dict[str, Any]] = []
+        self.configs: list[dict[str, Any]] = []
+        self.fetched = 0
+        self.known = {"38513a7d", "38513a7d57343881f7bf58f37e67d6a87e0a47c5"}
 
     def all(self) -> list[dict[str, Any]]:
-        return self.items
+        return list(self.items.values())
 
     def create(self, body: dict[str, Any]) -> dict[str, Any]:
         self.created.append(body)
-        project = {"id": "p1", "state": "cloning", **body}
-        self.items.append(project)
+        project = {"id": "p1", "state": "cloning", "deploy": {}, **body}
+        self.items["p1"] = project
         return project
+
+    def require(self, pid: str) -> dict[str, Any]:
+        project = self.items[pid]
+        # Each look finds the clone a step further along.
+        if project["state"] == "cloning":
+            project["state"] = "ready"
+        return project
+
+    def reclone(self, pid: str) -> dict[str, Any]:
+        self.items[pid]["state"] = "cloning"
+        return self.items[pid]
+
+    def fetch(self, _pid: str) -> None:
+        self.fetched += 1
+        self.known.add("feedface")
+
+    def resolve(self, _pid: str, ref: str) -> str:
+        if ref not in self.known:
+            raise LabError(f"'{ref}' is not a commit in this repository (try fetching first).")
+        return ref
+
+    def commit_info(self, _pid: str, sha: str) -> dict[str, Any]:
+        return {"sha": sha, "parents": ["parent0"]}
+
+    def set_config(self, pid: str, body: dict[str, Any]) -> dict[str, Any]:
+        self.configs.append(body)
+        self.items[pid].setdefault("deploy", {}).update(body.get("deploy") or {})
+        return self.items[pid]
+
+
+class _Setup:
+    def __init__(self, outcome: str = "done") -> None:
+        self.outcome = outcome
+        self.started: list[tuple[str, dict[str, Any]]] = []
+
+    def start(self, pid: str, body: dict[str, Any]) -> dict[str, Any]:
+        self.started.append((pid, body))
+        if self.outcome == "refuse":
+            raise LabError("No model is configured for the setup agent.")
+        return {}
+
+    def status(self, _pid: str) -> dict[str, Any]:
+        return {"state": self.outcome, "error": "compose never came up"}
+
+    def stop(self, _pid: str) -> None:
+        pass
 
 
 class _Lab:
-    def __init__(self, projects: _Projects) -> None:
+    def __init__(self, projects: _Projects, setup: _Setup | None = None) -> None:
         self.projects = projects
+        self.setup = setup or _Setup()
         self.launched: list[tuple[str, dict[str, Any]]] = []
 
     def launch_one_day(self, project_id: str, body: dict[str, Any]) -> str:
+        project = self.projects.items[project_id]
+        deploy = project.get("deploy") or {}
+        if deploy.get("mode") == "auto" and not (deploy.get("recipe") or {}).get("compose"):
+            raise LabError("Generate the deployment first (Setup -> Set up with AI).")
         self.launched.append((project_id, body))
         return "run-1"
 
@@ -430,153 +661,180 @@ _READY = {
     "cve": "CVE-2021-44228",
     "description": "Log4Shell",
     "severity": "critical",
+    "weaknesses": ["CWE-502"],
+    "osv": {"id": "GHSA-jfh8-c2jp-5v3q", "aliases": ["CVE-2021-44228"], "details": "JNDI"},
     "one_day": {
         "repo": "https://github.com/apache/logging-log4j2",
         "fix": "38513a7d",
-        "advisory": "CVE-2021-44228",
+        "advisory": "GHSA-jfh8-c2jp-5v3q",
         "alternatives": [],
     },
 }
 
 
-def test_a_cve_with_no_fix_cannot_become_a_one_day() -> None:
-    tracker = _Tracker(
-        {"cve": "CVE-2026-1", "one_day": None, "description": "", "severity": "high"}
+def _hunts(tmp_path: Path, lab: _Lab, detail: dict[str, Any] | None = None) -> cve_lab.Hunts:
+    return cve_lab.Hunts(
+        tmp_path, lab, _Tracker(detail or _READY), sleep=lambda _s: None  # type: ignore[arg-type]
     )
+
+
+def _finish(hunts: cve_lab.Hunts, cve: str = "CVE-2021-44228") -> dict[str, Any]:
+    hunts.wait(cve, 10)
+    hunt = hunts.get(cve)
+    assert hunt is not None
+    return hunt
+
+
+def test_a_cve_with_no_fix_cannot_become_a_one_day(tmp_path: Path) -> None:
+    lab = _Lab(_Projects())
+    hunts = _hunts(tmp_path, lab, {"cve": "CVE-2026-0001", "one_day": None})
     with pytest.raises(cves.NotFoundError, match="no public fixing commit"):
-        cve_lab.plan(tracker, "CVE-2026-1")  # type: ignore[arg-type]
+        hunts.start("CVE-2026-0001")
+    assert hunts.get("CVE-2026-0001") is None
 
 
-def test_preparing_creates_the_project_for_the_cves_repository() -> None:
+def test_one_click_goes_from_nothing_to_agents_running(tmp_path: Path) -> None:
+    """Clone, deploy the vulnerable parent, launch: no second click anywhere."""
     projects = _Projects()
     lab = _Lab(projects)
-    prepared = cve_lab.prepare(lab, _Tracker(_READY), "CVE-2021-44228")  # type: ignore[arg-type]
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    hunt = _finish(hunts)
+
     assert projects.created == [
         {"repo_url": "https://github.com/apache/logging-log4j2", "name": "logging-log4j2"}
     ]
-    assert prepared["created"] is True
-    assert prepared["ready"] is False
-    assert prepared["fix"] == "38513a7d"
+    # The setup agent deploys the vulnerable commit, the fix's parent.
+    assert lab.setup.started == [("p1", {"ref": "parent0"})]
+    assert hunt["state"] == "running"
+    assert hunt["stage"] == "running"
+    assert hunt["run"] == "run-1"
+    assert hunt["deployed"] is True
+    pid, body = lab.launched[0]
+    assert pid == "p1"
+    assert body["fix"] == "38513a7d"
+    assert body["reproduce"] is True
+    assert body["advisory"]["id"] == "GHSA-jfh8-c2jp-5v3q"
+    assert "CVE-2021-44228" in body["advisory"]["aliases"]
+    assert body["advisory"]["cwes"] == ["CWE-502"]
+    assert "proof-of-concept" in body["instruction"]
 
 
-def test_an_existing_project_for_that_repository_is_reused() -> None:
+def test_a_working_deployment_is_reused_not_rebuilt(tmp_path: Path) -> None:
+    verified = {"mode": "auto", "recipe": {"compose": "x", "verified": True}}
     projects = _Projects(
-        [
-            {
-                "id": "old",
-                "repo_url": "git@github.com:apache/logging-log4j2.git",
-                "state": "ready",
-                "name": "log4j2",
-            }
-        ]
-    )
+        [{"id": "old", "repo_url": "git@github.com:apache/logging-log4j2.git", "state": "ready",
+          "name": "log4j2", "deploy": verified}]
+    )  # fmt: skip
     lab = _Lab(projects)
-    prepared = cve_lab.prepare(lab, _Tracker(_READY), "CVE-2021-44228")  # type: ignore[arg-type]
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    hunt = _finish(hunts)
     assert projects.created == []
-    assert prepared["project_id"] == "old"
-    assert prepared["ready"] is True
+    assert lab.setup.started == []
+    assert hunt["project_id"] == "old"
+    assert hunt["run"] == "run-1"
 
 
-def test_launching_waits_for_the_clone() -> None:
-    lab = _Lab(_Projects())
-    with pytest.raises(LabError, match="still cloning"):
-        cve_lab.launch(lab, _Tracker(_READY), "CVE-2021-44228")  # type: ignore[arg-type]
+def test_when_deploying_fails_the_hunt_goes_on_from_source(tmp_path: Path) -> None:
+    """A half-made recipe must not block the launch; the agents get the source."""
+    projects = _Projects()
+    lab = _Lab(projects, _Setup("failed"))
+    # The setup agent leaves an unverified recipe behind when it gives up.
+    projects.create({"repo_url": "https://github.com/apache/logging-log4j2", "name": "x"})
+    projects.items["p1"]["deploy"] = {"mode": "auto", "recipe": {}}
+    projects.created.clear()
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    hunt = _finish(hunts)
+    assert hunt["state"] == "running"
+    assert hunt["deployed"] is False
+    assert projects.items["p1"]["deploy"]["mode"] == "none"
+    assert any("Hunting from the source" in n["text"] for n in hunt["notes"])
+    assert lab.launched
+
+
+def test_a_setup_agent_that_cannot_start_is_not_fatal_either(tmp_path: Path) -> None:
+    lab = _Lab(_Projects(), _Setup("refuse"))
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    hunt = _finish(hunts)
+    assert hunt["state"] == "running"
+    assert hunt["deployed"] is False
+
+
+def test_a_clone_older_than_the_fix_is_fetched(tmp_path: Path) -> None:
+    projects = _Projects()
+    projects.known = {"feedface"} - {"feedface"}
+    lab = _Lab(projects)
+    detail = {**_READY, "one_day": {**_READY["one_day"], "fix": "feedface"}}  # type: ignore[dict-item]
+    hunts = _hunts(tmp_path, lab, detail)
+    hunts.start("CVE-2021-44228")
+    hunt = _finish(hunts)
+    assert projects.fetched == 1
+    assert hunt["state"] == "running"
+
+
+def test_a_clone_that_fails_ends_the_hunt_with_the_reason(tmp_path: Path) -> None:
+    projects = _Projects()
+    lab = _Lab(projects)
+
+    def broken(body: dict[str, Any]) -> dict[str, Any]:
+        project = {"id": "p1", "state": "error", "error": "Repository not found.", **body}
+        projects.items["p1"] = project
+        return project
+
+    projects.create = broken  # type: ignore[method-assign]
+    projects.reclone = lambda pid: projects.items[pid]  # type: ignore[method-assign]
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    hunt = _finish(hunts)
+    assert hunt["state"] == "failed"
+    assert hunt["error"] == "Repository not found."
     assert lab.launched == []
 
 
-def test_launching_hands_the_lab_the_commit_and_the_advisory() -> None:
-    projects = _Projects(
-        [{"id": "p9", "repo_url": "https://github.com/apache/logging-log4j2", "state": "ready"}]
+def test_a_second_click_returns_the_hunt_already_running(tmp_path: Path) -> None:
+    lab = _Lab(_Projects())
+    hunts = _hunts(tmp_path, lab)
+    gate = __import__("threading").Event()
+    hunts._sleep = lambda _s: gate.wait(5)  # hold it mid-deploy
+    lab.setup.outcome = "running"
+    first = hunts.start("CVE-2021-44228")
+    second = hunts.start("CVE-2021-44228")
+    assert first["started_at"] == second["started_at"]
+    assert len(hunts._threads) == 1
+    lab.setup.outcome = "done"
+    gate.set()
+    assert _finish(hunts)["state"] == "running"
+    assert len(lab.launched) == 1
+
+
+def test_a_hunt_cut_off_by_a_restart_says_so(tmp_path: Path) -> None:
+    lab = _Lab(_Projects())
+    hunts = _hunts(tmp_path, lab)
+    (hunts.dir / "CVE-2021-44228.json").write_text(
+        '{"cve": "CVE-2021-44228", "state": "working", "stage": "deploying"}'
     )
-    lab = _Lab(projects)
-    run = cve_lab.launch(lab, _Tracker(_READY), "CVE-2021-44228")  # type: ignore[arg-type]
-    assert run == "run-1"
-    project_id, body = lab.launched[0]
-    assert project_id == "p9"
-    assert body["fix"] == "38513a7d"
-    assert body["advisory"]["id"] == "CVE-2021-44228"
+    hunt = hunts.get("CVE-2021-44228")
+    assert hunt is not None
+    assert hunt["state"] == "failed"
+    assert "restarted" in hunt["error"]
 
 
-# -- search ordering -----------------------------------------------------------------
-
-
-def test_search_opens_on_the_newest_not_on_1988(monkeypatch: pytest.MonkeyPatch) -> None:
-    """NVD indexes oldest-first with no sort parameter, so page in from the end."""
-    asked: list[str] = []
-
-    def fake(url: str, **_k: Any) -> dict[str, Any]:
-        asked.append(url)
-        if "resultsPerPage=1&" in url or url.endswith("resultsPerPage=1"):
-            return {"totalResults": 1000, "vulnerabilities": []}
-        return {
-            "totalResults": 1000,
-            # NVD hands back the window ascending; the newest is last.
-            "vulnerabilities": [
-                {"cve": {"id": "CVE-2026-0001", "published": "2026-01-01T00:00:00"}},
-                {"cve": {"id": "CVE-2026-0002", "published": "2026-02-01T00:00:00"}},
-            ],
-        }
-
-    monkeypatch.setattr(cves, "nvd", fake)
-    found = cves.search_nvd(cves.Query("strapi"), size=2)
-    assert [row["cve"] for row in found["rows"]] == ["CVE-2026-0002", "CVE-2026-0001"]
-    assert found["total"] == 1000
-    # The second request asks for the last two of the thousand.
-    assert "startIndex=998" in asked[1]
-
-
-def test_paging_walks_backwards_from_the_newest(monkeypatch: pytest.MonkeyPatch) -> None:
-    asked: list[str] = []
-
-    def fake(url: str, **_k: Any) -> dict[str, Any]:
-        asked.append(url)
-        return {"totalResults": 100, "vulnerabilities": []}
-
-    monkeypatch.setattr(cves, "nvd", fake)
-    cves.search_nvd(cves.Query("x"), start=40, size=40)
-    assert "startIndex=20" in asked[1]
-
-
-def test_an_exact_cve_id_skips_the_ordering_dance(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One result needs no total and no second request."""
-    asked: list[str] = []
-
-    def fake(url: str, **_k: Any) -> dict[str, Any]:
-        asked.append(url)
-        return {"totalResults": 1, "vulnerabilities": [{"cve": {"id": "CVE-2021-44228"}}]}
-
-    monkeypatch.setattr(cves, "nvd", fake)
-    found = cves.search_nvd(cves.Query("cve-2021-44228"))
-    assert len(asked) == 1
-    assert "cveId=CVE-2021-44228" in asked[0]
-    assert [row["cve"] for row in found["rows"]] == ["CVE-2021-44228"]
-
-
-def test_a_search_that_matches_nothing_asks_for_nothing_more(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    asked: list[str] = []
-
-    def fake(url: str, **_k: Any) -> dict[str, Any]:
-        asked.append(url)
-        return {"totalResults": 0, "vulnerabilities": []}
-
-    monkeypatch.setattr(cves, "nvd", fake)
-    assert cves.search_nvd(cves.Query("zzzzzzzz")) == {"total": 0, "rows": []}
-    assert len(asked) == 1
-
-
-def test_a_short_query_is_not_sent_as_a_keyword(monkeypatch: pytest.MonkeyPatch) -> None:
-    """NVD rejects a one-letter keyword; treat it as no filter at all."""
-    asked: list[str] = []
-    monkeypatch.setattr(
-        cves,
-        "nvd",
-        lambda url, **_k: (asked.append(url), {"totalResults": 5, "vulnerabilities": []})[1],
-    )
-    cves.search_nvd(cves.Query("ab", severity="critical"))
-    assert "keywordSearch" not in asked[0]
-    assert "cvssV3Severity=CRITICAL" in asked[0]
+@pytest.mark.parametrize(
+    ("deploy", "needed"),
+    [
+        ({}, True),
+        ({"mode": "none"}, True),
+        ({"mode": "auto", "recipe": {"compose": "x"}}, True),
+        ({"mode": "auto", "recipe": {"compose": "x", "verified": True}}, False),
+        ({"mode": "compose", "compose_file": "c.yml"}, False),
+        ({"mode": "image", "image": "nginx"}, False),
+    ],
+)
+def test_which_projects_need_the_setup_agent(deploy: dict[str, Any], needed: bool) -> None:
+    assert cve_lab.needs_deploy({"deploy": deploy}) is needed
 
 
 def test_the_advisorys_own_vendor_leads_the_affected_list(tmp_path: Path) -> None:

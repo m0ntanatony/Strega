@@ -781,22 +781,43 @@ export interface CveDetail extends Omit<CveRow, "kev"> {
   affected: CveAffected[];
   references: { url: string; tags: string[] }[];
   osv: { id: string; aliases: string[]; packages: { ecosystem: string; name: string }[] } | null;
+  /** Whether OSV has been asked yet; the 1-day panel asks lazily when not. */
+  osv_checked: boolean;
   kev: CveKev | null;
   one_day: CveOneDay | null;
   where: CvePlace | null;
 }
 
-export interface CveLabPlan {
+/** How complete the local copy of NVD is. */
+export interface CveSyncStatus {
+  state: "idle" | "building" | "updating" | "failed" | "off";
+  built: boolean;
+  synced_at: string | null;
+  feeds_done?: number;
+  feeds_total?: number;
+  current?: string | null;
+  written?: number;
+  error?: string | null;
+  counts: { cves: number; kev: number; nuclei: number; epss: number };
+}
+
+/** A one-click 1-day: where it has got to. */
+export interface CveHunt {
   cve: string;
+  state: "working" | "running" | "failed";
+  stage: "queued" | "cloning" | "deploying" | "launching" | "running";
   repo: string;
   fix: string;
   advisory: string;
-  project_id: string;
-  project_name: string;
-  state: string;
-  created: boolean;
-  ready: boolean;
+  project_id: string | null;
+  project_name?: string;
+  vulnerable?: string;
+  deployed: boolean | null;
+  run: string | null;
   error: string | null;
+  notes: { at: string; text: string }[];
+  started_at: string;
+  updated_at: string;
 }
 
 /** Every filter the tracker offers. All optional, and they compose. */
@@ -817,9 +838,9 @@ export interface CveFilters {
   start?: number;
 }
 
-export async function searchCves(
-  f: CveFilters
-): Promise<{ total: number; rows: CveRow[]; source: string }> {
+export const CVE_PAGE = 40;
+
+export async function searchCves(f: CveFilters): Promise<{ total: number; rows: CveRow[] }> {
   const qs = new URLSearchParams();
   const put = (key: string, value: string | number | boolean | undefined) => {
     if (value === undefined || value === "" || value === false || value === 0) return;
@@ -839,27 +860,41 @@ export async function searchCves(
   put("min_score", f.minScore);
   put("min_epss", f.minEpss);
   put("start", f.start);
+  put("size", CVE_PAGE);
   const data = (await sandboxGet(`/api/cve/search?${qs}`)) as unknown as {
     total: number;
     rows: CveRow[];
-    source: string;
   };
-  return { total: data.total ?? 0, rows: data.rows ?? [], source: data.source ?? "nvd" };
+  return { total: data.total ?? 0, rows: data.rows ?? [] };
 }
 
 export async function fetchCve(cve: string): Promise<CveDetail> {
   return (await sandboxGet(`/api/cve?cve=${encodeURIComponent(cve)}`)) as unknown as CveDetail;
 }
 
-/** What a 1-day on this CVE would be, and whether the repo is cloned yet. */
-export async function planCveLab(cve: string): Promise<CveLabPlan> {
-  return (await sandboxGet(
-    `/api/cve/lab?cve=${encodeURIComponent(cve)}`
-  )) as unknown as CveLabPlan;
+export async function fetchCveStatus(): Promise<CveSyncStatus> {
+  return (await sandboxGet("/api/cve/status")) as unknown as CveSyncStatus;
 }
 
-export async function launchCveLab(cve: string): Promise<{ run: string }> {
-  return (await sandboxPost("/api/cve/launch", { cve })) as unknown as { run: string };
+/** OSV's fixing commit, asked the first time a CVE is opened. */
+export async function fetchCveOneDay(
+  cve: string
+): Promise<{ checked: boolean; one_day: CveOneDay | null }> {
+  return (await sandboxGet(`/api/cve/osv?cve=${encodeURIComponent(cve)}`)) as unknown as {
+    checked: boolean;
+    one_day: CveOneDay | null;
+  };
+}
+
+export async function fetchCveHunt(cve: string): Promise<CveHunt | null> {
+  const data = (await sandboxGet(`/api/cve/hunt?cve=${encodeURIComponent(cve)}`)) as unknown as {
+    hunt: CveHunt | null;
+  };
+  return data.hunt ?? null;
+}
+
+export async function startCveHunt(cve: string): Promise<CveHunt> {
+  return (await sandboxPost("/api/cve/hunt", { cve })) as unknown as CveHunt;
 }
 
 // -- Goals (what the scan must reach before it may stop) ------------------------

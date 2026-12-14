@@ -246,6 +246,15 @@ export default function WebSidebar({
         >
           <ShieldAlert className="h-4 w-4" /> CVE tracker
         </button>
+        <button
+          onClick={onLab}
+          className={cn(
+            "flex w-full items-center gap-2 rounded-md px-3 py-2 text-[13px] transition-colors",
+            labActive ? "bg-white/[0.1] text-white" : "text-[#999] hover:bg-white/[0.06] hover:text-white"
+          )}
+        >
+          <FlaskConical className="h-4 w-4" /> Research lab
+        </button>
         <div className="relative mt-3">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#555]" />
           <input
@@ -280,15 +289,6 @@ export default function WebSidebar({
       )}
 
       <div className="border-t border-white/[0.08] p-2">
-        <button
-          onClick={onLab}
-          className={cn(
-            "flex w-full items-center gap-2 rounded-md px-3 py-2 text-[13px] transition-colors",
-            labActive ? "bg-white/[0.1] text-white" : "text-[#999] hover:bg-white/[0.06] hover:text-white"
-          )}
-        >
-          <FlaskConical className="h-4 w-4" /> Research lab
-        </button>
         <button
           onClick={onSettings}
           className={cn(

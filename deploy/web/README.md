@@ -205,44 +205,64 @@ no outbound requests at all.
 
 ## The CVE tracker
 
-A full page for the world's vulnerabilities, and a way to turn one into work.
+Every published CVE -- about 425,000 of them -- held on this server and
+searched locally. Nothing on the page waits on NVD.
 
-**Search.** Free text, or a CPE product match -- `product=struts` finds
+**Search.** Free text (full-text, so the last word matches as you type), a CVE
+id or part of one, or the software itself -- `product=struts` finds
 vulnerabilities *in* Struts rather than everything that mentions it. Narrow by
-vendor, version, severity, weakness class, publication window, minimum CVSS,
-minimum EPSS, whether CISA lists it as exploited, whether it is used in
-ransomware, and whether a nuclei template exists. Results are newest first,
-which NVD's own API cannot do -- it indexes oldest-first with no sort
-parameter, so the tracker reads the total and pages in from the far end.
+vendor, affected version, severity, weakness class, publication window,
+minimum CVSS, minimum EPSS, whether CISA lists it as exploited, whether it is
+used in ransomware, and whether a nuclei template exists. Every filter works
+across the whole corpus and they all compose; results are newest first, paged
+40 at a time. The KEV, nuclei and severity tags in the list are clickable:
+they become filters. A typical search answers in 1-90 ms, the worst (a word
+that appears in 300,000 descriptions) in about a third of a second.
 
-**One CVE.** Description, CVSS score and vector, weakness classes, EPSS, the
-affected version ranges with the advisory's own vendor first, KEV status with
-the federal remediation deadline, nuclei coverage, and the references.
+**One CVE.** Description, CVSS score and vector, weakness classes (click one
+to list every CVE with it), EPSS, the affected version ranges with the
+advisory's own vendor first, KEV status with the federal remediation deadline,
+nuclei coverage, and the references.
 
-**Build a 1-day.** For open-source software, OSV publishes the commit that
-fixed the bug. Where it does, the tracker offers to set the research lab on it:
-clone the repository, check out that commit and its parent, and hunt the diff.
-Where it does not -- which is usual for closed-source products -- it says so
-rather than offering a button that cannot work.
+**Build a 1-day, in one click.** For open-source software OSV publishes the
+commit that fixed the bug. Where there is one, **Build the PoC** runs the whole
+chain without asking anything else: find or clone the repository, have the
+setup agent work out how to deploy the *vulnerable* commit (the fix's parent),
+then launch agents to reproduce the bug on it, write a runnable exploit, and
+test that exploit against the patched build. The card shows which stage it is
+at and opens the run when the agents start. If the app cannot be deployed, it
+says so and the agents work from the source instead -- a harness that triggers
+the bug at the vulnerable commit and not at the fix. Where there is no public
+fixing commit -- usual for closed-source products -- it says so rather than
+offering a button that cannot work.
 
 ### The local database
 
-`<data>/.web/cves/cves.db` holds the whole CISA known-exploited catalogue
-(about 1,800 CVEs, ~8 MB) plus every CVE anyone has looked up. The exploit
-feed's half-hourly cycle keeps it current, and it only re-pulls from NVD when
-CISA's catalogue version actually changes.
+`<data>/.web/cves/cves.db` is a full copy of NVD, built from NVD's **bulk JSON
+feeds**: static files, no API key, no rate limit. The first build downloads
+about 245 MB and takes a few minutes, newest year first, so this year's CVEs
+are searchable almost immediately and the rest fill in behind them. It ends up
+around 1.3 GB. After that only the rolling "modified" and "recent" files are
+read, every two hours, plus FIRST's daily EPSS file (3 MB); CISA's KEV
+catalogue and the nuclei template list come from the exploit feed's own cycle.
+A build that is interrupted resumes -- a year whose file has not changed is
+skipped.
 
-It exists because NVD allows five requests per thirty seconds without an API
-key and every search costs two of them -- fine for one person clicking around,
-useless for an agent mid-scan, and dead when NVD is. A search confined to the
-known-exploited catalogue is answered by SQL in single-digit milliseconds, with
-filters composed in ways NVD's REST API cannot express ("known exploited, used
-in ransomware, in this vendor's product, above this CVSS"). Anything wider goes
-to NVD live, and whatever comes back is written down on the way through, so the
-corpus grows as the instance is used. The page says which of the two answered.
+The page shows what it holds ("424,876 CVEs · synced 12 min ago") and, while
+the first build runs, a banner saying how far it has got. The agents' search
+says the same thing in its answer, so "no results" is never mistaken for "no
+vulnerabilities".
 
-Set `NVD_API_KEY` (free from nvd.nist.gov) to raise the rate limit tenfold.
-Without one everything still works, just more slowly on live searches.
+Why a local copy: NVD's REST API allows five requests per thirty seconds
+without a key, which is fine for one person clicking around, useless for an
+agent mid-scan, and dead when NVD is. SQL also composes filters that the REST
+API cannot express at all ("known exploited, used in ransomware, in this
+vendor's product, above this CVSS"). The API is now used for exactly one
+thing: a CVE published since the last sync, looked up one record at a time.
+`NVD_API_KEY` is optional and raises that one path's rate limit.
+
+With `STRIX_WEB_FEEDS=0` nothing is fetched at all -- no build, no OSV
+lookups -- and whatever is already stored stays searchable.
 
 ### The agents can use it too
 
@@ -256,9 +276,10 @@ Two tools are available to every scan agent, in every mode:
   where one exists, which is the most useful thing there is for building a
   working exploit.
 
-Both read the same local database, so a known-exploited search costs nothing
-and keeps working when NVD does not. Neither will ever return a CVE that does
-not exist: an unknown id comes back as an error, not an invention.
+Both read the same local database, so a search costs nothing, takes
+milliseconds and keeps working when NVD does not. Neither will ever return a
+CVE that does not exist: an unknown id comes back as an error, not an
+invention.
 
 ### The globe
 
@@ -266,8 +287,9 @@ Each dot is a vulnerability from the feed, placed at its **vendor's
 headquarters** -- the only location these sources actually publish. It is not
 where anything is being exploited; CISA does not say that and NVD does not
 either. Vendors whose headquarters we do not know get no dot rather than an
-invented one, and the panel says how many that leaves out. Hover to hold the
-globe still, click to open the CVE.
+invented one, and the panel says how many that leaves out. Drag to turn it (it
+keeps spinning after a flick), hover a dot for what it is, click to open the
+CVE. The dashboard's globe works the same way.
 
 ## Traffic and evidence
 

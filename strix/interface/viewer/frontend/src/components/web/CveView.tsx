@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Database,
   ExternalLink,
   Flame,
   FlaskConical,
@@ -8,30 +12,37 @@ import {
   Search,
   SlidersHorizontal,
   ShieldAlert,
+  X,
   Zap,
 } from "lucide-react";
 import {
+  CVE_PAGE,
   fetchCve,
+  fetchCveHunt,
+  fetchCveOneDay,
+  fetchCveStatus,
   fetchFeed,
-  launchCveLab,
-  planCveLab,
   searchCves,
+  startCveHunt,
   type CveDetail,
   type CveFilters,
-  type CveLabPlan,
+  type CveHunt,
+  type CveOneDay,
   type CveRow,
+  type CveSyncStatus,
   type FeedPayload,
 } from "@/data/serverSource";
-import { Globe, type GlobeMarker } from "@/components/web/Globe";
+import { Globe } from "@/components/web/Globe";
+import { feedMarkers } from "@/components/web/ExploitFeed";
 import { cn } from "@/lib/utils";
 
 /**
- * The CVE tracker: search the world's vulnerabilities, read one in full, and
- * turn it into a 1-day hunt in the research lab when there is a fix to diff.
+ * The CVE tracker: every published CVE, searched and filtered from this
+ * instance's own copy of NVD, and turned into a 1-day hunt with one click
+ * when there is a fixing commit to diff.
  *
- * Search goes straight to NVD; KEV status, nuclei coverage and EPSS come from
- * what the exploit feed already caches, so the list is enriched without a
- * second round of fetching.
+ * Nothing on this page waits on NVD. The server keeps the copy current in the
+ * background; the page only says how complete it is.
  */
 
 const SEVERITIES = ["critical", "high", "medium", "low"];
@@ -53,29 +64,59 @@ export function CveView({
   onOpenCve: (cve: string | null) => void;
   onOpenRun: (run: string) => void;
 }) {
-  if (cve) return <Detail cve={cve} onBack={() => onOpenCve(null)} onOpenRun={onOpenRun} />;
-  return <Browse onOpenCve={onOpenCve} />;
+  // Held here rather than in the list, so going into a CVE and back lands on
+  // the same page of the same search, and the detail page can open a filtered
+  // list (click a CWE to see every CVE with that weakness).
+  const [filters, setFilters] = useState<CveFilters>({});
+  const filterBy = useCallback(
+    (patch: CveFilters) => {
+      setFilters({ ...patch });
+      onOpenCve(null);
+    },
+    [onOpenCve]
+  );
+
+  if (cve) {
+    return (
+      <Detail
+        cve={cve}
+        onBack={() => onOpenCve(null)}
+        onOpenRun={onOpenRun}
+        onFilter={filterBy}
+      />
+    );
+  }
+  return <Browse filters={filters} setFilters={setFilters} onOpenCve={onOpenCve} />;
 }
 
 // -- the list ------------------------------------------------------------------------
 
-function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
-  // Opens on the known-exploited catalogue: it is the set that matters most,
-  // and it is the one the local database holds completely, so the page is
-  // populated immediately instead of waiting on a rate-limited NVD round trip.
-  // Turning the toggle off searches all of NVD, live.
-  const [filters, setFilters] = useState<CveFilters>({ kev: true });
+function Browse({
+  filters,
+  setFilters,
+  onOpenCve,
+}: {
+  filters: CveFilters;
+  setFilters: React.Dispatch<React.SetStateAction<CveFilters>>;
+  onOpenCve: (cve: string) => void;
+}) {
   const [more, setMore] = useState(false);
   const [rows, setRows] = useState<CveRow[]>([]);
   const [total, setTotal] = useState(0);
-  const [source, setSource] = useState("");
+  const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(true);
+  const [slow, setSlow] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feed, setFeed] = useState<FeedPayload | null>(null);
+  const status = useSyncStatus();
 
-  const set = useCallback((patch: CveFilters) => {
-    setFilters((current) => ({ ...current, ...patch }));
-  }, []);
+  // Any change but paging goes back to the first page.
+  const set = useCallback(
+    (patch: CveFilters) => {
+      setFilters((current) => ({ ...current, start: 0, ...patch }));
+    },
+    [setFilters]
+  );
 
   useEffect(() => {
     void fetchFeed()
@@ -83,42 +124,56 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
       .catch(() => undefined);
   }, []);
 
-  // A live NVD search is rate-limited and can take ten seconds or more, so an
-  // earlier request can still be in flight when a newer one is sent. Without
-  // this guard its late answer would overwrite the newer results, and what you
-  // see would not be what you typed.
+  // Typing fires a request per pause; this keeps a slow answer to an older
+  // query from overwriting the newer one's.
   const latest = useRef(0);
 
   const load = useCallback(async () => {
     const ticket = ++latest.current;
     setBusy(true);
     setError(null);
+    // Skeletons only if the answer is not back almost at once: a flash of
+    // grey bars on every keystroke reads as flicker, not as loading.
+    const timer = window.setTimeout(() => ticket === latest.current && setSlow(true), 120);
     try {
       const found = await searchCves(filters);
       if (ticket !== latest.current) return;
       setRows(found.rows);
       setTotal(found.total);
-      setSource(found.source);
+      setLoaded(true);
     } catch (e) {
       if (ticket !== latest.current) return;
-      setError(e instanceof Error ? e.message : "Could not reach the vulnerability databases.");
+      setError(e instanceof Error ? e.message : "The search failed.");
       setRows([]);
     } finally {
-      if (ticket === latest.current) setBusy(false);
+      window.clearTimeout(timer);
+      if (ticket === latest.current) {
+        setBusy(false);
+        setSlow(false);
+      }
     }
   }, [filters]);
 
-  // Debounced: a live search costs NVD requests, so do not fire per keystroke.
   useEffect(() => {
-    const typing = Boolean(filters.q || filters.product || filters.vendor);
-    const timer = window.setTimeout(() => void load(), typing ? 600 : 0);
+    const typing = Boolean(filters.q || filters.product || filters.vendor || filters.version);
+    const timer = window.setTimeout(() => void load(), typing ? 200 : 0);
     return () => window.clearTimeout(timer);
-  }, [load, filters.q, filters.product, filters.vendor]);
+  }, [load, filters.q, filters.product, filters.vendor, filters.version]);
 
-  const active = useMemo(
-    () => Object.entries(filters).filter(([k, v]) => k !== "start" && v !== "" && v).length,
-    [filters]
-  );
+  // While the database is being built, the totals grow; refresh the first
+  // page as it does so the list is not stuck on whatever it held at load.
+  const written = status?.written ?? 0;
+  const building = status?.state === "building";
+  const refreshed = useRef(0);
+  useEffect(() => {
+    if (!building || written - refreshed.current < 20_000 || (filters.start ?? 0) > 0) return;
+    refreshed.current = written;
+    void load();
+  }, [building, written, load, filters.start]);
+
+  const chips = activeChips(filters);
+  const start = filters.start ?? 0;
+  const showSkeleton = (busy && !loaded) || slow;
 
   return (
     <div className="space-y-5">
@@ -126,23 +181,14 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
         <div>
           <h1 className="text-xl font-semibold text-white">CVE tracker</h1>
           <p className="mt-1 text-xs text-[#888]">
-            Search the National Vulnerability Database, with CISA KEV status, nuclei coverage and
-            EPSS exploit prediction alongside.
+            Every published CVE, with CISA KEV status, nuclei coverage and EPSS exploit
+            prediction alongside — searched on this server, not on NVD.
           </p>
         </div>
-        {source && (
-          <span
-            className="mt-1 shrink-0 rounded bg-white/[0.06] px-2 py-1 text-[10px] text-[#888]"
-            title={
-              source === "local"
-                ? "Answered from this instance's local copy of the known-exploited catalogue — no network, no rate limit."
-                : "Answered live by the National Vulnerability Database."
-            }
-          >
-            {source === "local" ? "local database" : "live from NVD"}
-          </span>
-        )}
+        <SyncBadge status={status} />
       </header>
+
+      <SyncBanner status={status} />
 
       <Watchtower feed={feed} onOpenCve={onOpenCve} />
 
@@ -157,6 +203,7 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
               value={filters.q ?? ""}
               onChange={(e) => set({ q: e.target.value })}
               placeholder="Search by CVE ID or keyword…"
+              aria-label="Search CVEs"
               className="w-full rounded-lg border border-[#2a2a2a] bg-transparent py-2 pl-8 pr-3 text-sm text-white outline-none placeholder:text-[#555] focus:border-[#444]"
             />
           </div>
@@ -177,12 +224,15 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
           <button
             type="button"
             onClick={() => setMore((v) => !v)}
+            aria-expanded={more}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#2a2a2a] px-3 py-2 text-xs text-[#999] transition-colors hover:text-white"
           >
             <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
             Filters
-            {active > 0 && (
-              <span className="rounded bg-white/[0.12] px-1 text-[10px] text-white">{active}</span>
+            {chips.length > 0 && (
+              <span className="rounded bg-white/[0.12] px-1 text-[10px] text-white">
+                {chips.length}
+              </span>
             )}
           </button>
         </div>
@@ -191,7 +241,7 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
           <div className="grid gap-2 rounded-lg border border-[#222] px-3 py-3 sm:grid-cols-2 lg:grid-cols-4">
             <Field
               label="Product"
-              hint="Matches NVD's CPE catalogue, not the text — finds bugs in it, not mentions of it."
+              hint="Matches the software NVD lists as affected, not the text — finds bugs in it, not mentions of it."
             >
               <input
                 value={filters.product ?? ""}
@@ -208,7 +258,10 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
                 className={FIELD}
               />
             </Field>
-            <Field label="Version" hint="Only CVEs whose affected range covers it.">
+            <Field
+              label="Version"
+              hint="With a product or vendor: only CVEs whose affected range covers this version."
+            >
               <input
                 value={filters.version ?? ""}
                 onChange={(e) => set({ version: e.target.value })}
@@ -234,6 +287,7 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
                 <option value="7" className="bg-[#111]">Last 7 days</option>
                 <option value="30" className="bg-[#111]">Last 30 days</option>
                 <option value="90" className="bg-[#111]">Last 90 days</option>
+                <option value="365" className="bg-[#111]">Last year</option>
               </select>
             </Field>
             <Field label="Minimum CVSS">
@@ -270,19 +324,34 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
               </Toggle>
             </Field>
             <p className="text-[10px] leading-relaxed text-[#666] sm:col-span-2 lg:col-span-4">
-              CVSS, EPSS and ransomware filters need the local database, which holds the whole
-              known-exploited catalogue — turn on <span className="text-[#999]">Known exploited</span>{" "}
-              to use them. Everything else is answered live by NVD.
-              {active > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setFilters({})}
-                  className="ml-2 text-[#999] underline hover:text-white"
-                >
-                  Clear all
-                </button>
-              )}
+              Every filter works on the whole database and they all combine. Click a{" "}
+              <span className="text-[#999]">KEV</span>, <span className="text-[#999]">nuclei</span>{" "}
+              or severity tag in the list to filter by it.
             </p>
+          </div>
+        )}
+
+        {chips.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {chips.map((chip) => (
+              <button
+                key={chip.key}
+                type="button"
+                onClick={() => set(chip.clear)}
+                className="inline-flex items-center gap-1 rounded-full border border-[#2a2a2a] bg-white/[0.04] py-0.5 pl-2.5 pr-1.5 text-[11px] text-[#ccc] transition-colors hover:border-[#444] hover:text-white"
+                title="Remove this filter"
+              >
+                {chip.label}
+                <X className="h-3 w-3 text-[#777]" aria-hidden="true" />
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setFilters({})}
+              className="px-1.5 text-[11px] text-[#777] underline-offset-2 hover:text-white hover:underline"
+            >
+              Clear all
+            </button>
           </div>
         )}
       </div>
@@ -294,77 +363,340 @@ function Browse({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
       ) : (
         <div className="rounded-lg border border-[#222]">
           <div className="flex items-center gap-2 border-b border-[#1d1d1d] px-4 py-2 text-[11px] text-[#666]">
-            <span className="w-[120px] shrink-0">CVE ID</span>
+            <span className="w-[128px] shrink-0">CVE ID</span>
             <span className="w-[72px] shrink-0">Severity</span>
             <span className="w-[44px] shrink-0 text-right">CVSS</span>
             <span className="w-[56px] shrink-0 text-right">EPSS</span>
             <span className="w-[86px] shrink-0 pl-3">Published</span>
             <span className="min-w-0 flex-1 pl-2">Description</span>
-            {busy ? (
+            {busy && loaded ? (
               <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
-            ) : (
-              <span className="shrink-0 tabular-nums">{NUMBER.format(total)}</span>
-            )}
+            ) : null}
           </div>
-          {rows.length === 0 && !busy ? (
+          {showSkeleton ? (
+            <SkeletonRows />
+          ) : rows.length === 0 ? (
             <p className="px-4 py-12 text-center text-xs leading-relaxed text-[#777]">
               Nothing matched.
-              {filters.kev ? (
-                <>
-                  {" "}
-                  This is only the known-exploited catalogue — turn{" "}
-                  <span className="text-[#aaa]">Known exploited</span> off to search all of NVD.
-                </>
-              ) : (
-                " Try a product name, a vendor, or a CVE id."
-              )}
+              {chips.length > 0 ? " Remove a filter above to widen the search." : ""}
+              {status && !status.built
+                ? " The database is still being built, so older CVEs may not be in it yet."
+                : ""}
             </p>
           ) : (
-            <ul className="divide-y divide-[#161616]">
+            <ul className="divide-y divide-[#161616]" aria-busy={busy}>
               {rows.map((row) => (
-                <li key={row.cve}>
-                  <button
-                    type="button"
-                    onClick={() => onOpenCve(row.cve)}
-                    className="flex w-full items-center gap-2 px-4 py-2.5 text-left transition-colors hover:bg-white/[0.03]"
-                  >
-                    <span className="w-[120px] shrink-0 font-mono text-[11px] text-[#ccc]">
-                      {row.cve}
-                    </span>
-                    <span
-                      className={cn(
-                        "w-[72px] shrink-0 text-[10px] font-medium uppercase",
-                        SEVERITY_TEXT[row.severity] ?? "text-[#777]"
-                      )}
-                    >
-                      {row.severity === "unknown" ? "—" : row.severity}
-                    </span>
-                    <span className="w-[44px] shrink-0 text-right text-xs tabular-nums text-[#ddd]">
-                      {row.score ?? "—"}
-                    </span>
-                    <span className="w-[56px] shrink-0 text-right text-[11px] tabular-nums text-[#999]">
-                      {row.epss ? `${(row.epss.score * 100).toFixed(1)}%` : "—"}
-                    </span>
-                    <span className="w-[86px] shrink-0 pl-3 text-[11px] tabular-nums text-[#777]">
-                      {row.published}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate pl-2 text-xs text-[#aaa]">
-                      {row.description}
-                    </span>
-                    <span className="flex shrink-0 gap-1">
-                      {row.kev && <Tag tone="orange" icon={ShieldAlert}>KEV</Tag>}
-                      {row.nuclei && <Tag tone="sky" icon={Zap}>nuclei</Tag>}
-                    </span>
-                  </button>
-                </li>
+                <Row key={row.cve} row={row} onOpen={onOpenCve} onFilter={set} />
               ))}
             </ul>
+          )}
+          {loaded && total > 0 && (
+            <Pager
+              start={start}
+              shown={rows.length}
+              total={total}
+              busy={busy}
+              onPage={(next) => set({ start: next })}
+            />
           )}
         </div>
       )}
     </div>
   );
 }
+
+function Row({
+  row,
+  onOpen,
+  onFilter,
+}: {
+  row: CveRow;
+  onOpen: (cve: string) => void;
+  onFilter: (patch: CveFilters) => void;
+}) {
+  // A div rather than a button: the tags inside are buttons of their own, and
+  // a button may not contain another.
+  const filter = (patch: CveFilters) => (e: React.MouseEvent) => {
+    e.stopPropagation();
+    onFilter(patch);
+  };
+  return (
+    <li>
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onOpen(row.cve)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onOpen(row.cve);
+          }
+        }}
+        className="flex w-full cursor-pointer items-center gap-2 px-4 py-2.5 text-left outline-none transition-colors hover:bg-white/[0.03] focus-visible:bg-white/[0.05]"
+      >
+        <span className="w-[128px] shrink-0 font-mono text-[11px] text-[#ccc]">{row.cve}</span>
+        <span className="w-[72px] shrink-0">
+          {row.severity === "unknown" ? (
+            <span className="text-[10px] text-[#555]">—</span>
+          ) : (
+            <button
+              type="button"
+              onClick={filter({ severity: row.severity })}
+              title={`Only ${row.severity}`}
+              className={cn(
+                "rounded text-[10px] font-medium uppercase underline-offset-2 hover:underline",
+                SEVERITY_TEXT[row.severity] ?? "text-[#777]"
+              )}
+            >
+              {row.severity}
+            </button>
+          )}
+        </span>
+        <span className="w-[44px] shrink-0 text-right text-xs tabular-nums text-[#ddd]">
+          {row.score ?? "—"}
+        </span>
+        <span className="w-[56px] shrink-0 text-right text-[11px] tabular-nums text-[#999]">
+          {row.epss ? `${(row.epss.score * 100).toFixed(1)}%` : "—"}
+        </span>
+        <span className="w-[86px] shrink-0 pl-3 text-[11px] tabular-nums text-[#777]">
+          {row.published}
+        </span>
+        <span className="min-w-0 flex-1 truncate pl-2 text-xs text-[#aaa]">{row.description}</span>
+        <span className="flex shrink-0 gap-1">
+          {row.kev && (
+            <Tag tone="orange" icon={ShieldAlert} onClick={filter({ kev: true })} title="Only known exploited">
+              KEV
+            </Tag>
+          )}
+          {row.nuclei && (
+            <Tag tone="sky" icon={Zap} onClick={filter({ nuclei: true })} title="Only with a nuclei template">
+              nuclei
+            </Tag>
+          )}
+        </span>
+      </div>
+    </li>
+  );
+}
+
+function SkeletonRows({ count = 12 }: { count?: number }) {
+  return (
+    <ul className="divide-y divide-[#161616]" aria-label="Loading">
+      {Array.from({ length: count }, (_, i) => (
+        <li key={i} className="flex items-center gap-2 px-4 py-[13px]">
+          <Bone className="h-3 w-[112px]" />
+          <Bone className="ml-4 h-2.5 w-[48px]" />
+          <Bone className="ml-6 h-3 w-[28px]" />
+          <Bone className="ml-6 h-3 w-[36px]" />
+          <Bone className="ml-5 h-3 w-[70px]" />
+          <Bone className="ml-3 h-3 flex-1" style={{ maxWidth: `${55 + ((i * 37) % 40)}%` }} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Bone({ className, style }: { className?: string; style?: React.CSSProperties }) {
+  return <span className={cn("block animate-pulse rounded bg-white/[0.07]", className)} style={style} />;
+}
+
+function Pager({
+  start,
+  shown,
+  total,
+  busy,
+  onPage,
+}: {
+  start: number;
+  shown: number;
+  total: number;
+  busy: boolean;
+  onPage: (start: number) => void;
+}) {
+  const first = shown ? start + 1 : 0;
+  const last = start + shown;
+  const page = Math.floor(start / CVE_PAGE) + 1;
+  const pages = Math.max(1, Math.ceil(total / CVE_PAGE));
+  return (
+    <div className="flex items-center justify-between gap-3 border-t border-[#1d1d1d] px-4 py-2 text-[11px] text-[#777]">
+      <span className="tabular-nums">
+        {NUMBER.format(first)}–{NUMBER.format(last)} of{" "}
+        <span className="text-[#bbb]">{NUMBER.format(total)}</span>
+      </span>
+      <span className="flex items-center gap-1">
+        <span className="mr-2 tabular-nums">
+          page {NUMBER.format(page)} of {NUMBER.format(pages)}
+        </span>
+        <PageButton disabled={busy || start === 0} onClick={() => onPage(0)} label="First page">
+          <ChevronLeft className="h-3 w-3" aria-hidden="true" />
+          <ChevronLeft className="-ml-2 h-3 w-3" aria-hidden="true" />
+        </PageButton>
+        <PageButton
+          disabled={busy || start === 0}
+          onClick={() => onPage(Math.max(0, start - CVE_PAGE))}
+          label="Previous page"
+        >
+          <ChevronLeft className="h-3 w-3" aria-hidden="true" />
+        </PageButton>
+        <PageButton
+          disabled={busy || last >= total}
+          onClick={() => onPage(start + CVE_PAGE)}
+          label="Next page"
+        >
+          <ChevronRight className="h-3 w-3" aria-hidden="true" />
+        </PageButton>
+      </span>
+    </div>
+  );
+}
+
+function PageButton({
+  disabled,
+  onClick,
+  label,
+  children,
+}: {
+  disabled: boolean;
+  onClick: () => void;
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+      className="inline-flex h-6 min-w-6 items-center justify-center rounded border border-[#2a2a2a] px-1.5 text-[#bbb] transition-colors hover:text-white disabled:opacity-30"
+    >
+      {children}
+    </button>
+  );
+}
+
+/** The active filters as removable chips, so it is plain what is applied. */
+function activeChips(f: CveFilters): { key: string; label: string; clear: CveFilters }[] {
+  const chips: { key: string; label: string; clear: CveFilters }[] = [];
+  if (f.q) chips.push({ key: "q", label: `“${f.q}”`, clear: { q: "" } });
+  if (f.severity) chips.push({ key: "severity", label: f.severity, clear: { severity: "" } });
+  if (f.kev) chips.push({ key: "kev", label: "known exploited", clear: { kev: false } });
+  if (f.ransomware) chips.push({ key: "ransomware", label: "ransomware", clear: { ransomware: false } });
+  if (f.nuclei) chips.push({ key: "nuclei", label: "nuclei template", clear: { nuclei: false } });
+  if (f.product) chips.push({ key: "product", label: `product: ${f.product}`, clear: { product: "" } });
+  if (f.vendor) chips.push({ key: "vendor", label: `vendor: ${f.vendor}`, clear: { vendor: "" } });
+  if (f.version) chips.push({ key: "version", label: `version ${f.version}`, clear: { version: "" } });
+  if (f.cwe) chips.push({ key: "cwe", label: f.cwe, clear: { cwe: "" } });
+  if (f.days) chips.push({ key: "days", label: `last ${f.days} days`, clear: { days: 0 } });
+  if (f.minScore) chips.push({ key: "minScore", label: `CVSS ≥ ${f.minScore}`, clear: { minScore: 0 } });
+  if (f.minEpss) chips.push({ key: "minEpss", label: `EPSS ≥ ${f.minEpss}`, clear: { minEpss: 0 } });
+  return chips;
+}
+
+// -- how complete the local copy is ------------------------------------------------
+
+function useSyncStatus(): CveSyncStatus | null {
+  const [status, setStatus] = useState<CveSyncStatus | null>(null);
+  useEffect(() => {
+    let live = true;
+    let timer = 0;
+    const tick = async () => {
+      try {
+        const next = await fetchCveStatus();
+        if (!live) return;
+        setStatus(next);
+        const working = next.state === "building" || next.state === "updating";
+        timer = window.setTimeout(() => void tick(), working ? 4000 : 60_000);
+      } catch {
+        if (live) timer = window.setTimeout(() => void tick(), 15_000);
+      }
+    };
+    void tick();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
+  return status;
+}
+
+function SyncBadge({ status }: { status: CveSyncStatus | null }) {
+  if (!status) return <Bone className="mt-1 h-5 w-40" />;
+  const updating = status.state === "updating";
+  return (
+    <span
+      className="mt-1 inline-flex shrink-0 items-center gap-1.5 rounded bg-white/[0.06] px-2 py-1 text-[10px] text-[#888]"
+      title={
+        status.synced_at
+          ? `Last brought up to date from NVD's feeds at ${status.synced_at}.`
+          : "Not synced from NVD yet."
+      }
+    >
+      {updating ? (
+        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+      ) : (
+        <Database className="h-3 w-3" aria-hidden="true" />
+      )}
+      {NUMBER.format(status.counts.cves)} CVEs
+      {status.synced_at && !updating ? ` · synced ${ago(status.synced_at)}` : ""}
+      {updating ? " · updating" : ""}
+    </span>
+  );
+}
+
+function SyncBanner({ status }: { status: CveSyncStatus | null }) {
+  if (!status) return null;
+  if (status.state === "off" && !status.built) {
+    return (
+      <p className="rounded-lg border border-[#2a2a2a] px-4 py-3 text-[11px] leading-relaxed text-[#999]">
+        Outbound feeds are off on this server (<code>STRIX_WEB_FEEDS=0</code>), so the CVE
+        database only holds what has been looked up by hand.
+      </p>
+    );
+  }
+  if (status.state === "failed" && !status.built) {
+    return (
+      <p className="rounded-lg border border-amber-500/30 bg-amber-500/[0.05] px-4 py-3 text-[11px] leading-relaxed text-amber-300">
+        Building the CVE database stopped: {status.error ?? "unknown error"}. It retries on its own
+        within two hours; what has been loaded so far is searchable.
+      </p>
+    );
+  }
+  if (status.state !== "building") return null;
+  const done = status.feeds_done ?? 0;
+  const all = status.feeds_total ?? 1;
+  const pct = Math.round((done / all) * 100);
+  return (
+    <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.04] px-4 py-3">
+      <p className="flex items-center gap-2 text-[11px] text-sky-200">
+        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+        Building the local CVE database from NVD&rsquo;s yearly feeds, newest first
+        {status.current && /^\d{4}$/.test(status.current) ? ` — now ${status.current}` : ""}.{" "}
+        {NUMBER.format(status.counts.cves)} CVEs searchable so far.
+      </p>
+      <div className="mt-2 h-1 rounded-full bg-white/[0.06]">
+        <div
+          className="h-1 rounded-full bg-sky-400/70 transition-[width] duration-700"
+          style={{ width: `${Math.max(3, pct)}%` }}
+        />
+      </div>
+      <p className="mt-1.5 text-[10px] text-[#777]">
+        One-time download of about 245 MB; afterwards only the day&rsquo;s changes are fetched.
+      </p>
+    </div>
+  );
+}
+
+function ago(iso: string): string {
+  const seconds = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (!Number.isFinite(seconds)) return "";
+  if (seconds < 90) return "just now";
+  if (seconds < 3600 * 1.5) return `${Math.round(seconds / 60)} min ago`;
+  if (seconds < 86400 * 1.5) return `${Math.round(seconds / 3600)} h ago`;
+  return `${Math.round(seconds / 86400)} days ago`;
+}
+
+// -- small parts ---------------------------------------------------------------------
 
 const FIELD =
   "w-full rounded border border-[#2a2a2a] bg-transparent px-2 py-1.5 text-xs text-white outline-none placeholder:text-[#555] focus:border-[#444]";
@@ -399,6 +731,7 @@ function Toggle({
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={on}
       className={cn(
         "inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs transition-colors",
         on
@@ -419,52 +752,46 @@ function Watchtower({
   feed: FeedPayload | null;
   onOpenCve: (cve: string) => void;
 }) {
-  const markers: GlobeMarker[] = useMemo(() => {
-    if (!feed) return [];
-    return feed.items
-      .filter((item) => item.where)
-      .slice(0, 48)
-      .map((item, i) => ({
-        id: item.cve,
-        lat: item.where!.lat,
-        lon: item.where!.lon,
-        label: item.cve,
-        sub: `${item.vendor || "unknown vendor"} · ${item.where!.place}`,
-        severity: item.severity,
-        hot: i < 6,
-      }));
-  }, [feed]);
+  const markers = useMemo(() => feedMarkers(feed), [feed]);
 
-  if (!feed || feed.enabled === false) return null;
-  const unplaced = feed.items.length - markers.length;
+  if (feed && feed.enabled === false) return null;
+  const unplaced = feed ? feed.items.length - markers.length : 0;
 
   return (
     <section className="relative overflow-hidden rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)]">
-      <div className="grid lg:grid-cols-[1fr_minmax(0,380px)]">
+      <div className="grid lg:grid-cols-[1fr_minmax(0,420px)]">
         <div className="px-5 py-5">
           <p className="text-xs text-[#888]">Newest vulnerability detections</p>
           <div className="mt-3 flex gap-7">
             <div>
-              <p className="text-3xl font-semibold tabular-nums text-white">
-                {feed.counts.last_7_days === undefined
-                  ? "—"
-                  : NUMBER.format(feed.counts.last_7_days)}
-              </p>
-              <p className="text-[11px] text-[#666]">in last 7 days</p>
+              {feed ? (
+                <p className="text-3xl font-semibold tabular-nums text-white">
+                  {feed.counts.last_7_days === undefined
+                    ? "—"
+                    : NUMBER.format(feed.counts.last_7_days)}
+                </p>
+              ) : (
+                <Bone className="h-9 w-16" />
+              )}
+              <p className="mt-0.5 text-[11px] text-[#666]">in last 7 days</p>
             </div>
             <div>
-              <p className="text-3xl font-semibold tabular-nums text-white">
-                {feed.counts.kev_total === undefined ? "—" : NUMBER.format(feed.counts.kev_total)}
-              </p>
-              <p className="text-[11px] text-[#666]">known exploited</p>
+              {feed ? (
+                <p className="text-3xl font-semibold tabular-nums text-white">
+                  {feed.counts.kev_total === undefined ? "—" : NUMBER.format(feed.counts.kev_total)}
+                </p>
+              ) : (
+                <Bone className="h-9 w-20" />
+              )}
+              <p className="mt-0.5 text-[11px] text-[#666]">known exploited</p>
             </div>
           </div>
           <p className="mt-5 max-w-sm text-[11px] leading-relaxed text-[#777]">
             Each dot is a vulnerability in the feed, placed at its{" "}
             <span className="text-[#aaa]">vendor&rsquo;s headquarters</span> — the only location
-            these sources actually publish. It is not where anything is being exploited. Hover to
-            hold the globe still, click to open the CVE.
-            {unplaced > 0 && (
+            these sources actually publish. It is not where anything is being exploited. Drag to
+            spin the globe, click a dot to open the CVE.
+            {unplaced > 0 && feed && (
               <>
                 {" "}
                 <span className="text-[#666]">
@@ -474,9 +801,10 @@ function Watchtower({
             )}
           </p>
         </div>
-        <div className="relative min-h-[260px]">
+        <div className="relative min-h-[300px]">
           <Globe
-            className="absolute inset-x-0 bottom-0 h-[300px]"
+            className="absolute inset-0 h-full w-full"
+            framing="full"
             markers={markers}
             onSelect={(m) => onOpenCve(m.id)}
           />
@@ -492,10 +820,12 @@ function Detail({
   cve,
   onBack,
   onOpenRun,
+  onFilter,
 }: {
   cve: string;
   onBack: () => void;
   onOpenRun: (run: string) => void;
+  onFilter: (patch: CveFilters) => void;
 }) {
   const [data, setData] = useState<CveDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -528,7 +858,7 @@ function Detail({
           {error}
         </p>
       ) : !data ? (
-        <p className="py-12 text-center text-xs text-[#777]">Loading {cve}…</p>
+        <DetailSkeleton cve={cve} />
       ) : (
         <>
           <header>
@@ -561,9 +891,21 @@ function Detail({
                   {(data.epss.score * 100).toFixed(1)}% EPSS
                 </span>
               )}
-              {data.kev && <Tag tone="orange" icon={ShieldAlert}>known exploited</Tag>}
-              {data.kev?.ransomware && <Tag tone="rose" icon={Flame}>ransomware</Tag>}
-              {data.nuclei && <Tag tone="sky" icon={Zap}>nuclei template</Tag>}
+              {data.kev && (
+                <Tag tone="orange" icon={ShieldAlert} onClick={() => onFilter({ kev: true })} title="Every known-exploited CVE">
+                  known exploited
+                </Tag>
+              )}
+              {data.kev?.ransomware && (
+                <Tag tone="rose" icon={Flame} onClick={() => onFilter({ ransomware: true })} title="Every CVE used in ransomware">
+                  ransomware
+                </Tag>
+              )}
+              {data.nuclei && (
+                <Tag tone="sky" icon={Zap} onClick={() => onFilter({ nuclei: true })} title="Every CVE with a nuclei template">
+                  nuclei template
+                </Tag>
+              )}
               <span className="ml-auto text-[11px] text-[#666]">
                 published {data.published}
                 {data.modified && data.modified !== data.published && ` · updated ${data.modified}`}
@@ -579,12 +921,15 @@ function Detail({
               {data.weaknesses.length > 0 && (
                 <p className="mt-3 flex flex-wrap gap-1.5">
                   {data.weaknesses.map((cwe) => (
-                    <span
+                    <button
                       key={cwe}
-                      className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-[#aaa]"
+                      type="button"
+                      onClick={() => onFilter({ cwe })}
+                      title={`Every CVE with ${cwe}`}
+                      className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-[#aaa] transition-colors hover:bg-white/[0.12] hover:text-white"
                     >
                       {cwe}
-                    </span>
+                    </button>
                   ))}
                 </p>
               )}
@@ -594,7 +939,11 @@ function Detail({
                 <>
                   <div className="flex items-baseline justify-between">
                     <span className="text-xs text-[#888]">
-                      {data.vector.startsWith("CVSS:4") ? "CVSS 4.0" : "CVSS 3.x"}
+                      {data.vector.startsWith("CVSS:4")
+                        ? "CVSS 4.0"
+                        : data.vector.startsWith("CVSS:3")
+                          ? "CVSS 3.x"
+                          : "CVSS 2.0"}
                     </span>
                     <span className="text-sm text-white">
                       {data.score} <span className="text-[#666]">/ 10</span>
@@ -637,13 +986,36 @@ function Detail({
                   <tbody className="text-[#bbb]">
                     {data.affected.slice(0, 20).map((row, i) => (
                       <tr key={i} className="border-t border-[#161616]">
-                        <td className="py-1.5 pr-4">{row.vendor}</td>
-                        <td className="py-1.5 pr-4">{row.product}</td>
+                        <td className="py-1.5 pr-4">
+                          <button
+                            type="button"
+                            onClick={() => onFilter({ vendor: row.vendor })}
+                            className="hover:text-white hover:underline"
+                            title={`Every CVE from ${row.vendor}`}
+                          >
+                            {row.vendor}
+                          </button>
+                        </td>
+                        <td className="py-1.5 pr-4">
+                          <button
+                            type="button"
+                            onClick={() => onFilter({ product: row.product, vendor: row.vendor })}
+                            className="hover:text-white hover:underline"
+                            title={`Every CVE in ${row.product}`}
+                          >
+                            {row.product}
+                          </button>
+                        </td>
                         <td className="py-1.5 font-mono text-[11px] text-[#999]">{row.versions}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                {data.affected.length > 20 && (
+                  <p className="mt-2 text-[10px] text-[#666]">
+                    and {data.affected.length - 20} more entries.
+                  </p>
+                )}
               </div>
             </Card>
           )}
@@ -673,13 +1045,125 @@ function Detail({
   );
 }
 
-/** Build a 1-day in the research lab, when there is a fixing commit to diff. */
-function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) => void }) {
-  const [plan, setPlan] = useState<CveLabPlan | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
+function DetailSkeleton({ cve }: { cve: string }) {
+  return (
+    <div className="space-y-5" aria-label={`Loading ${cve}`}>
+      <div>
+        <h1 className="font-mono text-2xl font-semibold text-white/60">{cve}</h1>
+        <div className="mt-3 flex gap-2">
+          <Bone className="h-5 w-16" />
+          <Bone className="h-5 w-20" />
+          <Bone className="h-5 w-24" />
+        </div>
+      </div>
+      <Bone className="h-[74px] w-full rounded-xl" />
+      <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
+        <div className="space-y-2 rounded-xl border border-[#222] px-4 py-4">
+          <Bone className="h-2.5 w-24" />
+          <Bone className="mt-3 h-3 w-full" />
+          <Bone className="h-3 w-[92%]" />
+          <Bone className="h-3 w-[78%]" />
+        </div>
+        <div className="space-y-2 rounded-xl border border-[#222] px-4 py-4">
+          <Bone className="h-2.5 w-16" />
+          <Bone className="mt-3 h-1 w-full" />
+          <Bone className="h-3 w-[85%]" />
+        </div>
+      </div>
+      <div className="space-y-2 rounded-xl border border-[#222] px-4 py-4">
+        <Bone className="h-2.5 w-32" />
+        {[0, 1, 2, 3].map((i) => (
+          <Bone key={i} className="mt-2 h-3 w-full" />
+        ))}
+      </div>
+    </div>
+  );
+}
 
-  if (!cve.one_day) {
+// -- the one-click 1-day ---------------------------------------------------------------
+
+const STAGES: { key: CveHunt["stage"]; label: string }[] = [
+  { key: "cloning", label: "Clone" },
+  { key: "deploying", label: "Deploy vulnerable build" },
+  { key: "launching", label: "Start agents" },
+  { key: "running", label: "Agents building the PoC" },
+];
+
+/**
+ * One button: the server clones the repository, has the setup agent deploy
+ * the vulnerable commit, and starts agents writing the proof-of-concept.
+ * This panel only follows along, and opens the run when the agents start.
+ */
+function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) => void }) {
+  const [plan, setPlan] = useState<CveOneDay | null>(cve.one_day);
+  const [checked, setChecked] = useState(cve.osv_checked);
+  const [hunt, setHunt] = useState<CveHunt | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Only a hunt started from this page jumps to its run; opening a CVE whose
+  // hunt is already running should not whisk you away.
+  const clicked = useRef(false);
+
+  // OSV is asked the first time anyone opens the CVE, after the page shows.
+  useEffect(() => {
+    setPlan(cve.one_day);
+    setChecked(cve.osv_checked);
+    if (cve.osv_checked) return;
+    let live = true;
+    void fetchCveOneDay(cve.cve)
+      .then((r) => {
+        if (!live) return;
+        setPlan(r.one_day);
+        setChecked(true);
+      })
+      .catch(() => live && setChecked(true));
+    return () => {
+      live = false;
+    };
+  }, [cve]);
+
+  // Pick up a hunt already under way, then follow it until the agents start.
+  useEffect(() => {
+    let live = true;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const next = await fetchCveHunt(cve.cve);
+        if (!live) return;
+        setHunt(next);
+        if (next?.state === "working") timer = window.setTimeout(() => void poll(), 2000);
+      } catch {
+        if (live) timer = window.setTimeout(() => void poll(), 5000);
+      }
+    };
+    void poll();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [cve.cve, busy]);
+
+  useEffect(() => {
+    if (clicked.current && hunt?.state === "running" && hunt.run) {
+      clicked.current = false;
+      onOpenRun(hunt.run);
+    }
+  }, [hunt, onOpenRun]);
+
+  if (!checked) {
+    return (
+      <section className="flex items-center gap-3 rounded-xl border border-[#222] px-4 py-3.5" aria-label="Looking for a fixing commit">
+        <FlaskConical className="h-4 w-4 shrink-0 text-[#555]" aria-hidden="true" />
+        <div className="flex-1 space-y-1.5">
+          <Bone className="h-3 w-52" />
+          <Bone className="h-2.5 w-80 max-w-full" />
+        </div>
+        <Bone className="h-7 w-28" />
+      </section>
+    );
+  }
+
+  if (!plan) {
     return (
       <section className="rounded-xl border border-[#222] px-4 py-3">
         <p className="text-xs text-[#888]">
@@ -692,52 +1176,108 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
 
   const start = async () => {
     setBusy(true);
-    setNote(null);
+    setError(null);
+    clicked.current = true;
     try {
-      const prepared = await planCveLab(cve.cve);
-      setPlan(prepared);
-      if (!prepared.ready) {
-        setNote(
-          prepared.created
-            ? `Cloning ${prepared.repo} into the lab. Start the hunt once it is ready.`
-            : `The lab is still preparing ${prepared.project_name}.`
-        );
-        return;
-      }
-      const { run } = await launchCveLab(cve.cve);
-      onOpenRun(run);
+      setHunt(await startCveHunt(cve.cve));
     } catch (e) {
-      setNote(e instanceof Error ? e.message : "Could not set that up in the lab.");
+      clicked.current = false;
+      setError(e instanceof Error ? e.message : "Could not start the hunt.");
     } finally {
       setBusy(false);
     }
   };
+
+  const working = hunt?.state === "working";
+  const reached = hunt ? STAGES.findIndex((s) => s.key === hunt.stage) : -1;
+  const lastNote = hunt?.notes?.[hunt.notes.length - 1]?.text;
 
   return (
     <section className="rounded-xl border border-[#262626] bg-[rgba(255,255,255,0.02)] px-4 py-3.5">
       <div className="flex flex-wrap items-center gap-3">
         <FlaskConical className="h-4 w-4 shrink-0 text-[#888]" aria-hidden="true" />
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-medium text-white">Build a 1-day in the research lab</p>
+          <p className="text-xs font-medium text-white">Build a 1-day proof-of-concept</p>
           <p className="mt-0.5 truncate font-mono text-[11px] text-[#777]">
-            {cve.one_day.repo} @ {cve.one_day.fix.slice(0, 12)}
+            {plan.repo} @ {plan.fix.slice(0, 12)}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void start()}
-          disabled={busy}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
-        >
-          {busy && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
-          {plan && !plan.ready ? "Check again" : "Set up the hunt"}
-        </button>
+        {hunt?.state === "running" && hunt.run ? (
+          <button
+            type="button"
+            onClick={() => onOpenRun(hunt.run!)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90"
+          >
+            Open the run
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void start()}
+            disabled={busy || working}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
+          >
+            {(busy || working) && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+            {working ? "Working…" : hunt?.state === "failed" ? "Try again" : "Build the PoC"}
+          </button>
+        )}
       </div>
-      <p className="mt-2.5 text-[11px] leading-relaxed text-[#777]">
-        The lab clones the repository, checks out this commit and its parent, and sets an agent on
-        the diff — reproduce the bug, test the fix, then hunt bypasses and variants.
-      </p>
-      {note && <p className="mt-2 text-[11px] text-amber-400">{note}</p>}
+
+      {hunt ? (
+        <>
+          <ol className="mt-3 grid gap-1.5 sm:grid-cols-4">
+            {STAGES.map((stage, i) => {
+              const done = hunt.state === "running" ? true : i < reached;
+              const now = working && i === reached;
+              const failed = hunt.state === "failed" && i === Math.max(reached, 0);
+              return (
+                <li
+                  key={stage.key}
+                  className={cn(
+                    "flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-[11px]",
+                    failed
+                      ? "border-rose-500/30 text-rose-300"
+                      : done
+                        ? "border-emerald-500/25 text-emerald-300"
+                        : now
+                          ? "border-sky-500/30 text-sky-200"
+                          : "border-[#222] text-[#666]"
+                  )}
+                >
+                  {failed ? (
+                    <X className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  ) : done ? (
+                    <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  ) : now ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <span className="h-3 w-3 shrink-0 rounded-full border border-current opacity-50" />
+                  )}
+                  <span className="truncate">{stage.label}</span>
+                </li>
+              );
+            })}
+          </ol>
+          {hunt.state === "failed" ? (
+            <p className="mt-2 text-[11px] text-rose-300">{hunt.error}</p>
+          ) : lastNote ? (
+            <p className="mt-2 text-[11px] text-[#888]">{lastNote}</p>
+          ) : null}
+          {hunt.deployed === false && hunt.state !== "failed" && (
+            <p className="mt-1 text-[11px] text-amber-400/90">
+              The app could not be deployed, so the agents work from the source: a harness that
+              triggers the bug at the vulnerable commit and not at the fix.
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="mt-2.5 text-[11px] leading-relaxed text-[#777]">
+          One click, no further questions: the lab clones the repository, an agent works out how to
+          deploy the vulnerable commit, then agents reproduce the bug, write a runnable exploit and
+          check it against the fix.
+        </p>
+      )}
+      {error && <p className="mt-2 text-[11px] text-rose-300">{error}</p>}
     </section>
   );
 }
@@ -770,6 +1310,7 @@ function Select({
     <select
       value={value}
       onChange={(e) => onChange(e.target.value)}
+      aria-label={empty}
       className="rounded-lg border border-[#2a2a2a] bg-transparent px-3 py-2 text-xs text-[#ddd] outline-none focus:border-[#444]"
     >
       <option value="" className="bg-[#111]">
@@ -794,21 +1335,35 @@ function Tag({
   children,
   tone,
   icon: Icon,
+  onClick,
+  title,
 }: {
   children: React.ReactNode;
   tone: string;
   icon?: typeof Flame;
+  onClick?: (e: React.MouseEvent) => void;
+  title?: string;
 }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
-        TAG_TONE[tone] ?? TAG_TONE.sky
-      )}
-    >
+  const style = cn(
+    "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+    TAG_TONE[tone] ?? TAG_TONE.sky
+  );
+  const body = (
+    <>
       {Icon && <Icon className="h-2.5 w-2.5" aria-hidden="true" />}
       {children}
-    </span>
+    </>
+  );
+  if (!onClick) return <span className={style}>{body}</span>;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className={cn(style, "transition-[filter] hover:brightness-150")}
+    >
+      {body}
+    </button>
   );
 }
 

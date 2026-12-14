@@ -189,6 +189,8 @@ class WebState:
         # The CVE tracker, over a local database the feed's cycle keeps fed.
         self.cves = cves.CveTracker(data_dir)
         self.feeds.tracker = self.cves
+        # One-click 1-days: clone, deploy and hand a CVE's fix to the agents.
+        self.hunts = cve_lab.Hunts(data_dir, self.lab, self.cves)
 
     # -- run helpers -----------------------------------------------------------
 
@@ -671,7 +673,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"verified": True, "email": None})
             elif path == "/api/runs":
                 self._send_json(HTTPStatus.OK, state.runs_payload())
-            elif path in {"/api/cve", "/api/cve/search", "/api/cve/lab"}:
+            elif path in {"/api/cve", "/api/cve/search", "/api/cve/status", "/api/cve/osv",
+                          "/api/cve/hunt"}:  # fmt: skip
                 self._cve_get(path, query)
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
@@ -939,15 +942,17 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
                           "/api/goals/waive"}:  # fmt: skip
                 self._goal_action(path.rsplit("/", 1)[1], body)
-            elif path == "/api/cve/launch":
+            elif path == "/api/cve/hunt":
                 try:
-                    run = cve_lab.launch(state.lab, state.cves, str(body.get("cve") or ""), body)
+                    hunt = state.hunts.start(body.get("cve"))
                 except cves.NotFoundError as exc:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
-                except (LabError, LaunchError, ValueError) as exc:
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except (LabError, OSError) as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 else:
-                    self._send_json(HTTPStatus.OK, {"ok": True, "run": run})
+                    self._send_json(HTTPStatus.OK, hunt)
             elif path in {"/api/terminal/open", "/api/terminal/input", "/api/terminal/close"}:
                 self._terminal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
@@ -1056,31 +1061,23 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                         since=first("since"),
                         min_score=float(first("min_score", "0") or 0),
                         min_epss=float(first("min_epss", "0") or 0),
-                        exact=first("exact") == "1",
                     )
-                    found = state.cves.search(wanted, start=int(first("start", "0") or 0))
-                    if first("nuclei") == "1" and found["source"] != "local":
-                        # Local searches filter on nuclei in SQL; a live one
-                        # can only narrow the page NVD just handed back.
-                        found["rows"] = [row for row in found["rows"] if row["nuclei"]]
+                    size = int(first("size", str(cves.PAGE_SIZE)) or cves.PAGE_SIZE)
+                    start = int(first("start", "0") or 0)
+                    found = state.cves.search(wanted, start=start, size=size)
                     self._send_json(HTTPStatus.OK, found)
-                elif path == "/api/cve/lab":
-                    self._send_json(
-                        HTTPStatus.OK, cve_lab.prepare(state.lab, state.cves, first("cve"))
-                    )
+                elif path == "/api/cve/status":
+                    self._send_json(HTTPStatus.OK, state.cves.status())
+                elif path == "/api/cve/osv":
+                    self._send_json(HTTPStatus.OK, state.cves.one_day(first("cve")))
+                elif path == "/api/cve/hunt":
+                    self._send_json(HTTPStatus.OK, {"hunt": state.hunts.get(first("cve"))})
                 else:
                     self._send_json(HTTPStatus.OK, state.cves.detail(first("cve")))
             except cves.NotFoundError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
-            except (LabError, LaunchError) as exc:
-                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-            except OSError as exc:
-                self._send_json(
-                    HTTPStatus.BAD_GATEWAY,
-                    {"error": f"Could not reach the vulnerability databases: {exc}"},
-                )
 
         def _workspace_get(self, path: str, run: str, query: dict[str, list[str]]) -> None:
             """Files and shells for one run, inside that run's own sandbox."""

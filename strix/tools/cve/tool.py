@@ -7,9 +7,10 @@ sources the CVE tracker uses: the National Vulnerability Database, CISA's
 known-exploited catalogue, FIRST's EPSS scores, OSV, and whether
 projectdiscovery ships a nuclei template.
 
-Most of it is served from the instance's local database, so a search costs
-nothing and works when NVD is down or rate-limiting. The agents never see a
-fabricated CVE: if nothing is known, the answer says so.
+Searches are answered from the instance's local copy of NVD, so they cost
+nothing, take milliseconds, and work when NVD is down. Only the fixing-commit
+lookup asks OSV, once per CVE. The agents never see a fabricated CVE: if
+nothing is known, the answer says so.
 """
 
 from __future__ import annotations
@@ -144,31 +145,32 @@ def search_for(
         days=days,
         kev=known_exploited,
     )
-    if not any([wanted.text, wanted.product, wanted.vendor, wanted.cwe, wanted.kev, wanted.days]):
+    if not wanted.filtered:
         return json.dumps(
             {
                 "error": "Give at least one of query, product, vendor, cwe, known_exploited "
-                "or days — an unfiltered search would return a third of a million CVEs."
+                "or days — an unfiltered search would return every CVE ever published."
             }
         )
     try:
         found = tracker().search(wanted, size=max(1, min(int(limit or 10), MAX_RESULTS)))
     except (OSError, ValueError) as exc:
-        return json.dumps({"error": f"The vulnerability databases are unreachable: {exc}"})
+        return json.dumps({"error": f"The CVE database could not be searched: {exc}"})
 
+    answer: dict[str, Any] = {
+        "total": found["total"],
+        "showing": len(found["rows"]),
+        "results": [_brief(row) for row in found["rows"]],
+    }
     if not found["rows"]:
-        return json.dumps(
-            {"total": 0, "results": [], "note": "No published CVE matches those filters."}
+        answer["note"] = "No published CVE matches those filters."
+    if not tracker().db.marked("built_at"):
+        # Say so rather than let "no results" read as "no vulnerabilities".
+        answer["warning"] = (
+            "The local CVE database is still being built, newest years first, so older "
+            "CVEs may be missing from these results."
         )
-    return json.dumps(
-        {
-            "total": found["total"],
-            "showing": len(found["rows"]),
-            "served_from": found["source"],
-            "results": [_brief(row) for row in found["rows"]],
-        },
-        indent=2,
-    )
+    return json.dumps(answer, indent=2)
 
 
 @function_tool(timeout=120)
@@ -196,7 +198,7 @@ async def cve_lookup(cve: str) -> str:
 def lookup(cve: str) -> str:
     """The body of ``cve_lookup``, callable without the agent runtime."""
     try:
-        found = tracker().detail(cve)
+        found = tracker().detail(cve, with_osv=True)
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
     except cves.NotFoundError as exc:

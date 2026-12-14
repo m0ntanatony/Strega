@@ -64,26 +64,38 @@ def _seed(tracker: cves.CveTracker) -> None:
 
 
 def test_an_unfiltered_search_is_refused(_local_db: cves.CveTracker) -> None:
-    """Without a filter this is a third of a million rows and no information."""
+    """Without a filter this is every CVE ever published and no information."""
     answer = json.loads(cve_tool.search_for())
     assert "at least one of" in answer["error"]
 
 
-def test_a_known_exploited_search_is_answered_locally(
-    _local_db: cves.CveTracker, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"known_exploited": True},
+        {"product": "struts"},
+        {"vendor": "apache"},
+        {"query": "remote code execution"},
+        {"cwe": "CWE-502"},
+        {"product": "struts", "version": "2.5.30"},
+    ],
+)
+def test_every_search_is_answered_without_the_network(
+    _local_db: cves.CveTracker, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
 ) -> None:
-    """The point of the local corpus: this must work with NVD unreachable."""
+    """The point of the local copy: this must work with NVD unreachable."""
     _seed(_local_db)
+    _local_db.db.mark("built_at", "2026-12-14T00:00:00+00:00")
 
     def unreachable(*_a: Any, **_k: Any) -> Any:
         raise OSError("name or service not known")
 
     monkeypatch.setattr(cves, "nvd", unreachable)
-    monkeypatch.setattr(cves, "fetch_epss", unreachable)
+    monkeypatch.setattr(cves, "_get_json", unreachable)
 
-    answer = json.loads(cve_tool.search_for(known_exploited=True))
-    assert answer["served_from"] == "local"
+    answer = json.loads(cve_tool.search_for(**kwargs))
     assert [row["cve"] for row in answer["results"]] == ["CVE-2026-0001"]
+    assert "warning" not in answer
 
 
 def test_a_result_carries_what_an_agent_acts_on(_local_db: cves.CveTracker) -> None:
@@ -119,42 +131,20 @@ def test_the_result_count_is_capped(_local_db: cves.CveTracker) -> None:
     assert answer["total"] == 60
 
 
-def test_a_live_search_reports_an_outage_rather_than_nothing(
-    _local_db: cves.CveTracker, monkeypatch: pytest.MonkeyPatch
+def test_a_version_outside_the_range_is_not_reported(_local_db: cves.CveTracker) -> None:
+    _seed(_local_db)
+    answer = json.loads(cve_tool.search_for(product="struts", version="2.5.31"))
+    assert answer["total"] == 0
+
+
+def test_a_database_still_being_built_says_results_may_be_missing(
+    _local_db: cves.CveTracker,
 ) -> None:
-    def unreachable(*_a: Any, **_k: Any) -> Any:
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(cves, "nvd", unreachable)
-    answer = json.loads(cve_tool.search_for(product="struts"))
-    assert "unreachable" in answer["error"]
-
-
-def test_a_product_search_goes_to_nvd_and_keeps_what_it_learns(
-    _local_db: cves.CveTracker, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The local corpus is only complete for KEV, so this must not be faked."""
-    monkeypatch.setattr(
-        cves,
-        "search_nvd",
-        lambda *_a, **_k: {
-            "total": 1,
-            "rows": [
-                {
-                    "cve": "CVE-2026-7777",
-                    "published": "2026-08-01",
-                    "severity": "high",
-                    "score": 7.5,
-                }
-            ],
-        },
-    )
-    monkeypatch.setattr(cves, "fetch_epss", lambda _ids: {})
-    answer = json.loads(cve_tool.search_for(product="struts"))
-    assert answer["served_from"] == "nvd"
-    assert answer["results"][0]["cve"] == "CVE-2026-7777"
-    # Next time it is already here.
-    assert _local_db.db.get("CVE-2026-7777") is not None
+    """ "No results" must not read as "no vulnerabilities" while years are missing."""
+    _seed(_local_db)
+    answer = json.loads(cve_tool.search_for(product="nothing-like-this"))
+    assert answer["total"] == 0
+    assert "still being built" in answer["warning"]
 
 
 # -- lookup ---------------------------------------------------------------------------
