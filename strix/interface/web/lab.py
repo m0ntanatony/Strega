@@ -231,6 +231,39 @@ class Lab:
         mode = "quick" if phase == "map" else "deep"
         return self._launch(project, lab, instruction, body, ZERO_DAY_SKILLS, title, mode)
 
+    def launch_verify(
+        self, project: dict[str, Any], original: dict[str, Any], of: str, body: dict[str, Any]
+    ) -> str:
+        """Check the findings of a finished run, on the versions it used.
+
+        The same slots at the same commits, so the apps that are already up
+        are the ones the exploits are re-run against -- a verifier with a
+        deployment of its own would pay for the build twice and leave the
+        first one running.
+        """
+        lab = self._lab_meta(
+            project, original["kind"], dict(original["slots"]), original["deployed"]
+        )
+        lab["phase"] = "verify"
+        lab["verify_of"] = of
+        lab["ref"] = original.get("ref") or ""
+        labels = {"vulnerable": "VULNERABLE (before the fix)", "patched": "PATCHED"}
+        lines = [
+            f"LAB VERIFICATION: {project['name']} ({project['repo_url']})",
+            "",
+            self._where(project, lab, labels),
+            "",
+            PHASES["verify"],
+        ]
+        known = lab_memory.advisory_text(self.known_advisories(project))
+        if known:
+            lines += ["", _clip(known, 4000)]
+        if lab.get("oob"):
+            lines += ["", self.oob.text(str(lab["oob"]))]
+        lines += ["", str(body.get("focus") or ""), "", _RULES]
+        title = f"verify · {project['name']} · {of}"
+        return self._launch(project, lab, "\n".join(lines), body, ZERO_DAY_SKILLS, title, "quick")
+
     def launch_watch_diff(
         self,
         project_id: str,
@@ -530,11 +563,7 @@ class Lab:
         listed = "\n".join(
             f"- {f['title']}" + (f" ({f['file']})" if f["file"] else "") for f in findings[:40]
         )
-        slots = lab.get("slots") or {}
-        ref = str(lab.get("ref") or next(iter(slots.values()), ""))
         body = {
-            "ref": ref,
-            "phase": "verify",
             "focus": (
                 f"The hunt '{name}' reported these {len(findings)} finding(s). Its run "
                 f"directory, including any exploit scripts it wrote, is one of your targets "
@@ -544,10 +573,9 @@ class Lab:
             "max_budget_usd": (self.jobs.read_job(name) or {}).get("request", {}).get(
                 "max_budget_usd"
             ),
-            "verify_of": name,
         }
         try:
-            verifier = self.launch_zero_day(project["id"], body)
+            verifier = self.launch_verify(project, lab, name, body)
         except (LabError, LaunchError) as exc:
             logger.info("could not start a verifier for %s: %s", name, exc)
             self.jobs.note(name, f"Lab: the findings were not independently checked ({exc}).")

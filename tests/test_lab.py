@@ -1597,3 +1597,39 @@ def test_an_app_can_be_made_to_resolve_through_the_listener(tmp_path: Path) -> N
         network="strixlab-p1",
     )  # fmt: skip
     assert "dns" not in plain["services"]["web"], "off unless the operator asks"
+
+
+def test_the_check_runs_against_the_versions_the_hunt_used(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, docker = lab_web
+    monkeypatch.setenv("FAKE_SCAN_SECONDS", "0.5")
+    monkeypatch.setenv("FAKE_SCAN_FINDINGS", "1")
+    fix = _commit(upstream, {"app/upload.py": "v2 checks paths\n"}, "Fix path traversal")
+    project_id = _add_project(
+        client, upstream, mode="compose", compose_file="docker-compose.yml",
+        entry_service="web", port=80,
+    )  # fmt: skip
+    status, payload = client.post(
+        "/api/lab/launch", {"id": project_id, "kind": "one_day", "fix": fix, "max_budget_usd": 3}
+    )
+    assert status == 200, payload
+    hunt = payload["run"]
+    ups_before = _wait(lambda: sum(1 for c in docker.calls if "up" in c) or None, timeout=40.0)
+
+    def verifier() -> str | None:
+        for path in state.jobs.jobs_dir.glob("*.json"):
+            lab = ((state.jobs.read_job(path.stem) or {}).get("request") or {}).get("lab") or {}
+            if lab.get("verify_of") == hunt:
+                return path.stem
+        return None
+
+    name = _wait(verifier, timeout=40.0)
+    job = state.jobs.read_job(name) or {}
+    lab = job["request"]["lab"]
+    assert set(lab["slots"]) == {"vulnerable", "patched"}, "a 1-day is checked on both versions"
+    assert lab["kind"] == "one_day" and lab["phase"] == "verify"
+    assert "VULNERABLE (before the fix)" in job["request"]["instruction"]
+    assert sum(1 for c in docker.calls if "up" in c) == ups_before, "no second deployment"
+    state.jobs.stop(name)
+    _wait(lambda: any("down" in c for c in docker.calls), timeout=40.0)
