@@ -27,7 +27,12 @@ from strix.interface.web.lab_deploy import (
     sanitize_compose,
 )
 from strix.interface.web.lab_hosts import LabHosts, fingerprint, parse_check, parse_keyscan
-from strix.interface.web.lab_projects import LabError, check_ref, normalize_repo_url
+from strix.interface.web.lab_projects import (
+    LabError,
+    Projects,
+    check_ref,
+    normalize_repo_url,
+)
 from strix.interface.web.lab_watch import looks_like_security_fix
 from strix.interface.web.server import WebState, serve_in_thread
 from tests.test_web import PASSWORD, Client
@@ -901,3 +906,100 @@ def test_setup_agent_replies_are_parsed_leniently() -> None:
         check_compose("version: '3'", "a", 80)
     with pytest.raises(ValueError, match="port"):
         check_compose("services: {a: {image: x}}", "a", "http")
+
+
+# -- which commit is the vulnerable one ------------------------------------------
+
+
+def _release_repo(tmp_path: Path, *, cite: bool = False, tag: bool = True) -> Path:
+    """A repo shaped like a real one: a fix, then a release commit after it."""
+    repo = tmp_path / "upstream-release"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(
+        repo,
+        {"app.py": "def run(x):\n    return eval(x)\n", "pom.xml": "<version>1.0</version>"},
+        "initial",
+    )
+    if tag:
+        _git(repo, "tag", "v1.0")
+    _commit(repo, {"app.py": "def run(x):\n    return int(x)\n"},
+            "Fix injection in run()" + (" (CVE-2024-9999)" if cite else ""))  # fmt: skip
+    _commit(repo, {"README.md": "v1.1\n"}, "docs: note the release")
+    release = _commit(repo, {"pom.xml": "<version>1.1</version>", "CHANGELOG.md": "1.1\n"},
+                      "[maven-release-plugin] prepare release 1.1")  # fmt: skip
+    _git(repo, "tag", "v1.1")
+    (repo / "release.sha").write_text(release)
+    return repo
+
+
+def _projects_for(tmp_path: Path, repo: Path) -> tuple[Projects, str]:
+    projects = Projects(tmp_path / "data", allow_local_repos=True)
+    project = projects.create({"repo_url": str(repo), "name": "r"})
+    _wait(lambda: projects.require(project["id"]).get("state") == "ready")
+    return projects, project["id"]
+
+
+def test_a_real_patch_commit_still_uses_its_parent(tmp_path: Path) -> None:
+    repo = tmp_path / "plain"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, {"app.py": "eval(x)\n"}, "initial")
+    fix = _commit(repo, {"app.py": "int(x)\n"}, "Fix it")
+    projects, pid = _projects_for(tmp_path, repo)
+    refs = projects.one_day_refs(pid, fix)
+    assert refs["kind"] == "patch"
+    assert refs["fix"] == fix
+    assert refs["vulnerable"] == projects.commit_info(pid, fix)["parents"][0]
+    assert refs["note"] == ""
+
+
+def test_a_release_commit_does_not_make_its_parent_the_vulnerable_version(
+    tmp_path: Path,
+) -> None:
+    """The bug this guards: the parent of a release already carries the fix."""
+    repo = _release_repo(tmp_path)
+    release = (repo / "release.sha").read_text()
+    projects, pid = _projects_for(tmp_path, repo)
+    refs = projects.one_day_refs(pid, release)
+
+    assert refs["kind"] == "release"
+    assert refs["vulnerable"] == projects.resolve(pid, "v1.0")
+    # The old answer -- the parent -- is a tree that already contains the fix.
+    parent = projects.commit_info(pid, release)["parents"][0]
+    assert refs["vulnerable"] != parent
+    assert "only changes release metadata" in refs["note"]
+    assert "v1.0" in refs["note"]
+
+
+def test_the_fix_is_found_by_the_advisory_it_names(tmp_path: Path) -> None:
+    repo = _release_repo(tmp_path, cite=True)
+    release = (repo / "release.sha").read_text()
+    projects, pid = _projects_for(tmp_path, repo)
+    refs = projects.one_day_refs(pid, release, advisory_ids=["CVE-2024-9999"])
+
+    assert refs["kind"] == "patch"
+    assert projects.commit_info(pid, refs["fix"])["subject"].startswith("Fix injection")
+    # Its parent is the vulnerable version, and it still has the bug.
+    tree = projects.commit_info(pid, refs["vulnerable"])
+    assert tree["subject"] == "initial"
+    assert "CVE-2024-9999" in refs["note"] or "the fix itself was used" in refs["note"]
+
+
+def test_an_unknown_shape_keeps_the_parent_but_says_so(tmp_path: Path) -> None:
+    repo = _release_repo(tmp_path, tag=False)
+    release = (repo / "release.sha").read_text()
+    projects, pid = _projects_for(tmp_path, repo)
+    refs = projects.one_day_refs(pid, release)
+    assert refs["kind"] == "unknown"
+    assert refs["vulnerable"] == projects.commit_info(pid, release)["parents"][0]
+    assert "Check that the vulnerable version really is" in refs["note"]
+
+
+def test_metadata_only_commits_are_not_fixes(tmp_path: Path) -> None:
+    repo = _release_repo(tmp_path)
+    release = (repo / "release.sha").read_text()
+    projects, pid = _projects_for(tmp_path, repo)
+    assert projects.fixes_code(pid, release) is False
+    assert projects.fixes_code(pid, projects.resolve(pid, f"{release}~2")) is True
+    assert set(projects.changed_files(pid, release)) == {"pom.xml", "CHANGELOG.md"}

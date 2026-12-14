@@ -12,6 +12,7 @@ from strix.interface.web.lab_projects import LabError
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -577,6 +578,8 @@ class _Projects:
         self.configs: list[dict[str, Any]] = []
         self.fetched = 0
         self.known = {"38513a7d", "38513a7d57343881f7bf58f37e67d6a87e0a47c5"}
+        self.release_commit = False
+        self.asked_with: list[str] = []
 
     def all(self) -> list[dict[str, Any]]:
         return list(self.items.values())
@@ -608,7 +611,18 @@ class _Projects:
         return ref
 
     def commit_info(self, _pid: str, sha: str) -> dict[str, Any]:
-        return {"sha": sha, "parents": ["parent0"]}
+        return {"sha": sha, "parents": ["parent0"], "subject": "a commit"}
+
+    def one_day_refs(
+        self, pid: str, fix_ref: str, *, advisory_ids: Sequence[str] = ()
+    ) -> dict[str, str]:
+        self.asked_with = list(advisory_ids)
+        fix = self.resolve(pid, fix_ref)
+        if self.release_commit:
+            # What a real advisory naming a release gives back.
+            return {"fix": fix, "vulnerable": "v1.0tag", "kind": "release",
+                    "note": "only changes release metadata"}  # fmt: skip
+        return {"fix": fix, "vulnerable": "parent0", "kind": "patch", "note": ""}
 
     def set_config(self, pid: str, body: dict[str, Any]) -> dict[str, Any]:
         self.configs.append(body)
@@ -945,3 +959,33 @@ def test_a_real_error_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(urllib.error.HTTPError):
         cves.nvd("https://example.test/")
     assert len(calls) == 1
+
+
+def test_the_hunt_deploys_the_version_the_fix_has_not_reached(tmp_path: Path) -> None:
+    """An advisory that names a release must not deploy the release's parent.
+
+    That parent already carries the fix -- the agents would be handed a
+    patched build labelled VULNERABLE.
+    """
+    projects = _Projects()
+    projects.release_commit = True
+    lab = _Lab(projects)
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    hunt = _finish(hunts)
+
+    assert lab.setup.started == [("p1", {"ref": "v1.0tag"})]
+    assert hunt["vulnerable"] == "v1.0tag"
+    assert hunt["state"] == "running"
+    notes = " ".join(n["text"] for n in hunt["notes"])
+    assert "only changes release metadata" in notes
+
+
+def test_the_advisory_ids_are_offered_for_finding_the_real_fix(tmp_path: Path) -> None:
+    projects = _Projects()
+    lab = _Lab(projects)
+    hunts = _hunts(tmp_path, lab)
+    hunts.start("CVE-2021-44228")
+    _finish(hunts)
+    assert "CVE-2021-44228" in projects.asked_with
+    assert "GHSA-jfh8-c2jp-5v3q" in projects.asked_with

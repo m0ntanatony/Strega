@@ -32,10 +32,14 @@ import subprocess
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import yaml
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 logger = logging.getLogger(__name__)
@@ -46,6 +50,18 @@ _SHA_RE = re.compile(r"[0-9a-f]{7,64}")
 _SLOT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _GIT_TIMEOUT = 600
+# How far back to look for the real patch when an advisory names a release commit.
+_ADVISORY_ID = re.compile(r"(CVE|GHSA|OSV|PYSEC|GO|RUSTSEC)[-A-Za-z0-9]{4,40}")
+_FIX_SEARCH = 400
+# Files a release touches on its own. A commit that changes only these fixes nothing.
+_METADATA = re.compile(
+    r"(^|/)(pom\.xml|package(-lock)?\.json|yarn\.lock|Cargo\.(toml|lock)|go\.mod|go\.sum"
+    r"|setup\.cfg|pyproject\.toml|build\.gradle(\.kts)?|gradle\.properties|.*\.gemspec"
+    r"|.*\.nuspec|composer\.(json|lock)|CHANGELOG[^/]*|CHANGES[^/]*|HISTORY[^/]*|NEWS[^/]*"
+    r"|RELEASE[^/]*|VERSION[^/]*|version\.(txt|py|rb|go|js|ts)|.*\.md|.*\.rst|.*\.txt"
+    r"|\.github/.*|debian/changelog)$",
+    re.IGNORECASE,
+)
 _HISTORY_MAX = 50
 DEPLOY_MODES = ("compose", "image", "auto", "none")
 _COMPOSE_NAMES = re.compile(r"^(docker-)?compose(\.[\w-]+)*\.ya?ml$", re.IGNORECASE)
@@ -467,6 +483,115 @@ class Projects:
                    "--no-color", "--end-of-options", sha)  # fmt: skip
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n... (truncated; full patch: git show {sha})"
+        return text
+
+    def changed_files(self, project_id: str, sha: str) -> list[str]:
+        """The files a commit changes (empty for a merge that changes nothing)."""
+        repo = self._ready_repo(project_id)
+        out = git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-m",
+                  "--first-parent", "--end-of-options", sha)  # fmt: skip
+        return [line.strip() for line in out.splitlines() if line.strip()][:2000]
+
+    def fixes_code(self, project_id: str, sha: str) -> bool:
+        """Whether a commit changes code, rather than only release metadata."""
+        files = self.changed_files(project_id, sha)
+        return any(not _METADATA.search(name) for name in files)
+
+    def _fix_by_message(self, project_id: str, ids: Sequence[str], before: str) -> str:
+        """The oldest commit before ``before`` whose message cites the advisory."""
+        repo = self._ready_repo(project_id)
+        wanted = [i for i in dict.fromkeys(ids) if _ADVISORY_ID.fullmatch(i)][:6]
+        for ident in wanted:
+            with contextlib.suppress(LabError):
+                out = git(repo, "log", "--first-parent", f"--max-count={_FIX_SEARCH}",
+                          "--format=%H", "--fixed-strings", f"--grep={ident}", "-i",
+                          "--end-of-options", before)  # fmt: skip
+                found = out.split()
+                # Oldest first: the commit that fixed it, not a later mention of it.
+                for sha in reversed(found):
+                    if self.fixes_code(project_id, sha):
+                        return sha
+        return ""
+
+    def one_day_refs(
+        self, project_id: str, fix_ref: str, *, advisory_ids: Sequence[str] = ()
+    ) -> dict[str, str]:
+        """The pair of commits a 1-day runs on: what to attack, and what fixed it.
+
+        Advisories name "the commit that fixed it", but for a great many of
+        them that commit is the *release* -- "Bump to v4.17.21", "[maven-
+        release-plugin] prepare release 2.3.1-rc1" -- and the fix itself
+        landed days earlier. Taking the release's parent as the vulnerable
+        version then hands the agents a tree that already contains the fix.
+        So: use the parent only when the named commit really changes code,
+        otherwise look for the commit that cites the advisory, and failing
+        that fall back to the release before it, which is vulnerable by
+        definition.
+        """
+        fix = self.resolve(project_id, fix_ref)
+        info = self.commit_info(project_id, fix)
+        if self.fixes_code(project_id, fix):
+            if not info["parents"]:
+                raise LabError("The fix commit has no parent to use as the vulnerable version.")
+            return {"fix": fix, "vulnerable": info["parents"][0], "kind": "patch", "note": ""}
+
+        named = f'{fix[:10]} ("{info["subject"][:60]}") only changes release metadata'
+        better = self._fix_by_message(project_id, advisory_ids, fix)
+        if better:
+            parent = self.commit_info(project_id, better)["parents"]
+            if parent:
+                return {
+                    "fix": better,
+                    "vulnerable": parent[0],
+                    "kind": "patch",
+                    "note": f"{named}, so the fix itself was used instead: {better[:10]}.",
+                }
+
+        previous = self.previous_tag(project_id, fix)
+        if previous:
+            return {
+                "fix": fix,
+                "vulnerable": self.resolve(project_id, previous),
+                "kind": "release",
+                "note": (
+                    f"{named}, so the release before it, {previous}, is the vulnerable version. "
+                    "The fix is somewhere in the diff between the two, not in one commit."
+                ),
+            }
+        if not info["parents"]:
+            raise LabError("The fix commit has no parent to use as the vulnerable version.")
+        return {
+            "fix": fix,
+            "vulnerable": info["parents"][0],
+            "kind": "unknown",
+            "note": (
+                f"{named} and neither the fix commit nor an earlier release could be found. "
+                "Check that the vulnerable version really is before trusting a result."
+            ),
+        }
+
+    def previous_tag(self, project_id: str, sha: str) -> str:
+        """The newest release tag that is an ancestor of ``sha`` but not ``sha``."""
+        repo = self._ready_repo(project_id)
+        with contextlib.suppress(LabError):
+            parents = self.commit_info(project_id, sha)["parents"]
+            if not parents:
+                return ""
+            # No --always: without a tag there is no previous release, and a
+            # bare commit id would be the wrong answer dressed as the right one.
+            return git(repo, "describe", "--tags", "--abbrev=0",
+                       "--end-of-options", parents[0]).strip()  # fmt: skip
+        return ""
+
+    def range_text(self, project_id: str, base: str, head: str, *, max_chars: int = 12_000) -> str:
+        """What changed between two versions: the stat, then as much diff as fits."""
+        repo = self._ready_repo(project_id)
+        stat = git(repo, "diff", "--stat", "--no-color", "--end-of-options", f"{base}..{head}")
+        body = git(repo, "diff", "--no-color", "--end-of-options", f"{base}..{head}")
+        text = f"diff {base[:12]}..{head[:12]}\n{stat}\n{body}"
+        if len(text) > max_chars:
+            span = f"{base[:12]}..{head[:12]}"
+            text = text[:max_chars] + f"\n... (truncated; full diff: git diff {span})"
         return text
 
     def commits_since(self, project_id: str, base: str, head: str) -> list[dict[str, Any]]:

@@ -245,12 +245,16 @@ class Hunts:
             self._note(hunt, "Fetching the repository: the fix is newer than the clone.")
             self.lab.projects.fetch(pid)
             fix = self.lab.projects.resolve(pid, wanted["fix"])
-        parents = self.lab.projects.commit_info(pid, fix)["parents"]
-        if not parents:
-            raise LabError("The fix commit has no parent to use as the vulnerable version.")
-        vulnerable = parents[0]
+        # The version to deploy is the one the fix has not reached, which is
+        # not always the named commit's parent: see Projects.one_day_refs.
+        refs = self.lab.projects.one_day_refs(
+            pid, fix, advisory_ids=[wanted["cve"], wanted["advisory"], *wanted.get("aliases", [])]
+        )
+        fix, vulnerable = refs["fix"], refs["vulnerable"]
+        if refs["note"]:
+            self._note(hunt, refs["note"])
 
-        self._save(hunt, stage="deploying", vulnerable=vulnerable)
+        self._save(hunt, stage="deploying", fix=fix, vulnerable=vulnerable)
         deployed = self._deploy(hunt, project, vulnerable)
         self._save(hunt, deployed=deployed)
 

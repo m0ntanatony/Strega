@@ -227,14 +227,25 @@ nuclei coverage, and the references.
 **Build a 1-day, in one click.** For open-source software OSV publishes the
 commit that fixed the bug. Where there is one, **Build the PoC** runs the whole
 chain without asking anything else: find or clone the repository, have the
-setup agent work out how to deploy the *vulnerable* commit (the fix's parent),
-then launch agents to reproduce the bug on it, write a runnable exploit, and
-test that exploit against the patched build. The card shows which stage it is
+setup agent work out how to deploy the *vulnerable* version, then launch agents
+to reproduce the bug on it, write a runnable exploit, and test that exploit
+against the patched build. The card shows which stage it is
 at and opens the run when the agents start. If the app cannot be deployed, it
 says so and the agents work from the source instead -- a harness that triggers
 the bug at the vulnerable commit and not at the fix. Where there is no public
 fixing commit -- usual for closed-source products -- it says so rather than
 offering a button that cannot work.
+
+Which version is the vulnerable one takes a little care. An advisory names
+"the commit that fixed it", but for a great many of them that commit is the
+release -- *Bump to v4.17.21*, *[maven-release-plugin] prepare release
+2.3.1-rc1* -- and the fix itself landed days earlier, so the release's parent
+is already fixed. A commit that changes only release metadata is therefore not
+treated as the fix: the lab looks for the commit that cites the advisory, and
+failing that uses the release before it, which is vulnerable by definition.
+Whatever it settles on is written into the hunt's notes and into the agents'
+instructions, which also tell them to check that the vulnerable build really
+is before trusting a proof-of-concept.
 
 ### The local database
 

@@ -58,6 +58,13 @@ _RULES = (
 _PREPARE_PROBE_SECONDS = 60
 
 
+def _ids(advisory: dict[str, Any] | None) -> list[str]:
+    """The advisory's own id and its aliases, for finding the fix by message."""
+    advisory = advisory or {}
+    found = [advisory.get("id"), *(advisory.get("aliases") or [])]
+    return [str(x) for x in found if x]
+
+
 def _clip(text: str, limit: int) -> str:
     text = text.strip()
     return text if len(text) <= limit else text[:limit] + " ..."
@@ -101,15 +108,19 @@ class Lab:
 
     def launch_one_day(self, project_id: str, body: dict[str, Any]) -> str:
         project = self._ready(project_id)
-        fix = self.projects.resolve(project_id, str(body.get("fix") or ""))
+        advisory = body.get("advisory") if isinstance(body.get("advisory"), dict) else None
+        # Not simply the named commit and its parent: advisories often name a
+        # release, whose parent already carries the fix.
+        refs = self.projects.one_day_refs(
+            project_id,
+            str(body.get("fix") or ""),
+            advisory_ids=_ids(advisory),
+        )
+        fix, vulnerable, caveat = refs["fix"], refs["vulnerable"], refs["note"]
         commit = self.projects.commit_info(project_id, fix)
-        if not commit["parents"]:
-            raise LabError("The fix commit has no parent to use as the vulnerable version.")
-        vulnerable = commit["parents"][0]
         patched_ref = str(body.get("patched_ref") or "").strip()
         patched = self.projects.resolve(project_id, patched_ref) if patched_ref else fix
         reproduce = body.get("reproduce", True) is not False
-        advisory = body.get("advisory") if isinstance(body.get("advisory"), dict) else None
 
         slots = {"patched": patched}
         if reproduce:
@@ -118,9 +129,16 @@ class Lab:
         lab = self._lab_meta(project, "one_day", slots, deployed)
         lab["fix"] = fix
         lab["advisory_id"] = (advisory or {}).get("id")
+        lab["vulnerable_note"] = caveat
+        # For a release there is no single patch to read: show what the release changed.
+        patch = (
+            self.projects.range_text(project_id, vulnerable, fix)
+            if refs["kind"] == "release"
+            else self.projects.patch_text(project_id, fix)
+        )
         instruction = self.one_day_instruction(
-            project, commit, lab, advisory, self.projects.patch_text(project_id, fix),
-            str(body.get("instruction") or ""),
+            project, commit, lab, advisory, patch, str(body.get("instruction") or ""),
+            caveat=caveat,
         )  # fmt: skip
         title = f"1-day · {project['name']} · {lab['advisory_id'] or fix[:10]}"
         return self._launch(project, lab, instruction, body, ONE_DAY_SKILLS, title, "standard")
@@ -417,8 +435,9 @@ class Lab:
         *,
         vulnerable_slot: str = "vulnerable",
         patched_slot: str = "patched",
+        caveat: str = "",
     ) -> str:
-        labels = {vulnerable_slot: "VULNERABLE (parent of the fix)", patched_slot: "PATCHED"}
+        labels = {vulnerable_slot: "VULNERABLE (before the fix)", patched_slot: "PATCHED"}
         lines = [f"LAB 1-DAY RESEARCH: {project['name']} ({project['repo_url']})"]
         if advisory:
             ident = " / ".join(
@@ -432,6 +451,13 @@ class Lab:
             if advisory.get("details"):
                 lines.append(f"Details: {_clip(advisory['details'], 2500)}")
         lines.append(f'Fix commit: {commit["sha"]} "{commit["subject"][:160]}"')
+        if caveat:
+            lines.append(f"Note on the vulnerable version: {caveat}")
+        lines.append(
+            "Before trusting the pair, check that VULNERABLE really is: the fix must be absent "
+            "from its source. If it is already there, say so and stop rather than reporting a "
+            "proof-of-concept that proves nothing."
+        )
         lines += ["", self._where(project, lab, labels), ""]
         if vulnerable_slot not in lab["slots"]:
             lines.append(
