@@ -32,10 +32,18 @@ import {
   type OverviewPayload,
 } from "@/data/serverSource";
 
-const PERIODS: { key: string; label: string }[] = [
-  { key: "1d", label: "1 day" },
-  { key: "7d", label: "7 days" },
-  { key: "30d", label: "30 days" },
+/**
+ * The window the whole page answers for.
+ *
+ * Deliberately not "since your last visit": more than one person reads an
+ * instance, and a mark that moves when anybody opens the page hides from the
+ * second reader exactly what the first came to see. These are rolling, so
+ * they mean the same thing in any timezone and however often they are read.
+ */
+const PERIODS: { key: string; label: string; said: string }[] = [
+  { key: "1d", label: "24 hours", said: "the last 24 hours" },
+  { key: "7d", label: "7 days", said: "the last 7 days" },
+  { key: "30d", label: "30 days", said: "the last 30 days" },
 ];
 
 const MODES: { key: string; label: string; what: string; icon: typeof Target }[] = [
@@ -246,6 +254,7 @@ function CostCard({
   return (
     <Card className="h-full px-4 py-4">
       <div className="mb-3.5 flex items-center justify-between">
+        <span className="text-[13px] font-medium text-[#ededed]">Cost</span>
         <Segmented
           small
           options={[
@@ -255,17 +264,11 @@ function CostCard({
           value={unit}
           onChange={(key) => onPrefs({ unit: key })}
         />
-        <Segmented
-          small
-          options={PERIODS}
-          value={spend.period}
-          onChange={(key) => onPrefs({ period: key })}
-        />
       </div>
       <p className="text-[30px] font-[550] tracking-[-0.02em] text-[#ededed] tabular-nums">
         {amount(spend.period_total, unit)}{" "}
         <span className="text-[14px] font-normal tracking-normal text-[#777]">
-          {PERIODS.find((p) => p.key === spend.period)?.label.toLowerCase()}
+          {PERIODS.find((p) => p.key === spend.period)?.label}
         </span>
       </p>
       <div className="mt-3">
@@ -389,7 +392,7 @@ function FindingsCard({
       />
       {findings.length === 0 ? (
         <p className="px-4 py-6 text-center text-[13px] text-[#777]">
-          Nothing new since your last visit.
+          Nothing found in this window.
         </p>
       ) : (
         <table className="w-full table-fixed border-collapse">
@@ -501,9 +504,9 @@ export function OverviewView({
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async (visit: boolean) => {
+  const load = useCallback(async () => {
     try {
-      const payload = await fetchOverview(visit);
+      const payload = await fetchOverview();
       setData(payload);
       setError(null);
       return payload;
@@ -514,10 +517,8 @@ export function OverviewView({
   }, []);
 
   useEffect(() => {
-    // The first load of a session is the visit: it moves the "since" mark, so
-    // what is shown is everything that happened while nobody was here.
-    void load(true);
-    const timer = window.setInterval(() => void load(false), 10000);
+    void load();
+    const timer = window.setInterval(() => void load(), 10000);
     return () => window.clearInterval(timer);
   }, [load]);
 
@@ -525,7 +526,7 @@ export function OverviewView({
     async (changes: { unit?: string; period?: string }) => {
       try {
         await saveOverviewPrefs(changes);
-        await load(false);
+        await load();
       } catch {
         setError("Could not save that.");
       }
@@ -551,26 +552,22 @@ export function OverviewView({
     );
   }
 
-  const seen = data.last_visit ? new Date(data.last_visit) : null;
+  const said =
+    PERIODS.find((p) => p.key === data.prefs.period)?.said ?? "the last 7 days";
   return (
     <div className="mx-auto max-w-[2200px] px-9 py-7">
-      <header className="mb-4">
-        <h1 className="text-[22px] font-semibold tracking-[-0.01em] text-[#ededed]">Overview</h1>
-        <p className="mt-1 text-[13px] text-[#777]">
-          {seen
-            ? "Since your last visit · " +
-              seen.toLocaleString([], {
-                weekday: "short",
-                day: "numeric",
-                month: "short",
-                hour: "2-digit",
-                minute: "2-digit",
-              }) +
-              " · " +
-              ago(data.last_visit as string) +
-              " ago"
-            : "Your first visit · showing the last 7 days"}
-        </p>
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-[-0.01em] text-[#ededed]">Overview</h1>
+          <p className="mt-1 text-[13px] text-[#777]">
+            Everything that happened in {said}, whoever was here for it.
+          </p>
+        </div>
+        <Segmented
+          options={PERIODS}
+          value={data.prefs.period}
+          onChange={(key) => void onPrefs({ period: key })}
+        />
       </header>
 
       {/* What needs answering, first and across the width. */}

@@ -177,15 +177,21 @@ def test_the_cost_card_answers_in_the_unit_it_is_set_to(tmp_path: Path) -> None:
     assert tokens["period_by_mode"]["zero_day"] == 900_000
 
 
-def test_the_period_only_changes_the_cost_card(state: _State) -> None:
+def test_the_window_governs_the_whole_page(state: _State) -> None:
+    """The figures, the findings and the cost all answer for the same time."""
     now = datetime.now(UTC)
     _run(state.jobs, "old", started=now - timedelta(days=20), cost=50.0)
     _run(state.jobs, "new", started=now, cost=5.0)
     overview = Overview(state)
 
-    assert overview.build(now=now)["spend"]["period_total"] == pytest.approx(5.0)
+    week = overview.build(now=now)
+    assert week["spend"]["period_total"] == pytest.approx(5.0)
+    assert week["modes"]["active"]["runs"] == 1
+
     overview.prefs.update(period="30d")
-    assert overview.build(now=now)["spend"]["period_total"] == pytest.approx(55.0)
+    month = overview.build(now=now)
+    assert month["spend"]["period_total"] == pytest.approx(55.0)
+    assert month["modes"]["active"]["runs"] == 2, "the same window, everywhere"
 
 
 def test_suggestions_waiting_are_the_first_thing_asked_of_you(tmp_path: Path) -> None:
@@ -276,44 +282,20 @@ def test_coming_up_lists_the_schedules(tmp_path: Path) -> None:
     assert rows[1]["every"] == "every 6 h"
 
 
-def test_the_visit_is_only_marked_when_asked(state: _State) -> None:
-    overview = Overview(state)
-    first = datetime(2026, 12, 15, 9, tzinfo=UTC)
-
-    assert overview.build(now=first)["last_visit"] is None
-    assert overview.build(now=first, mark_visit=True)["last_visit"] is None
-    second = overview.build(now=first + timedelta(days=3))
-    assert second["last_visit"] == first.isoformat(timespec="seconds")
-    assert second["since"] == first.isoformat(timespec="seconds")
-
-
-def test_a_refresh_does_not_erase_what_you_came_back_to_read(state: _State) -> None:
-    """Re-opening the page minutes later is the same visit, not a new one."""
-    overview = Overview(state)
-    first = datetime(2026, 12, 15, 9, tzinfo=UTC)
-    overview.build(now=first, mark_visit=True)
-
-    again = overview.build(now=first + timedelta(minutes=2), mark_visit=True)
-    assert again["last_visit"] == first.isoformat(timespec="seconds"), "the mark stays put"
-
-    # Two hours on it is a new visit: the page still reports the one before
-    # it (that is what "since" means), and the mark moves for the next time.
-    later = overview.build(now=first + timedelta(hours=2), mark_visit=True)
-    assert later["last_visit"] == first.isoformat(timespec="seconds")
-    assert overview.prefs.read()["last_visit"] == (
-        (first + timedelta(hours=2)).isoformat(timespec="seconds")
-    )
-
-
-def test_the_window_never_shrinks_below_a_day(state: _State) -> None:
-    """Visiting twice in an hour must not answer "nothing happened"."""
+def test_the_window_is_a_stretch_of_time_not_a_visit(state: _State) -> None:
+    """Several people read one instance; a mark that moves hides their work."""
     overview = Overview(state)
     now = datetime(2026, 12, 15, 9, tzinfo=UTC)
-    overview.prefs.update(last_visit=(now - timedelta(minutes=10)).isoformat())
 
-    page = overview.build(now=now)
+    first = overview.build(now=now)
+    assert first["since"] == (now - timedelta(days=7)).isoformat(timespec="seconds")
 
-    assert page["since"] == (now - timedelta(hours=24)).isoformat(timespec="seconds")
+    # Somebody else opens it a minute later and is told exactly the same.
+    second = overview.build(now=now + timedelta(minutes=1))
+    assert second["since"] == (now + timedelta(minutes=1) - timedelta(days=7)).isoformat(
+        timespec="seconds"
+    )
+    assert "last_visit" not in second
 
 
 def test_an_active_scans_findings_are_counted_where_they_are_written(state: _State) -> None:
@@ -355,4 +337,4 @@ def test_prefs_refuse_what_they_do_not_understand(tmp_path: Path) -> None:
         prefs.update(unit="euros")
     with pytest.raises(ValueError, match="1d, 7d or 30d"):
         prefs.update(period="1y")
-    assert prefs.read() == {"unit": "usd", "period": "7d", "last_visit": None}
+    assert prefs.read() == {"unit": "usd", "period": "7d"}

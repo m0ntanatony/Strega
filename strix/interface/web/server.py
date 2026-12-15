@@ -732,12 +732,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
             elif path == "/api/overview":
-                self._send_json(
-                    HTTPStatus.OK,
-                    state.overview.build(
-                        mark_visit=(query.get("visit") or [""])[0] not in {"", "0", "false"}
-                    ),
-                )
+                self._send_json(HTTPStatus.OK, state.overview.build())
             elif path == "/api/overview/prefs":
                 self._send_json(
                     HTTPStatus.OK,

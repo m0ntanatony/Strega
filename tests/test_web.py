@@ -1878,6 +1878,7 @@ def test_the_overview_is_served_and_the_cost_card_remembers_its_choices(
     # The choices live on the server, so the next reader sees the same ones.
     _, page, _ = client.request("/api/overview")
     assert page["prefs"] == {"unit": "tokens", "period": "30d"}
+    assert "last_visit" not in page, "a window, not a mark that moves per reader"
     assert page["spend"]["unit"] == "tokens"
     assert not any(item["kind"] == "limit" for item in page["needs_you"])
 

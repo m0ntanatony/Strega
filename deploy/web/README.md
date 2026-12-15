@@ -183,6 +183,41 @@ score cover every run rather than the selected window, because a critical from
 two months ago is no less open today; **Issues found** and **Scans** follow the
 window you pick.
 
+## The Overview
+
+The page the instance opens on, and the only one worth reading if you look in
+once a day or once a week. It answers four questions and nothing else: what
+needs you, what the three modes did, what it cost, and what is coming.
+
+The window at the top right -- 24 hours, 7 days, 30 days -- governs the whole
+page: the figures, the findings and the cost all answer for the same stretch
+of time. It is deliberately a stretch of time and not "since you were last
+here": more than one person reads an instance, and a mark that moves when
+anybody opens the page hides from the second reader exactly what the first
+came to see.
+
+**Needs you** is the first thing, and only appears when something is waiting:
+suggestions to approve, a scan the coverage gate will not let finish, a
+deployment that has failed three times, a CVE mirror more than three days
+stale, the month's limit reached. Each row carries the button that deals with
+it.
+
+**The cost card** counts in dollars or in tokens, whichever you set it to. On
+a subscription the dollar figure reads near zero and only the tokens are real;
+on a metered key the opposite. The month to date sits under it against the one
+limit, with what the month is on pace to reach.
+
+### The monthly limit
+
+Set it on the cost card. Until you do, **the lab starts nothing by itself** --
+not a commit watch, not a scheduled campaign, not an approved reproduction.
+An instance that runs while nobody is watching should not be able to spend
+without being told how much. Active scans you start yourself are never refused
+by the limit, but they count towards it.
+
+Everything a run costs is read from its own record, so a scheduled campaign's
+map, area reviews and verify runs all count -- which they did not before.
+
 ## What's new in the wild
 
 Under the Dashboard, what everyone else found today:

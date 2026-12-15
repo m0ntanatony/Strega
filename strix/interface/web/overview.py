@@ -14,6 +14,12 @@ needs different answers, and only four of them:
 3. **What did it cost?** Against one limit, in dollars or in tokens.
 4. **What is coming?** Schedules, and work approved but waiting for a slot.
 
+The window is a plain stretch of time -- the last day, week or month -- and
+not "since you were last here". More than one person reads an instance, and a
+mark that moves when anybody opens the page hides from the second reader
+exactly what the first one came to see. A rolling window says the same thing
+to everyone, in any timezone, however often it is read.
+
 Everything here is read from records that already exist. Nothing writes an
 activity log: a second copy of the truth is a second thing to be wrong.
 """
@@ -35,17 +41,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: Periods the cost card offers.
+#: Windows the page offers, in days. Rolling, so they need no timezone.
 PERIODS = {"1d": 1, "7d": 7, "30d": 30}
 DEFAULT_PERIOD = "7d"
-
-#: However recently you were last here, the page still shows a day's work. A
-#: refresh two minutes after the last one would otherwise answer "nothing
-#: happened", which is true and useless.
-MIN_WINDOW_HOURS = 24
-#: Re-opening the page within this of the last visit is the same visit, so the
-#: mark does not move: a refresh must not erase what you came back to read.
-SAME_VISIT_MINUTES = 30
 
 #: A mirror older than this is no longer a basis for deciding what to hunt.
 STALE_MIRROR_DAYS = 3
@@ -64,12 +62,11 @@ def _parse(value: Any) -> datetime | None:
 
 
 class Prefs:
-    """The two choices on the cost card, kept on the server.
+    """How the page is shown: the window, and the unit money is counted in.
 
-    They are not a browser preference: the same instance is read from a phone
-    on the sofa and a desktop at a table, and a unit that differs between them
-    is a unit nobody trusts. The last visit lives here too, because "since
-    your last visit" has to mean the same thing on both.
+    Kept on the server rather than in a browser, because the same instance is
+    read from a phone on the sofa and a desktop at a table, and a unit that
+    differs between them is a unit nobody trusts.
     """
 
     def __init__(self, data_dir: Path) -> None:
@@ -89,7 +86,6 @@ class Prefs:
         return {
             "unit": unit if unit in {USD, TOKENS} else USD,
             "period": period if period in PERIODS else DEFAULT_PERIOD,
-            "last_visit": raw.get("last_visit") or None,
         }
 
     def update(self, **changes: Any) -> dict[str, Any]:
@@ -105,19 +101,10 @@ class Prefs:
                 if period not in PERIODS:
                     raise ValueError("Pick a period of 1d, 7d or 30d.")
                 current["period"] = period
-            if "last_visit" in changes:
-                current["last_visit"] = changes["last_visit"]
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(current, indent=2), encoding="utf-8")
             tmp.replace(self.path)
             return current
-
-    def visit(self, *, now: datetime | None = None) -> str:
-        """Record this visit and hand back the previous one."""
-        previous = self.read().get("last_visit")
-        self.update(last_visit=(now or datetime.now(UTC)).isoformat(timespec="seconds"))
-        return str(previous or "")
-
 
 class Overview:
     """Assembles the page from everything the server already knows."""
@@ -128,29 +115,20 @@ class Overview:
 
     # -- the whole page ----------------------------------------------------
 
-    def build(self, *, now: datetime | None = None, mark_visit: bool = False) -> dict[str, Any]:
+    def build(self, *, now: datetime | None = None) -> dict[str, Any]:
         moment = now or datetime.now(UTC)
         prefs = self.prefs.read()
-        last_visit = _parse(prefs.get("last_visit"))
-        if mark_visit and (
-            last_visit is None
-            or moment - last_visit > timedelta(minutes=SAME_VISIT_MINUTES)
-        ):
-            self.prefs.update(last_visit=moment.isoformat(timespec="seconds"))
-        # A first visit, or one after a long gap, shows the last week rather
-        # than everything ever recorded; a visit minutes ago still shows a day.
-        since = min(
-            last_visit or (moment - timedelta(days=7)),
-            moment - timedelta(hours=MIN_WINDOW_HOURS),
-        )
+        # One window for the whole page: the figures, the findings and the
+        # cost all answer for the same stretch of time, or they contradict
+        # each other and the reader has to work out which is which.
+        since = moment - timedelta(days=PERIODS[str(prefs["period"])])
         ledger = Ledger(self.state.jobs)
         entries = ledger.entries()
         return {
             "now": moment.isoformat(timespec="seconds"),
-            "last_visit": prefs.get("last_visit"),
             "since": since.isoformat(timespec="seconds"),
             "prefs": {"unit": prefs["unit"], "period": prefs["period"]},
-            "spend": self._spend(ledger, entries, prefs, now=moment),
+            "spend": self._spend(ledger, entries, prefs, since, now=moment),
             "modes": self._modes(ledger, entries, since),
             "findings": self._findings(since),
             "needs_you": self._needs_you(ledger, now=moment),
@@ -160,10 +138,15 @@ class Overview:
     # -- the cost card -----------------------------------------------------
 
     def _spend(
-        self, ledger: Ledger, entries: list[Any], prefs: dict[str, Any], *, now: datetime
+        self,
+        ledger: Ledger,
+        entries: list[Any],
+        prefs: dict[str, Any],
+        since: datetime,
+        *,
+        now: datetime,
     ) -> dict[str, Any]:
-        days = PERIODS.get(str(prefs.get("period")), 7)
-        period = ledger.tally(since=now - timedelta(days=days), entries=entries)
+        period = ledger.tally(since=since, entries=entries)
         limit = self.state.limit
         status = limit.status(ledger, now=now)
         month = status["month"]

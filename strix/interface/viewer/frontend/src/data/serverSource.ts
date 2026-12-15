@@ -377,7 +377,6 @@ export interface ComingUp {
 
 export interface OverviewPayload {
   now: string;
-  last_visit: string | null;
   since: string;
   prefs: { unit: "usd" | "tokens"; period: string };
   spend: OverviewSpend;
@@ -387,14 +386,13 @@ export interface OverviewPayload {
   coming_up: ComingUp[];
 }
 
-export async function fetchOverview(visit = false): Promise<OverviewPayload> {
-  return (await getJson("/api/overview" + (visit ? "?visit=1" : ""))) as OverviewPayload;
+export async function fetchOverview(): Promise<OverviewPayload> {
+  return (await getJson("/api/overview")) as OverviewPayload;
 }
 
 export interface OverviewPrefs {
   unit: "usd" | "tokens";
   period: string;
-  last_visit: string | null;
   limit: { amount: number; unit: string } | null;
 }
 
