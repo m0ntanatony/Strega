@@ -67,6 +67,7 @@ from strix.interface.web.lab import Lab
 from strix.interface.web.lab_campaign import Campaigns
 from strix.interface.web.lab_projects import LabError
 from strix.interface.web.lab_watch import Watcher
+from strix.interface.web.overview import Overview
 from strix.interface.web.research import Store
 from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_harvest import Harvester
@@ -190,6 +191,9 @@ class WebState:
         # projects whose clock has come round. Neither may spend past the
         # limit, and neither runs at all while no limit is set.
         self.watcher = Watcher(self.lab, self.campaigns, self.limit)
+        # What happened while nobody was watching, assembled from the records
+        # the rest of the server already keeps.
+        self.overview = Overview(self)
         # Findings, exploits and what the lab learned, as a git repository
         # under <data>/research: filed automatically as runs end.
         self.research = Store(data_dir)
@@ -376,6 +380,10 @@ class WebState:
             paths,
             lambda: analytics.run_digest(self.record(run_dir), self.findings(run_dir)),
         )
+
+    def register(self) -> Pocs:
+        """The exploit register, over the research repository."""
+        return Pocs(self.research)
 
     def dashboard_payload(self, range_key: str | None) -> dict[str, Any]:
         run_dirs = self.run_dirs()
@@ -723,6 +731,21 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._research_get(path, query)
             elif path == "/api/feed":
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
+            elif path == "/api/overview":
+                self._send_json(
+                    HTTPStatus.OK,
+                    state.overview.build(
+                        mark_visit=(query.get("visit") or [""])[0] not in {"", "0", "false"}
+                    ),
+                )
+            elif path == "/api/overview/prefs":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        **state.overview.prefs.read(),
+                        "limit": state.limit.get(),
+                    },
+                )
             elif path == "/api/dashboard":
                 self._send_json(
                     HTTPStatus.OK, state.dashboard_payload((query.get("range") or [""])[0])
@@ -1001,6 +1024,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 else:
                     self._send_json(HTTPStatus.OK, hunt)
+            elif path == "/api/overview/prefs":
+                self._overview_prefs(body)
             elif path in {"/api/research/targets/refresh", "/api/research/targets/dismiss",
                           "/api/research/targets/hunt",
                           "/api/research/targets/schedule"}:  # fmt: skip
@@ -1138,6 +1163,21 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 self._send_json(HTTPStatus.OK, {"path": first, "text": text})
+
+        def _overview_prefs(self, body: dict[str, Any]) -> None:
+            """The cost card's unit and period, and the month's limit."""
+            changes = {k: body[k] for k in ("unit", "period") if k in body}
+            try:
+                prefs = state.overview.prefs.update(**changes)
+                limit = state.limit.get()
+                if "limit" in body:
+                    raw = body["limit"]
+                    amount = None if raw in (None, "", 0) else float(raw)
+                    limit = state.limit.set(amount, str(body.get("limit_unit") or prefs["unit"]))
+            except (TypeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {**prefs, "limit": limit})
 
         def _research_post(self, path: str, body: dict[str, Any]) -> None:
             """Refresh the suggestions, drop one, or act on one."""

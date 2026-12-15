@@ -1849,3 +1849,37 @@ def test_one_click_starts_a_hunt_and_a_second_click_finds_it(
     assert status == 404, payload
     status, payload = client.post("/api/cve/hunt/skip-deploy", {"cve": "CVE-2000-1111"})
     assert status == 404, payload
+
+
+def test_the_overview_is_served_and_the_cost_card_remembers_its_choices(
+    web: tuple[Client, WebState],
+) -> None:
+    """The page an instance that works on its own is read through."""
+    client, _ = web
+
+    status, _, _ = client.request("/api/overview")
+    assert status == 401, "nobody reads this without logging in"
+
+    client.login()
+    status, page, _ = client.request("/api/overview")
+    assert status == 200, page
+    assert page["prefs"] == {"unit": "usd", "period": "7d"}
+    assert page["spend"]["limit"] is None
+    assert any(item["kind"] == "limit" for item in page["needs_you"]), (
+        "with no limit set, the first thing it says is that nothing will run"
+    )
+
+    status, saved, _ = client.request(
+        "/api/overview/prefs", {"unit": "tokens", "period": "30d", "limit": 2_000_000}
+    )
+    assert status == 200, saved
+    assert saved["limit"] == {"amount": 2_000_000, "unit": "tokens"}
+
+    # The choices live on the server, so the next reader sees the same ones.
+    _, page, _ = client.request("/api/overview")
+    assert page["prefs"] == {"unit": "tokens", "period": "30d"}
+    assert page["spend"]["unit"] == "tokens"
+    assert not any(item["kind"] == "limit" for item in page["needs_you"])
+
+    status, error, _ = client.request("/api/overview/prefs", {"unit": "euros"})
+    assert status == 400, error
