@@ -34,10 +34,11 @@ keep running without asking again, within the limit.
 2. **Suggestions need approval.** Approving one is the only way a new lab target, campaign or CVE
    reproduction enters the queue.
 3. **One monthly limit**, in USD or tokens, whichever the owner sets it in.
-4. **The cost card has two persistent toggles**: unit `usd | tokens` at its top left, period
-   `1d | 7d | 30d` at its top right. They change only that card: spend for the period, split by mode,
-   with the month to date against the limit underneath. The rest of the page covers "since your last
-   visit". The choices are kept on the server, so the phone and the desktop agree.
+4. **One window governs the whole page**: `24 hours | 7 days | 30 days`, top right, rolling.
+   Not "since your last visit" -- several people read one instance, and a mark that moves when
+   anybody opens the page hides from the second reader what the first came to see. The cost card
+   keeps the one choice that is only meaningful there, `usd | tokens`. Both are kept on the server,
+   so the phone and the desktop agree.
 5. Sidebar: Overview · Modes (Active scans, 0-lab, 1-lab) · Library (Exploits, CVE tracker, Research) ·
    **Running now** (live runs, with a red dot for a failing one) · Settings at the bottom.
 6. "Research" is the existing git-style research repository (project profiles, write-ups, finished PoC
@@ -110,9 +111,9 @@ keep running without asking again, within the limit.
 - **Piece 3** (commits `1371356`, `0a16ede`): `overview.py` and `GET /api/overview`, the Overview
   page in place of the dashboard, the sidebar's Library group, and the research lab grouped by
   system instead of by hunt kind.
-- Two corrections the live page forced: re-opening within 30 minutes is the same visit (a refresh
-  must not erase what you came back to read) and the window never shrinks below 24 hours; spend
-  per mode lives only on the cost card, because two windows disagreed with each other.
+- Corrections the live page forced: spend per mode lives only on the cost card, because two
+  windows disagreed with each other; and (commit `5b876e6`) the "since your last visit" mark was
+  dropped entirely in favour of a rolling window, because it assumed a single reader.
 
 ## Still to build
 
