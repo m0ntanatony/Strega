@@ -336,6 +336,7 @@ class JobManager:
             "title": self.title_of(name, job),
             "follow_up": job.get("follow_up"),
             "retry_of": job.get("retry_of"),
+            "superseded_by": job.get("superseded_by"),
             "error": job.get("error"),
             "lab": (job.get("request") or {}).get("lab"),
             "has_log": self.log_path(name).is_file(),
@@ -365,6 +366,8 @@ class JobManager:
                 continue
             job = self.read_job(name)
             if not job:
+                continue
+            if self.superseded(name, job):
                 continue
             request = job.get("request") or {}
             targets = request.get("targets") or []
@@ -488,6 +491,22 @@ class JobManager:
     def mark_preparing(self, name: str) -> None:
         self._update_job(name, state="preparing", error=None, ended_at=None)
 
+    def superseded(self, name: str, job: dict[str, Any] | None = None) -> str | None:
+        """The run that replaced this one, if it still exists.
+
+        A successor that has since been deleted does not count: the attempt it
+        replaced is then the only record there is, and hiding it would lose
+        the scan altogether.
+        """
+        job = job if job is not None else self.read_job(name)
+        successor = (job or {}).get("superseded_by")
+        if not isinstance(successor, str) or not successor:
+            return None
+        if not valid_run_name(successor):
+            return None
+        exists = self._job_path(successor).is_file() or (self.runs_dir / successor).is_dir()
+        return successor if exists else None
+
     def original_request(self, name: str) -> dict[str, Any] | None:
         """The launch parameters of a web-started run, or None for CLI runs."""
         request = (self.read_job(name) or {}).get("request")
@@ -498,6 +517,11 @@ class JobManager:
 
         Unlike ``resume`` (which continues an interrupted run in place) this
         works for scans that never got going, such as a failed start.
+
+        The attempt that failed is kept -- its log is usually the only record
+        of *why* it failed -- but it stands down from the scan list in favour
+        of the run replacing it. Two entries for one scan, one of them dead,
+        is a list that grows a line every time something goes wrong.
         """
         if not valid_run_name(name):
             raise LaunchError("Unknown run.")
@@ -507,7 +531,9 @@ class JobManager:
         if previous is None:
             raise LaunchError("Only scans started from the web UI can be retried.")
         request = self.request_from_record(previous)
-        return self.launch(request, retry_of=name)
+        started = self.launch(request, retry_of=name)
+        self._update_job(name, superseded_by=started)
+        return started
 
     @staticmethod
     def request_from_record(previous: dict[str, Any]) -> LaunchRequest:

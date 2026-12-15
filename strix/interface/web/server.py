@@ -397,6 +397,10 @@ class WebState:
     def runs_payload(self) -> dict[str, Any]:
         runs = []
         for run_dir in self.run_dirs():
+            # A failed attempt that has been restarted from scratch stands
+            # down in favour of the run replacing it; it is still reachable.
+            if self.jobs.superseded(run_dir.name):
+                continue
             entry = self._list_entry(run_dir)
             activity = self.run_activity(run_dir, self.record(run_dir))
             entry.update(

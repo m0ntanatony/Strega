@@ -185,6 +185,10 @@ function keepTail(text: string): string {
 
 /** Tails a web-launched scan's stdout/stderr, polling while it is active. */
 export function ScanLogView({ run, embedded = false }: { run: string; embedded?: boolean }) {
+  // A run restarted from scratch replaces the attempt that failed, and that
+  // attempt leaves the scan list. Its log is usually the only answer to "why
+  // did it fail", so this is the way back to it.
+  const [showing, setShowing] = useState(run);
   const [log, setLog] = useState("");
   const [job, setJob] = useState<JobStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -203,7 +207,7 @@ export function ScanLogView({ run, embedded = false }: { run: string; embedded?:
         return;
       }
       try {
-        const data = await fetchScanLog(run, offset);
+        const data = await fetchScanLog(showing, offset);
         if (cancelled) return;
         offset = data.offset;
         if (data.reset) setLog(data.log);
@@ -223,6 +227,10 @@ export function ScanLogView({ run, embedded = false }: { run: string; embedded?:
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
+  }, [showing]);
+
+  useEffect(() => {
+    setShowing(run);
   }, [run]);
 
   useEffect(() => {
@@ -230,8 +238,41 @@ export function ScanLogView({ run, embedded = false }: { run: string; embedded?:
   }, [log, follow]);
 
   const state = job?.active ? "running" : (job?.state ?? "unknown");
+  const earlier = showing === run ? job?.retry_of : null;
   return (
     <div className="space-y-3">
+      {(earlier || showing !== run) && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-[12px] text-[#aaa]">
+          {showing === run ? (
+            <>
+              <span>
+                Restarted from scratch after{" "}
+                <span className="font-mono text-[#ededed]">{earlier}</span> failed.
+              </span>
+              <button
+                type="button"
+                className="text-[#ededed] underline underline-offset-2 hover:text-white"
+                onClick={() => setShowing(earlier as string)}
+              >
+                Show what that attempt said
+              </button>
+            </>
+          ) : (
+            <>
+              <span>
+                The earlier attempt, <span className="font-mono text-[#ededed]">{showing}</span>.
+              </span>
+              <button
+                type="button"
+                className="text-[#ededed] underline underline-offset-2 hover:text-white"
+                onClick={() => setShowing(run)}
+              >
+                Back to this run
+              </button>
+            </>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-3">
         {!embedded && (
           <>

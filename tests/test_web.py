@@ -969,6 +969,60 @@ def test_retry_relaunches_a_failed_scan(web: tuple[Client, WebState]) -> None:
     _wait(lambda: not state.jobs.is_active(second))
 
 
+def test_a_restarted_scan_replaces_the_attempt_that_failed(
+    web: tuple[Client, WebState]
+) -> None:
+    """Restarting from scratch must not leave two entries for one scan."""
+    client, state = web
+    client.login()
+    _, body = client.post("/api/scans", {"targets": ["https://example.com"], "title": "Acme"})
+    first = body["run"]
+    _wait(lambda: state.jobs.is_active(first))
+    client.post("/api/scans/stop", {"run": first})
+    _wait(lambda: not state.jobs.is_active(first))
+
+    second = client.post("/api/scans/retry", {"run": first})[1]["run"]
+    _wait(lambda: state.jobs.is_active(second))
+    client.post("/api/scans/stop", {"run": second})
+    _wait(lambda: not state.jobs.is_active(second))
+
+    payload = client.get("/api/runs")[1]
+    listed = {r["name"] for r in payload["runs"]} | {p["name"] for p in payload["pending"]}
+    assert second in listed
+    assert first not in listed, "the failed attempt is still doubling the list"
+
+    # Stood down, not thrown away: its log is why the first one failed, and
+    # it is still served -- only the list stops carrying a line for it.
+    assert state.jobs.read_job(first) is not None
+    assert client.get(f"/api/scans/log?run={first}")[0] == 200
+    assert state.jobs.job_status(first)["superseded_by"] == second
+
+
+def test_a_failed_attempt_comes_back_if_its_replacement_is_deleted(
+    web: tuple[Client, WebState]
+) -> None:
+    """Otherwise deleting the retry would lose the scan altogether."""
+    client, state = web
+    client.login()
+    _, body = client.post("/api/scans", {"targets": ["https://example.com"]})
+    first = body["run"]
+    _wait(lambda: state.jobs.is_active(first))
+    client.post("/api/scans/stop", {"run": first})
+    _wait(lambda: not state.jobs.is_active(first))
+    second = client.post("/api/scans/retry", {"run": first})[1]["run"]
+    _wait(lambda: state.jobs.is_active(second))
+    client.post("/api/scans/stop", {"run": second})
+    _wait(lambda: not state.jobs.is_active(second))
+    assert state.jobs.superseded(first) == second
+
+    state.jobs.delete(second)
+
+    assert state.jobs.superseded(first) is None
+    payload = client.get("/api/runs")[1]
+    listed = {r["name"] for r in payload["runs"]} | {p["name"] for p in payload["pending"]}
+    assert first in listed
+
+
 def test_rename_shows_in_the_run_list(web: tuple[Client, WebState]) -> None:
     client, state = web
     client.login()

@@ -1173,6 +1173,8 @@ export interface JobStatus {
   follow_up: { of: string; issue: string; kind: string } | null;
   /** Set when this run is a re-run of another. */
   retry_of: string | null;
+  /** The run that replaced this one, if it was restarted from scratch. */
+  superseded_by?: string | null;
   /** Why a lab run could not start (its app did not come up). */
   error?: string | null;
   /** Set when the research lab launched this run. */
