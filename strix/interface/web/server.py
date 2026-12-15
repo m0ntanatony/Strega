@@ -111,6 +111,9 @@ def _started_after(job: dict[str, Any] | None, end_time: Any) -> bool:
 
 
 _MAX_BODY_BYTES = 1024 * 1024
+#: A vendor distribution: an application server, an installer, a VM-sized zip.
+_MAX_DIST_BYTES = 8 * 1024 * 1024 * 1024
+_UPLOAD_CHUNK = 1024 * 1024
 _STEER_MESSAGE_MAX = 4000
 
 _DOWNLOADS: dict[str, tuple[str, str]] = {
@@ -661,10 +664,19 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 parts.append("Secure")
             return "; ".join(parts)
 
-        def _same_origin(self) -> bool:
-            """Reject cross-site writes. JSON-only bodies already force a CORS preflight."""
+        def _same_origin(self, *, binary: bool = False) -> bool:
+            """Reject cross-site writes. JSON-only bodies already force a CORS preflight.
+
+            An uploaded distribution is sent as ``application/octet-stream``,
+            which is no more a simple request type than JSON is: a page on
+            another site still cannot send one without a preflight, and this
+            server answers no preflight. The Origin check below still runs.
+            """
+            allowed = {"application/json", "application/octet-stream"} if binary else (
+                {"application/json"}
+            )
             content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if content_type != "application/json":
+            if content_type not in allowed:
                 return False
             origin = self.headers.get("Origin")
             if not origin:
@@ -929,8 +941,17 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
         # -- POST ------------------------------------------------------------------
 
         def _post_api(self, path: str) -> None:  # noqa: PLR0911, PLR0912, PLR0915
-            if not self._same_origin():
+            if not self._same_origin(binary=path == "/api/lab/dist/upload"):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross_origin"})
+                return
+            # A vendor distribution is a file, often a large one. It is read
+            # off the socket rather than parsed as JSON: a gigabyte of base64
+            # in memory would be a poor way to receive a tarball.
+            if path == "/api/lab/dist/upload":
+                if not self._authenticated():
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                    return
+                self._dist_upload()
                 return
             body = self._read_body(
                 _MAX_UPLOAD_BYTES if path == "/api/issues/screenshot-upload" else _MAX_BODY_BYTES
@@ -1061,6 +1082,45 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._issue_action(path.rsplit("/", 1)[1], body)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
+
+        def _dist_upload(self) -> None:
+            """Receive an archive and hand it to the lab as a version."""
+            query = parse_qs(urlsplit(self.path).query)
+            project_id = (query.get("id") or [""])[0]
+            name = (query.get("name") or [""])[0]
+            length = int(self.headers.get("Content-Length") or 0)
+            if not project_id or not name:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id and name are required"})
+                return
+            if length <= 0 or length > _MAX_DIST_BYTES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": "The file must be between 1 byte and "
+                        f"{_MAX_DIST_BYTES // 2**30} GB."
+                    },
+                )
+                return
+            try:
+                folder = state.lab.projects.dists_dir(project_id)
+                incoming = folder / f".incoming-{secrets.token_hex(8)}"
+                remaining = length
+                with incoming.open("wb") as handle:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(_UPLOAD_CHUNK, remaining))
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        remaining -= len(chunk)
+                if remaining:
+                    incoming.unlink(missing_ok=True)
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "the upload was cut short"})
+                    return
+                record = state.lab.projects.adopt_dist(project_id, name, incoming)
+            except (LabError, OSError) as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "dist": record})
 
         def _skill_action(self, path: str, body: dict[str, Any]) -> None:
             try:

@@ -1635,6 +1635,10 @@ export interface LabProject {
   id: string;
   name: string;
   repo_url: string;
+  /** "product" is a vendor build: no source, versions are tags or archives. */
+  kind?: "source" | "product";
+  dists?: Record<string, LabDist>;
+  tags?: Record<string, string>;
   state: "cloning" | "ready" | "error";
   error: string | null;
   default_branch: string | null;
@@ -1741,6 +1745,7 @@ export interface LabProjectSummary {
   /** "product" is a vendor build: no source, versions are image tags. */
   kind?: "source" | "product";
   image?: string | null;
+  dists?: LabDist[];
   state: LabProject["state"];
   error: string | null;
   default_branch: string | null;
@@ -1840,6 +1845,51 @@ export async function fetchLabDeployLog(
 
 export async function createLabProject(repoUrl: string, name?: string): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/projects/create", { repo_url: repoUrl, name }), "create_failed");
+}
+
+/** One version of a vendor build that arrived as a file rather than a tag. */
+export interface LabDist {
+  id: string;
+  name: string;
+  file: string;
+  size: number;
+  added: string;
+}
+
+/** Send an archive as a version of a vendor build. Streams: it may be large. */
+export async function uploadLabDist(
+  id: string,
+  file: File,
+  onProgress?: (fraction: number) => void
+): Promise<ActionResult> {
+  const query = `?id=${encodeURIComponent(id)}&name=${encodeURIComponent(file.name)}`;
+  // XHR rather than fetch: a vendor distribution is big enough that an
+  // upload with no progress to show is an upload that looks frozen.
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/lab/dist/upload" + query);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress?.(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      let parsed: unknown = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        parsed = {};
+      }
+      const data = (parsed ?? {}) as { error?: string };
+      if (xhr.status === 200) resolve({ ok: true, data: data as Record<string, unknown> });
+      else resolve({ ok: false, error: data.error || "upload_failed" });
+    };
+    xhr.onerror = () => resolve({ ok: false, error: "upload_failed" });
+    xhr.send(file);
+  });
+}
+
+export async function deleteLabDist(id: string, dist: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/dist/delete", { id, dist }), "delete_failed");
 }
 
 /** A project with no source: a vendor's published image, versions as tags. */

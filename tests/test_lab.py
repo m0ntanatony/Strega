@@ -7,8 +7,10 @@ import json
 import shlex
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1901,3 +1903,95 @@ def test_the_same_vendor_build_is_not_added_twice(lab_web: _LabWeb) -> None:
 
     with pytest.raises(LabError, match="already"):
         lab.projects.create({"kind": "product", "image": "atlassian/confluence:8.5.4"})
+
+
+def test_a_distribution_becomes_a_version(lab_web: _LabWeb, tmp_path: Path) -> None:
+    """The vendor ships a tarball, not an image."""
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "name": "Confluence"})
+    archive = tmp_path / "confluence-8.5.4.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        for name, data in (("confluence-8.5.4/bin/start.sh", b"#!/bin/sh\n"),):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+
+    record = lab.projects.adopt_dist(project["id"], "confluence-8.5.4.tar.gz", archive)
+    sha = lab.projects.resolve(project["id"], "confluence-8.5.4.tar.gz")
+    tree = lab.projects.checkout(project["id"], "target", sha)
+
+    assert sha == record["id"], "the file names the version"
+    assert (tree / "bin" / "start.sh").exists(), "the slot holds the unpacked distribution"
+
+
+def test_a_product_can_be_archives_only(lab_web: _LabWeb) -> None:
+    """Software with no published image at all still gets a project."""
+    lab = lab_web[1].lab
+
+    project = lab.projects.create({"kind": "product", "name": "Some appliance"})
+
+    assert project["deploy"]["image"] == ""
+    # Nothing to run yet, so the AI setup is the sensible starting point.
+    assert project["deploy"]["mode"] == "auto"
+
+
+def test_an_archive_version_is_not_asked_to_be_an_image(lab_web: _LabWeb, tmp_path: Path) -> None:
+    """The error has to say what to do, not just that it went wrong."""
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    archive = tmp_path / "app.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("bin/run", b"x")
+    lab.projects.adopt_dist(project["id"], "app.zip", archive)
+    sha = lab.projects.resolve(project["id"], "app.zip")
+    tree = lab.projects.checkout(project["id"], "target", sha)
+    record = lab.projects.require(project["id"])
+
+    with pytest.raises(LabError, match="Set up with AI"):
+        lab.deployer.render(record, "target", tree, None, sha)
+
+
+def test_a_distribution_in_use_is_not_deleted(lab_web: _LabWeb, tmp_path: Path) -> None:
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "name": "Appliance"})
+    archive = tmp_path / "app.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("bin/run", b"x")
+    record = lab.projects.adopt_dist(project["id"], "app.zip", archive)
+    lab.projects.update(
+        project["id"],
+        lambda p: p.setdefault("deployments", {}).update(
+            {"target": {"state": "up", "sha": record["id"]}}
+        ),
+    )
+
+    with pytest.raises(LabError, match="running this version"):
+        lab.projects.remove_dist(project["id"], str(record["id"]))
+
+
+def test_a_repository_takes_no_distributions(lab_web: _LabWeb, tmp_path: Path) -> None:
+    """A project with source has commits; mixing the two would be confusing."""
+    lab = lab_web[1].lab
+    project = lab.projects.create({"repo_url": "https://github.com/example/app"})
+    archive = tmp_path / "app.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("bin/run", b"x")
+
+    with pytest.raises(LabError, match="vendor build"):
+        lab.projects.adopt_dist(project["id"], "app.zip", archive)
+
+
+def test_distributions_are_offered_as_versions(lab_web: _LabWeb, tmp_path: Path) -> None:
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    lab.projects.resolve(project["id"], "8.5.4")
+    archive = tmp_path / "confluence-8.5.5.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("bin/run", b"x")
+    lab.projects.adopt_dist(project["id"], "confluence-8.5.5.zip", archive)
+
+    refs = lab.projects.list_refs(project["id"])
+
+    names = [t["name"] for t in refs["tags"]]
+    assert names == ["confluence-8.5.5.zip", "8.5.4"], "the upload is the likely pick, so first"
+    assert refs["branches"] == []

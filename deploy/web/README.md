@@ -431,8 +431,12 @@ CVE. The dashboard's globe works the same way.
   only the scan's sandbox joins.
 - **Vendor builds** (**Add a project** → **Vendor build**) are for software you
   can install but not read: Confluence, Jira, Nexus, an enterprise edition.
-  Give the image (`atlassian/confluence`); a version is its tag (`8.5.4`),
-  typed in Setup where a branch would go. Two versions still run side by side
+  A version is either an image tag (`atlassian/confluence` → `8.5.4`, typed in
+  Setup where a branch would go) or a file the vendor ships: upload the
+  `.tar.gz`, `.zip`, `.war` or `.jar` under **Versions you have uploaded** and
+  the lab unpacks it into the slot, where the compose file inside it — or
+  **Set up with AI**, which reads what is in the archive — runs it. Software
+  with no published image at all needs no image: name it and upload. Two versions still run side by side
   for a 1-day pair, but there is no source and no diff, so the hunt is
   black-box and the agents are told so. Windows-only software (IIS, Exchange)
   is not covered: that needs a lab host with KVM.

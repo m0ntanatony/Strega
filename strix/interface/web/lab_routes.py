@@ -50,6 +50,11 @@ def _project_summary(lab: Lab, project: dict[str, Any]) -> dict[str, Any]:
             slot: {k: d.get(k) for k in ("state", "sha", "url", "error")}
             for slot, d in (project.get("deployments") or {}).items()
         },
+        "dists": sorted(
+            (project.get("dists") or {}).values(),
+            key=lambda d: str(d.get("added") or ""),
+            reverse=True,
+        ),
         "watch": {
             "enabled": bool(watch.get("enabled")),
             "branch": watch.get("branch"),
@@ -282,6 +287,9 @@ def handle_post(
             return HTTPStatus.OK, {"ok": True}
         if path in {"/api/lab/deploy", "/api/lab/pin", "/api/lab/teardown"}:
             return _deployment(lab, path, project_id, body)
+        if path == "/api/lab/dist/delete":
+            lab.projects.remove_dist(project_id, str(body.get("dist") or ""))
+            return HTTPStatus.OK, {"ok": True}
         if path == "/api/lab/launch":
             kind = str(body.get("kind") or "")
             if kind == "one_day":

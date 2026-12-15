@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useUrlParam } from "@/lib/urlState";
 import {
   AlertTriangle,
@@ -10,10 +10,12 @@ import {
   ListChecks,
   Loader2,
   Play,
+  Package,
   RefreshCw,
   Rocket,
   Search,
   Server,
+  Upload,
   Settings2,
   Pin,
   PinOff,
@@ -30,6 +32,7 @@ import {
   forgetLabMemory,
   startLabCampaign,
   stopLabCampaign,
+  deleteLabDist,
   deployLab,
   fetchLabCompose,
   fetchLabHosts,
@@ -46,6 +49,7 @@ import {
   pinLab,
   teardownLab,
   updateLabProject,
+  uploadLabDist,
   type LabAdvisory,
   type LabCampaign,
   type LabMemory,
@@ -55,6 +59,7 @@ import {
   type LabDeployment,
   type LabHost,
   type LabDisk,
+  type LabDist,
   type LabProject,
   type LabRef,
   type LabRun,
@@ -62,7 +67,7 @@ import {
 } from "@/data/serverSource";
 import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
-import { Badge, DiskWarning } from "./LabView";
+import { Badge, DiskWarning, formatBytes } from "./LabView";
 
 type Tab = "setup" | "one_day" | "zero_day" | "watch" | "runs";
 const TAB_IDS: readonly Tab[] = ["setup", "one_day", "zero_day", "watch", "runs"];
@@ -249,6 +254,95 @@ export default function LabProjectView({
 
 // -- Setup ------------------------------------------------------------------------
 
+/** Versions of a vendor build that arrived as files rather than tags. */
+function DistCard({ project, reload }: { project: LabProject; reload: () => Promise<void> }) {
+  const input = useRef<HTMLInputElement | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const dists = Object.values(project.dists ?? {});
+
+  const send = async (file: File) => {
+    setBusy(true);
+    setError(null);
+    setProgress(0);
+    const res = await uploadLabDist(project.id, file, setProgress);
+    setBusy(false);
+    if (!res.ok) setError(res.error);
+    else await reload();
+    if (input.current) input.current.value = "";
+  };
+
+  return (
+    <Card title="Versions you have uploaded" icon={Package}>
+      <p className="max-w-3xl text-[12px] leading-relaxed text-[#888]">
+        Software that ships as a download rather than an image: the vendor&apos;s{" "}
+        <span className="font-mono text-[#aaa]">.tar.gz</span>,{" "}
+        <span className="font-mono text-[#aaa]">.zip</span>,{" "}
+        <span className="font-mono text-[#aaa]">.war</span> and the rest. The lab unpacks each one
+        into its own slot, so a version here is picked in Deploy exactly as a tag is &mdash; and
+        &ldquo;Set up with AI&rdquo; above can read what is inside and write the deployment for it.
+      </p>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <input
+          ref={input}
+          type="file"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void send(file);
+          }}
+        />
+        <button
+          onClick={() => input.current?.click()}
+          disabled={busy}
+          className="inline-flex flex-shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-white/20 px-4 py-2 text-sm text-white hover:bg-white/[0.06] disabled:opacity-40"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          {busy ? `Sending ${Math.round(progress * 100)}%` : "Upload a distribution"}
+        </button>
+        {busy && (
+          <div className="h-1 w-48 overflow-hidden rounded-full bg-white/[0.08]">
+            <div
+              className="h-full bg-emerald-400 transition-[width]"
+              style={{ width: `${Math.round(progress * 100)}%` }}
+            />
+          </div>
+        )}
+      </div>
+      {error && <div className="text-[12px] text-red-400">{error}</div>}
+
+      {dists.length === 0 ? (
+        <div className="text-[12px] text-[#666]">Nothing uploaded yet.</div>
+      ) : (
+        <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.08]">
+          {dists.map((dist) => (
+            <div key={dist.id} className="flex items-center justify-between gap-3 px-3 py-2">
+              <div className="min-w-0">
+                <div className="truncate font-mono text-[12px] text-[#ededed]">{dist.name}</div>
+                <div className="text-[11px] tabular-nums text-[#666]">
+                  {formatBytes(dist.size)} · {new Date(dist.added).toLocaleString()}
+                </div>
+              </div>
+              <button
+                onClick={async () => {
+                  const res = await deleteLabDist(project.id, dist.id);
+                  if (!res.ok) setError(res.error);
+                  else await reload();
+                }}
+                className="shrink-0 text-[12px] text-[#777] hover:text-red-400"
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs | null; reload: () => Promise<void> }) {
   const [mode, setMode] = useState<LabDeployMode>(project.deploy.mode);
   const [composeFile, setComposeFile] = useState(project.deploy.compose_file ?? "");
@@ -349,6 +443,7 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
 
   return (
     <div className="space-y-6">
+      {project.kind === "product" && <DistCard project={project} reload={reload} />}
       <Card title="How the app runs" icon={Server}>
         <div className="flex flex-wrap gap-2">
           {(

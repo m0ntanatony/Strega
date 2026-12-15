@@ -43,6 +43,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+from strix.interface.web.lab_dists import DistError, archive_kind, digest, safe_name, unpack
+
+
 logger = logging.getLogger(__name__)
 
 _ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
@@ -403,15 +406,21 @@ class Projects:
         downstream still speaks commits, so a tag is given a stable synthetic
         id (see :func:`product_sha`) and remembered against it.
         """
-        image = normalize_image(str(body.get("image") or ""))
+        raw_image = str(body.get("image") or "").strip()
+        image = normalize_image(raw_image) if raw_image else ""
         for existing in self.all():
+            if not image:
+                break
             if (existing.get("deploy") or {}).get("image") == image and existing.get("kind") == (
                 PRODUCT
             ):
                 raise LabError(f"This image is already the project '{existing['name']}'.")
-        base = re.sub(r"[^a-z0-9]+", "-", image.rsplit("/", 1)[-1].split(":")[0].lower())
+        asked = " ".join(str(body.get("name") or "").split())[:80]
+        if not image and not asked:
+            raise LabError("Give the software a name, or the image it is published as.")
+        base = re.sub(r"[^a-z0-9]+", "-", (image.rsplit("/", 1)[-1] or asked).split(":")[0].lower())
         project_id = f"{base.strip('-')[:30] or 'product'}-{secrets.token_hex(2)}"
-        name = " ".join(str(body.get("name") or "").split())[:80] or image.rsplit("/", 1)[-1]
+        name = asked or image.rsplit("/", 1)[-1]
         project: dict[str, Any] = {
             "id": project_id,
             "name": name,
@@ -423,8 +432,12 @@ class Projects:
             "default_branch": None,
             "created": now_iso(),
             "tags": {},
+            # Uploaded distributions, keyed by the id standing in for a commit.
+            "dists": {},
             "deploy": {
-                "mode": "image",
+                # With no image there is nothing to run yet: the versions will
+                # arrive as archives, and what runs them is worked out then.
+                "mode": "image" if image else "auto",
                 "compose_file": None,
                 "entry_service": None,
                 "port": None,
@@ -556,6 +569,10 @@ class Projects:
         """
         project = self.require(project_id)
         if project.get("kind") == PRODUCT:
+            named = str(ref or "").strip()
+            for dist_id, record in (project.get("dists") or {}).items():
+                if named in {dist_id, str(record.get("name") or "")}:
+                    return str(dist_id)
             tag = check_image_tag(ref)
             sha = product_sha(tag)
             self.update(project_id, lambda p: p.setdefault("tags", {}).update({sha: tag}))
@@ -578,11 +595,22 @@ class Projects:
             # version the vendor publishes. What is offered back is what this
             # project has already run, so a pair is easy to set up again.
             known = sorted({str(t) for t in (project.get("tags") or {}).values()}, reverse=True)
-            return {
-                "default_branch": None,
-                "tags": [{"name": tag, "sha": product_sha(tag), "date": ""} for tag in known],
-                "branches": [],
-            }
+            versions = [{"name": tag, "sha": product_sha(tag), "date": ""} for tag in known]
+            # An uploaded distribution is a version like any other, and the
+            # one most likely to be picked, so it comes first.
+            versions = [
+                {
+                    "name": str(d.get("name") or i),
+                    "sha": str(i),
+                    "date": str(d.get("added") or ""),
+                }
+                for i, d in sorted(
+                    (project.get("dists") or {}).items(),
+                    key=lambda kv: str(kv[1].get("added") or ""),
+                    reverse=True,
+                )
+            ] + versions
+            return {"default_branch": None, "tags": versions, "branches": []}
         repo = self._ready_repo(project_id)
         out = git(repo, "for-each-ref", "--sort=-creatordate", "--count=300",
                   "--format=%(refname)\t%(objectname)\t%(creatordate:iso-strict)",
@@ -797,16 +825,86 @@ class Projects:
             return git(repo, "show", "--end-of-options", f"{sha}:{path}", timeout=60)[:max_chars]
         return ""
 
+    # -- distributions ---------------------------------------------------------
+
+    def dists_dir(self, project_id: str) -> Path:
+        path = self.data_dir / ".web" / "lab" / "dists" / project_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def adopt_dist(self, project_id: str, name: str, incoming: Path) -> dict[str, Any]:
+        """Take a downloaded or uploaded archive in as a version of this product.
+
+        The file is checked before it is kept: an archive the lab cannot
+        unpack is not a version, and finding that out at deploy time would
+        mean finding it out an hour later.
+        """
+        project = self.require(project_id)
+        if project.get("kind") != PRODUCT:
+            raise LabError("Only a vendor build takes distributions; a repository has commits.")
+        try:
+            clean = safe_name(name)
+            archive_kind(clean)
+        except DistError as exc:
+            incoming.unlink(missing_ok=True)
+            raise LabError(str(exc)) from exc
+        sha = digest(incoming)
+        kept = self.dists_dir(project_id) / f"{sha}-{clean}"
+        if kept.exists():
+            incoming.unlink(missing_ok=True)
+        else:
+            incoming.replace(kept)
+        record = {
+            "id": sha,
+            "name": clean,
+            "file": kept.name,
+            "size": kept.stat().st_size,
+            "added": now_iso(),
+        }
+        self.update(project_id, lambda p: p.setdefault("dists", {}).update({sha: record}))
+        return record
+
+    def remove_dist(self, project_id: str, dist_id: str) -> None:
+        project = self.require(project_id)
+        record = (project.get("dists") or {}).get(dist_id)
+        if not record:
+            raise LabError("No such distribution.")
+        for slot, deployment in (project.get("deployments") or {}).items():
+            if deployment.get("sha") == dist_id and deployment.get("state") not in {"", "down"}:
+                raise LabError(f"The {slot} slot is running this version; take it down first.")
+        (self.dists_dir(project_id) / str(record["file"])).unlink(missing_ok=True)
+        for tree in self.trees_dir.glob(f"{project_id}/*-{dist_id[:12]}"):
+            shutil.rmtree(tree, ignore_errors=True)
+        self.update(project_id, lambda p: (p.get("dists") or {}).pop(dist_id, None) and None)
+
+    def dist_file(self, project: dict[str, Any], sha: str) -> Path | None:
+        record = (project.get("dists") or {}).get(sha)
+        if not record:
+            return None
+        return self.dists_dir(project["id"]) / str(record["file"])
+
     def _product_tree(self, project: dict[str, Any], slot: str, sha: str) -> Path:
         """A stand-in for the worktree: there is no source, only a version.
 
         Everything downstream expects a directory per slot, so it gets one --
         holding the one fact there is to hold, which image is running there.
         """
+        path = self.tree_path(project["id"], slot, sha)
+        archive = self.dist_file(project, sha)
+        if archive is not None:
+            # The distribution's own files are the slot's tree, so the compose
+            # modes and the AI setup work on it exactly as on a checkout.
+            if not (path / ".unpacked").exists():
+                require_disk(self.data_dir, "unpack a distribution")
+                try:
+                    unpack(archive, path)
+                except DistError as exc:
+                    raise LabError(str(exc)) from exc
+                (path / ".unpacked").write_text(f"{archive.name}\n", encoding="utf-8")
+            return path
         tag = str((project.get("tags") or {}).get(sha) or "")
         if not tag:
             raise LabError("That version was never resolved; set it again in Setup.")
-        path = self.tree_path(project["id"], slot, sha)
         path.mkdir(parents=True, exist_ok=True)
         image = (project.get("deploy") or {}).get("image") or ""
         (path / "VERSION").write_text(

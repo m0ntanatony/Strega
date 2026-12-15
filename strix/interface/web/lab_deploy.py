@@ -958,15 +958,22 @@ class Deployer:
         """The project's compose document (or image), rendered and sanitized."""
         deploy = project.get("deploy") or {}
         env = {str(k): str(v) for k, v in (deploy.get("env") or {}).items()}
+        product = project.get("kind") == PRODUCT
         if deploy.get("mode") == "image":
+            if product and sha and self.projects.dist_file(project, sha) is not None:
+                # This version arrived as an archive, not as a tag. Its files
+                # are unpacked in the tree, so it runs the way source does --
+                # but only if the mode says so.
+                raise LabError(
+                    "This version is an uploaded distribution, so there is no image to run. "
+                    "In Setup, choose the compose file inside it, or Set up with AI."
+                )
             if not deploy.get("image"):
                 raise LabError("Set the image to deploy.")
             # A product's slots are different versions of the same image, so
             # the tag comes from the slot, not from the project.
-            image = (
-                self.projects.product_image(project, sha)
-                if project.get("kind") == PRODUCT and sha
-                else str(deploy["image"])
+            image = self.projects.product_image(project, sha) if product and sha else (
+                str(deploy["image"])
             )
             doc = image_compose(image, env)
             entry: str | None = "app"
