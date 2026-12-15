@@ -17,12 +17,15 @@ shell string, so a filename can never become a command.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import logging
 import os
 import posixpath
 import re
 import shutil
+import struct
 import subprocess
+import termios
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -47,6 +50,10 @@ _TIMEOUT = 20.0
 # One shell's scrollback. Enough to read a long `ls -la` back, small enough
 # that a runaway `yes` cannot eat the server.
 SCROLLBACK_BYTES = 256 * 1024
+#: What a shell believes its window is until the browser says otherwise.
+DEFAULT_ROWS, DEFAULT_COLS = 24, 80
+#: A window bigger than this is a bad number, not a big screen.
+MAX_ROWS, MAX_COLS = 300, 500
 MAX_SHELLS = 4
 _IDLE_SECONDS = 60 * 60
 
@@ -221,12 +228,29 @@ def archive(run: str) -> Iterator[bytes]:
 # -- the shell -----------------------------------------------------------------------
 
 
+def _own_the_terminal() -> None:
+    """Put the client in its own session and give it the pty for real.
+
+    ``setsid`` alone keeps Ctrl-C inside the shell, but it leaves the process
+    with no controlling terminal -- and a process with no controlling terminal
+    is never sent ``SIGWINCH``. The docker client watches for that signal to
+    learn the window has changed and to pass the new size to the container, so
+    without ``TIOCSCTTY`` every resize stops here and the shell inside spends
+    its life believing it is 80x24.
+    """
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
 class Shell:
     """One `docker exec` with a pty, its output kept in a ring buffer.
 
     The browser cannot hold a socket open to this server, so the transport is
     polling: everything the shell has written is kept with a byte offset, and
-    the client asks for whatever arrived after the offset it last saw.
+    the client asks for whatever arrived after the offset it last saw. What
+    travels is raw pty bytes, escape sequences and all, so a real terminal
+    emulator at the other end renders ``top`` and ``vim`` as the shell meant
+    them -- the polling only decides when the bytes arrive, not what they are.
     """
 
     def __init__(self, container: str, shell_id: str) -> None:
@@ -239,6 +263,9 @@ class Shell:
         self.touched = time.monotonic()
         self._lock = threading.Lock()
         self._master, slave = os.openpty()
+        # The size is set before the client starts, so it reads the right one
+        # at startup rather than beginning at 80x24 and being corrected.
+        self.resize(DEFAULT_ROWS, DEFAULT_COLS)
         argv = ["docker", "exec", "-i", "-t", "-e", "TERM=xterm-256color"]
         argv += ["-w", WORKSPACE, container, SHELL_BIN, "-l"]
         self.proc = subprocess.Popen(  # noqa: S603 - fixed argv, never a shell
@@ -246,7 +273,7 @@ class Shell:
             stdin=slave,
             stdout=slave,
             stderr=slave,
-            preexec_fn=os.setsid,  # noqa: PLW1509 - its own session, so Ctrl-C stays inside
+            preexec_fn=_own_the_terminal,  # noqa: PLW1509 - see the helper
         )
         os.close(slave)
         self._reader = threading.Thread(target=self._pump, name=f"shell-{shell_id}", daemon=True)
@@ -270,6 +297,19 @@ class Shell:
     def write(self, text: str) -> None:
         self.touched = time.monotonic()
         os.write(self._master, text.encode("utf-8"))
+
+    def resize(self, rows: int, cols: int) -> None:
+        """Tell the pty how big its window is.
+
+        Without this every shell believes it is 80x24, and anything that draws
+        itself -- a pager, an editor, a progress bar, even `ls` in columns --
+        wraps at the wrong place. The browser knows the real size, so it says.
+        """
+        self.touched = time.monotonic()
+        rows = max(1, min(rows, MAX_ROWS))
+        cols = max(1, min(cols, MAX_COLS))
+        with contextlib.suppress(OSError):
+            fcntl.ioctl(self._master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     def read(self, since: int) -> dict[str, Any]:
         self.touched = time.monotonic()

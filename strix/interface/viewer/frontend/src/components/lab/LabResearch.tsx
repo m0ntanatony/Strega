@@ -46,6 +46,7 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
   const [targets, setTargets] = useState<ResearchTargets | null>(null);
   const [busy, setBusy] = useState<string>("");
   const [notice, setNotice] = useState<{ kind: "ok" | "bad"; text: string } | null>(null);
+  const [tab, setTab] = useState<ResearchTab>("suggestions");
 
   const load = useCallback(async () => {
     try {
@@ -103,15 +104,32 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
             {refreshed && <span className="text-[#666]"> Last rebuilt {refreshed}.</span>}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void act("refresh")}
-          disabled={!!busy}
-          className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white transition-colors hover:bg-white/[0.08] disabled:opacity-40"
-        >
-          {busy === "refresh" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-          Rebuild now
-        </button>
+        <div className="flex items-center gap-2">
+          <TabStrip
+            tab={tab}
+            setTab={setTab}
+            counts={{
+              suggestions: systems.length + loose.length,
+              exploits: null,
+              files: null,
+            }}
+          />
+          {tab === "suggestions" && (
+            <button
+              type="button"
+              onClick={() => void act("refresh")}
+              disabled={!!busy}
+              className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white transition-colors hover:bg-white/[0.08] disabled:opacity-40"
+            >
+              {busy === "refresh" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              Rebuild now
+            </button>
+          )}
+        </div>
       </div>
 
       {notice && (
@@ -127,16 +145,18 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
         </div>
       )}
 
-      {targets === null && <div className="text-[13px] text-[#666]">Loading…</div>}
+      {tab === "suggestions" && targets === null && (
+        <div className="text-[13px] text-[#666]">Loading…</div>
+      )}
 
-      {nothing && (
+      {tab === "suggestions" && nothing && (
         <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-6 text-center text-[13px] text-[#888]">
           Nothing suggested yet. The first list is built a few minutes after the server starts, once the CVE mirror is
           in place — or press “Rebuild now”.
         </div>
       )}
 
-      {!!systems.length && (
+      {tab === "suggestions" && !!systems.length && (
         <section className="space-y-2">
           <SectionTitle
             title="Worth looking at"
@@ -154,7 +174,7 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
         </section>
       )}
 
-      {!!loose.length && (
+      {tab === "suggestions" && !!loose.length && (
         <section className="space-y-2">
           <SectionTitle
             title="Published, with nothing here to hunt"
@@ -173,9 +193,50 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
         </section>
       )}
 
-      <PocRegisterPanel />
+      {tab === "exploits" && <PocRegisterPanel />}
 
-      <Repository />
+      {tab === "files" && <Repository />}
+    </div>
+  );
+}
+
+/** The three things this page holds, one at a time. */
+type ResearchTab = "suggestions" | "exploits" | "files";
+
+function TabStrip({
+  tab,
+  setTab,
+  counts,
+}: {
+  tab: ResearchTab;
+  setTab: (tab: ResearchTab) => void;
+  counts: Record<ResearchTab, number | null>;
+}) {
+  const tabs: { key: ResearchTab; label: string }[] = [
+    { key: "suggestions", label: "Worth hunting" },
+    { key: "exploits", label: "Exploits" },
+    { key: "files", label: "Files" },
+  ];
+  return (
+    <div className="flex gap-0.5 rounded-lg border border-white/[0.08] p-0.5">
+      {tabs.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          onClick={() => setTab(item.key)}
+          className={cn(
+            "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] transition-colors",
+            item.key === tab
+              ? "bg-white/[0.08] text-[#ededed]"
+              : "text-[#777] hover:text-[#aaa]"
+          )}
+        >
+          {item.label}
+          {counts[item.key] ? (
+            <span className="tabular-nums text-[11px] text-[#666]">{counts[item.key]}</span>
+          ) : null}
+        </button>
+      ))}
     </div>
   );
 }
@@ -682,13 +743,19 @@ function Repository() {
     return [...byFolder.entries()].sort(([a], [b]) => a.localeCompare(b));
   }, [files]);
 
-  if (files !== null && !files.length) return null;
+  if (files !== null && !files.length) {
+    return (
+      <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-6 text-center text-[13px] text-[#888]">
+        Nothing written down yet. A folder appears here the first time a run reports a finding.
+      </div>
+    );
+  }
 
   return (
     <section className="space-y-3 pt-2">
       <SectionTitle
-        title="The lab's notebook"
-        hint="A git repository on this server. Every reported finding is a folder with a runnable exploit, its evidence and what the check found."
+        title="Everything the lab has written down"
+        hint="A git repository on this server, under <data>/research. Each finding is a folder holding a runnable exploit, the evidence for it, and what an independent check made of it — so it still works somewhere else, months later."
       />
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">

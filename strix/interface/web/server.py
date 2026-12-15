@@ -1036,7 +1036,12 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 else:
                     self._send_json(HTTPStatus.OK, hunt)
-            elif path in {"/api/terminal/open", "/api/terminal/input", "/api/terminal/close"}:
+            elif path in {
+                "/api/terminal/open",
+                "/api/terminal/input",
+                "/api/terminal/close",
+                "/api/terminal/resize",
+            }:
                 self._terminal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
@@ -1296,7 +1301,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
         def _terminal_action(self, action: str, body: dict[str, Any]) -> None:
-            """Open a shell, type into it, or close it."""
+            """Open a shell, type into it, resize its window, or close it."""
             run = str(body.get("run") or "")
             if not valid_run_name(run) or state.resolve_run(run) is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
@@ -1311,11 +1316,15 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, {"ok": True})
                     return
                 shell = state.shells.get(run, shell_id)
+                if action == "resize":
+                    shell.resize(int(body.get("rows") or 0), int(body.get("cols") or 0))
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
                 shell.write(str(body.get("data") or ""))
                 self._send_json(HTTPStatus.OK, {"ok": True})
             except sandbox.SandboxUnavailableError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
 
         def _goal_action(self, action: str, body: dict[str, Any]) -> None:

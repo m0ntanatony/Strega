@@ -8,6 +8,10 @@ themselves are exercised against a real container by hand.
 
 from __future__ import annotations
 
+import fcntl
+import os
+import struct
+import termios
 import threading
 from typing import Any
 
@@ -250,3 +254,44 @@ def test_offsets_keep_rising_once_the_scrollback_has_wrapped() -> None:
 
     shell.feed(b"tail")
     assert shell.read(chunk["offset"])["data"] == "tail"
+
+
+def test_the_pty_is_told_the_window_size() -> None:
+    """A shell that thinks it is 80x24 wraps everything in the wrong place."""
+    shell = sandbox.Shell.__new__(sandbox.Shell)
+    master, slave = os.openpty()
+    shell._master = master
+    shell.touched = 0.0
+    try:
+        shell.resize(48, 203)
+        packed = fcntl.ioctl(slave, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+        rows, cols, _, _ = struct.unpack("HHHH", packed)
+        assert (rows, cols) == (48, 203)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.parametrize(
+    ("asked", "expected"),
+    [
+        ((0, 0), (1, 1)),  # a window with no size is still a window
+        ((-5, -5), (1, 1)),
+        ((9999, 9999), (sandbox.MAX_ROWS, sandbox.MAX_COLS)),
+    ],
+)
+def test_a_window_size_that_is_a_bad_number_is_clamped(
+    asked: tuple[int, int], expected: tuple[int, int]
+) -> None:
+    shell = sandbox.Shell.__new__(sandbox.Shell)
+    master, slave = os.openpty()
+    shell._master = master
+    shell.touched = 0.0
+    try:
+        shell.resize(*asked)
+        packed = fcntl.ioctl(slave, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+        rows, cols, _, _ = struct.unpack("HHHH", packed)
+        assert (rows, cols) == expected
+    finally:
+        os.close(master)
+        os.close(slave)

@@ -1,37 +1,80 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, SquareTerminal, X } from "lucide-react";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
 import {
   closeShell,
   fetchShells,
   openShell,
   readShell,
+  resizeShell,
   writeShell,
   type ShellInfo,
 } from "@/data/serverSource";
-import { parseAnsi } from "@/lib/ansi";
 import { cn } from "@/lib/utils";
 
 /**
  * A shell inside the scan's own sandbox — the same container the agents work
  * in, scoped to the run you are looking at and gone when it is.
  *
+ * This is a terminal, not a box that posts commands: every keystroke goes
+ * straight to the pty, and what comes back is drawn by a real emulator. So
+ * `top`, `vim`, `less`, Ctrl-C, Ctrl-R, the arrow keys and tab completion all
+ * behave as they do in a terminal, because as far as the shell can tell, they
+ * are in one.
+ *
  * The browser cannot hold a socket open to this server, so the transport is
- * polling: the server keeps each shell's output with a byte offset and we ask
- * for whatever arrived after the offset we last saw. That is fast enough to
- * type into, but it is not a real terminal emulator — a full-screen program
- * like `vim` or `top` will not render properly. Ordinary commands will.
+ * still polling: the server keeps each shell's raw output with a byte offset
+ * and we ask for whatever arrived after the offset we last saw. That decides
+ * when bytes arrive, not what they are.
  */
 
+/** Idle. Typing drops it to {@link BUSY_MS} until the output stops. */
 const POLL_MS = 400;
+const BUSY_MS = 50;
+/** How long after the last byte to keep asking quickly. */
+const BUSY_FOR_MS = 1500;
+
+const THEME = {
+  background: "#000000",
+  foreground: "#d4d4d4",
+  cursor: "#d4d4d4",
+  selectionBackground: "rgba(255,255,255,0.18)",
+  black: "#1a1a1a",
+  red: "#f87171",
+  green: "#34d399",
+  yellow: "#fbbf24",
+  blue: "#93c5fd",
+  magenta: "#c4b5fd",
+  cyan: "#67e8f9",
+  white: "#d4d4d4",
+  brightBlack: "#6b6b6b",
+  brightRed: "#fca5a5",
+  brightGreen: "#6ee7b7",
+  brightYellow: "#fcd34d",
+  brightBlue: "#bfdbfe",
+  brightMagenta: "#ddd6fe",
+  brightCyan: "#a5f3fc",
+  brightWhite: "#ffffff",
+};
 
 export function TerminalView({ run }: { run: string }) {
   const [shells, setShells] = useState<ShellInfo[]>([]);
   const [active, setActive] = useState<string | null>(null);
-  const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const host = useRef<HTMLDivElement | null>(null);
+  const term = useRef<Terminal | null>(null);
+  const fit = useRef<FitAddon | null>(null);
   const offset = useRef(0);
-  const scroller = useRef<HTMLDivElement | null>(null);
-  const input = useRef<HTMLInputElement | null>(null);
+  const busyUntil = useRef(0);
+  // The shell the keyboard writes to, read inside the terminal's own
+  // handlers: they are bound once, and would otherwise hold the first shell.
+  const target = useRef<{ run: string; shell: string | null }>({ run, shell: null });
+
+  useEffect(() => {
+    target.current = { run, shell: active };
+  }, [run, active]);
 
   // Open the run's existing shells, or start one.
   useEffect(() => {
@@ -58,52 +101,103 @@ export function TerminalView({ run }: { run: string }) {
     };
   }, [run]);
 
-  // Poll the active shell.
+  // One emulator for the panel; switching shells clears and refills it.
+  useEffect(() => {
+    const el = host.current;
+    if (!el || term.current) return;
+    const emulator = new Terminal({
+      theme: THEME,
+      fontFamily:
+        'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
+      fontSize: 12.5,
+      lineHeight: 1.25,
+      cursorBlink: true,
+      scrollback: 5000,
+      allowProposedApi: true,
+    });
+    const fitter = new FitAddon();
+    emulator.loadAddon(fitter);
+    emulator.open(el);
+    fitter.fit();
+    emulator.onData((data) => {
+      const { run: r, shell } = target.current;
+      if (!shell) return;
+      void writeShell(r, shell, data).catch((e: unknown) =>
+        setError(e instanceof Error ? e.message : "That shell is gone.")
+      );
+      // Typing means output is imminent: poll quickly until it settles.
+      busyUntil.current = Date.now() + BUSY_FOR_MS;
+    });
+    emulator.onResize(({ rows, cols }) => {
+      const { run: r, shell } = target.current;
+      if (shell) void resizeShell(r, shell, rows, cols).catch(() => undefined);
+    });
+    term.current = emulator;
+    fit.current = fitter;
+    return () => {
+      emulator.dispose();
+      term.current = null;
+      fit.current = null;
+    };
+  }, []);
+
+  // Follow the panel's size: a terminal that does not know its own width
+  // wraps every line in the wrong place.
+  useEffect(() => {
+    const el = host.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      try {
+        fit.current?.fit();
+      } catch {
+        // mid-layout, nothing to do but wait for the next one
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Poll the active shell and feed the bytes straight to the emulator.
   useEffect(() => {
     if (!active) return;
+    const emulator = term.current;
+    if (!emulator) return;
     let live = true;
+    let timer = 0;
     offset.current = 0;
-    setText("");
+    emulator.reset();
+    // A new shell has never been told the window size.
+    void resizeShell(run, active, emulator.rows, emulator.cols).catch(() => undefined);
     const tick = async () => {
       if (!live) return;
       try {
         const chunk = await readShell(run, active, offset.current);
         if (!live) return;
         offset.current = chunk.offset;
-        if (chunk.data) setText((prev) => prev + chunk.data);
+        if (chunk.data) {
+          emulator.write(chunk.data);
+          busyUntil.current = Date.now() + BUSY_FOR_MS;
+        }
         if (!chunk.alive) {
           setShells((prev) => prev.map((s) => (s.id === active ? { ...s, alive: false } : s)));
+          emulator.write("\r\n\x1b[2m[this shell has exited]\x1b[0m\r\n");
           return;
         }
       } catch {
         return; // the shell or its container has gone; stop asking
       }
-      if (live) window.setTimeout(() => void tick(), POLL_MS);
+      const soon = Date.now() < busyUntil.current ? BUSY_MS : POLL_MS;
+      timer = window.setTimeout(() => void tick(), soon);
     };
     void tick();
+    emulator.focus();
     return () => {
       live = false;
+      window.clearTimeout(timer);
     };
   }, [run, active]);
 
-  useEffect(() => {
-    const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [text]);
-
-  const send = useCallback(
-    async (data: string) => {
-      if (!active) return;
-      try {
-        await writeShell(run, active, data);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "That shell is gone.");
-      }
-    },
-    [run, active]
-  );
-
-  const add = async () => {
+  const add = useCallback(async () => {
     try {
       const started = await openShell(run);
       setShells((prev) => [...prev, { id: started.id, alive: true }]);
@@ -112,17 +206,19 @@ export function TerminalView({ run }: { run: string }) {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not open another shell.");
     }
-  };
+  }, [run]);
 
-  const drop = async (id: string) => {
-    await closeShell(run, id).catch(() => undefined);
-    const left = shells.filter((s) => s.id !== id);
-    setShells(left);
-    setActive(left[0]?.id ?? null);
-  };
-
-  const lines = useMemo(() => parseAnsi(text), [text]);
-  const current = shells.find((s) => s.id === active);
+  const drop = useCallback(
+    async (id: string) => {
+      await closeShell(run, id).catch(() => undefined);
+      setShells((prev) => {
+        const left = prev.filter((s) => s.id !== id);
+        setActive((current) => (current === id ? (left[0]?.id ?? null) : current));
+        return left;
+      });
+    },
+    [run]
+  );
 
   if (error && shells.length === 0) {
     return (
@@ -169,73 +265,15 @@ export function TerminalView({ run }: { run: string }) {
         </button>
       </div>
 
-      <button
-        type="button"
-        onClick={() => input.current?.focus()}
-        className="block w-full cursor-text text-left"
-      >
-        <div
-          ref={scroller}
-          className="h-[60vh] overflow-auto scrollbar-thin rounded-lg border border-[#222] bg-black/40 px-3 py-2.5 font-mono text-[12px] leading-[1.45]"
-        >
-          {lines.map((line, i) => (
-            <div key={i} className="whitespace-pre-wrap break-all">
-              {line.length === 0 ? (
-                " "
-              ) : (
-                line.map((span, j) => (
-                  <span
-                    key={j}
-                    style={{ color: span.color }}
-                    className={cn(
-                      !span.color && "text-[#ccc]",
-                      span.bold && "font-semibold",
-                      span.dim && "opacity-60",
-                      span.underline && "underline"
-                    )}
-                  >
-                    {span.text}
-                  </span>
-                ))
-              )}
-            </div>
-          ))}
-        </div>
-      </button>
-
-      <input
-        ref={input}
-        type="text"
-        autoComplete="off"
-        spellCheck={false}
-        disabled={!current?.alive}
-        placeholder={current?.alive ? "Type a command and press Enter…" : "This shell has exited."}
-        onKeyDown={(e) => {
-          const el = e.currentTarget;
-          if (e.key === "Enter") {
-            e.preventDefault();
-            void send(el.value + "\n");
-            el.value = "";
-          } else if (e.key === "c" && e.ctrlKey) {
-            e.preventDefault();
-            void send("\u0003");
-            el.value = "";
-          } else if (e.key === "d" && e.ctrlKey) {
-            e.preventDefault();
-            void send("\u0004");
-          } else if (e.key === "Tab") {
-            // Tab completion needs the shell to see the partial line, so send
-            // what has been typed and let the echo come back.
-            e.preventDefault();
-            void send(el.value + "\t");
-            el.value = "";
-          }
-        }}
-        className="w-full rounded-lg border border-[#2a2a2a] bg-[rgba(255,255,255,0.02)] px-3 py-2 font-mono text-[12px] text-white outline-none placeholder:text-[#555] focus:border-[#444] disabled:opacity-50"
+      <div
+        ref={host}
+        className="h-[62vh] overflow-hidden rounded-lg border border-[#222] bg-black px-2 py-1.5"
       />
+
       <p className="text-[11px] text-[#666]">
-        Runs inside this scan&rsquo;s sandbox. Ctrl-C and Ctrl-D work; full-screen programs such
-        as <span className="font-mono">vim</span> will not render.
+        Runs inside this scan&rsquo;s sandbox, as the agents do. A real terminal:{" "}
+        <span className="font-mono">top</span>, <span className="font-mono">vim</span> and
+        Ctrl-anything work.
       </p>
       {error && <p className="text-[11px] text-rose-400">{error}</p>}
     </div>

@@ -111,6 +111,10 @@ function Browse({
   const [slow, setSlow] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feed, setFeed] = useState<FeedPayload | null>(null);
+  // Hunts live behind a tab: there can be any number of them, and a page
+  // that lists them all above the search box stops being a search page.
+  const [tab, setTab] = useState<"search" | "hunts">("search");
+  const [huntCount, setHuntCount] = useState(0);
   const status = useSyncStatus();
 
   // Any change but paging goes back to the first page.
@@ -192,11 +196,39 @@ function Browse({
       </header>
 
       <SyncBanner status={status} />
-      <RunningHunts onOpenCve={onOpenCve} />
 
-      <Watchtower feed={feed} onOpenCve={onOpenCve} />
+      <div className="flex gap-0.5 rounded-lg border border-white/[0.08] p-0.5 self-start w-fit">
+        {([
+          { key: "search" as const, label: "Search" },
+          { key: "hunts" as const, label: "Hunts" },
+        ]).map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            onClick={() => setTab(item.key)}
+            className={
+              "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] transition-colors " +
+              (item.key === tab
+                ? "bg-white/[0.08] text-[#ededed]"
+                : "text-[#777] hover:text-[#aaa]")
+            }
+          >
+            {item.label}
+            {item.key === "hunts" && huntCount > 0 && (
+              <span className="tabular-nums text-[11px] text-[#666]">{huntCount}</span>
+            )}
+          </button>
+        ))}
+      </div>
 
-      <div className="space-y-2">
+      {/* Mounted either way, so the tab can carry a count before it is opened. */}
+      <div className={tab === "hunts" ? "" : "hidden"}>
+        <RunningHunts onOpenCve={onOpenCve} always onCount={setHuntCount} />
+      </div>
+
+      {tab === "search" && <Watchtower feed={feed} onOpenCve={onOpenCve} />}
+
+      <div className={tab === "search" ? "space-y-2" : "hidden"}>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative min-w-[220px] flex-1">
             <Search
@@ -1340,14 +1372,27 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
 }
 
 /** Hunts still going, so they are findable from a page that never saw them start. */
-function RunningHunts({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
+function RunningHunts({
+  onOpenCve,
+  always = false,
+  onCount,
+}: {
+  onOpenCve: (cve: string) => void;
+  /** On its own tab it speaks for itself, empty or not. */
+  always?: boolean;
+  onCount?: (count: number) => void;
+}) {
   const [hunts, setHunts] = useState<CveHunt[]>([]);
 
   useEffect(() => {
     let live = true;
     const tick = () => {
       void fetchCveHunts()
-        .then((found) => live && setHunts(found))
+        .then((found) => {
+          if (!live) return;
+          setHunts(found);
+          onCount?.(found.length);
+        })
         .catch(() => undefined);
     };
     tick();
@@ -1356,9 +1401,17 @@ function RunningHunts({ onOpenCve }: { onOpenCve: (cve: string) => void }) {
       live = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [onCount]);
 
-  if (!hunts.length) return null;
+  if (!hunts.length) {
+    if (!always) return null;
+    return (
+      <section className="rounded-lg border border-[#222] bg-[#0d0d0d] px-4 py-6 text-center text-[13px] text-[#888]">
+        No 1-day hunt is running. Start one from a CVE under Search, or approve a suggestion in the
+        research lab.
+      </section>
+    );
+  }
   return (
     <section className="rounded-lg border border-[#222] bg-[#0d0d0d] px-4 py-3">
       <h2 className="text-[11px] uppercase tracking-wider text-[#777]">

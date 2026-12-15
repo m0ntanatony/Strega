@@ -805,6 +805,16 @@ export async function writeShell(run: string, shell: string, data: string): Prom
   await sandboxPost("/api/terminal/input", { run, shell, data });
 }
 
+/** Tell the pty how big the browser's terminal is, so programs draw to fit. */
+export async function resizeShell(
+  run: string,
+  shell: string,
+  rows: number,
+  cols: number
+): Promise<void> {
+  await sandboxPost("/api/terminal/resize", { run, shell, rows, cols });
+}
+
 export async function closeShell(run: string, shell: string): Promise<void> {
   await sandboxPost("/api/terminal/close", { run, shell });
 }
