@@ -322,6 +322,93 @@ export async function fetchDashboard(range: string): Promise<DashboardPayload> {
   return (await getJson("/api/dashboard?range=" + encodeURIComponent(range))) as DashboardPayload;
 }
 
+/** The Overview: what happened while nobody was watching. */
+export interface OverviewSpend {
+  unit: "usd" | "tokens";
+  period: string;
+  period_total: number;
+  period_by_mode: Record<string, number>;
+  month_total: number;
+  limit: { amount: number; unit: string } | null;
+  remaining: number | null;
+  reached: boolean;
+  projection: number;
+}
+
+export interface OverviewMode {
+  running: number;
+  runs: number;
+  cost: number;
+  tokens: number;
+  findings?: number;
+  reproduced?: number;
+  reopened?: number;
+}
+
+export interface OverviewFinding {
+  id: string;
+  title: string;
+  severity: string;
+  classes: string[];
+  target: string;
+  status: string;
+  mode: string;
+  bypass_of: string;
+  path: string;
+  at: string;
+}
+
+export interface NeedsYou {
+  kind: string;
+  tone: string;
+  title: string;
+  detail: string;
+  count?: number;
+  project?: string;
+  action?: string;
+}
+
+export interface ComingUp {
+  what: string;
+  every: string;
+  at: string;
+  project?: string;
+}
+
+export interface OverviewPayload {
+  now: string;
+  last_visit: string | null;
+  since: string;
+  prefs: { unit: "usd" | "tokens"; period: string };
+  spend: OverviewSpend;
+  modes: Record<string, OverviewMode>;
+  findings: OverviewFinding[];
+  needs_you: NeedsYou[];
+  coming_up: ComingUp[];
+}
+
+export async function fetchOverview(visit = false): Promise<OverviewPayload> {
+  return (await getJson("/api/overview" + (visit ? "?visit=1" : ""))) as OverviewPayload;
+}
+
+export interface OverviewPrefs {
+  unit: "usd" | "tokens";
+  period: string;
+  last_visit: string | null;
+  limit: { amount: number; unit: string } | null;
+}
+
+export async function saveOverviewPrefs(changes: {
+  unit?: string;
+  period?: string;
+  limit?: number | null;
+  limit_unit?: string;
+}): Promise<OverviewPrefs> {
+  const res = await postJson("/api/overview/prefs", changes);
+  if (!res.ok) throw new Error(String(res.data.error ?? "Could not save that."));
+  return res.data as unknown as OverviewPrefs;
+}
+
 export interface RunListEntry {
   name: string;
   /** Web UI only: a process for this run is alive. */

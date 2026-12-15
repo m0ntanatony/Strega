@@ -76,7 +76,7 @@ import { ActivityView } from "@/components/web/activity/ActivityView";
 const LaunchScanView = lazy(() => import("@/components/web/LaunchScanView"));
 const SettingsView = lazy(() => import("@/components/web/SettingsView"));
 const LabView = lazy(() => import("@/components/lab/LabView"));
-const DashboardView = lazy(() => import("@/components/web/DashboardView"));
+const OverviewView = lazy(() => import("@/components/web/OverviewView"));
 const CveView = lazy(() => import("@/components/web/CveView"));
 const TrafficView = lazy(() => import("@/components/web/TrafficView"));
 const FilesView = lazy(() => import("@/components/web/FilesView"));
@@ -690,13 +690,22 @@ export default function App() {
             </Suspense>
           ) : view === "dashboard" && web ? (
             <Suspense fallback={<ViewLoading />}>
-              <DashboardView
-                onOpenRun={openRunFromList}
-                onNewScan={() => userSetView("launch")}
-                onOpenCve={(id) => {
+              <OverviewView
+                onOpenResearch={() => {
                   setSelectedId(null);
-                  setOpenCve(id);
+                  userSetView("lab");
+                }}
+                onOpenCves={() => {
+                  setSelectedId(null);
                   userSetView("cves");
+                }}
+                onOpenSettings={() => {
+                  setSelectedId(null);
+                  userSetView("settings");
+                }}
+                onOpenProject={() => {
+                  setSelectedId(null);
+                  userSetView("lab");
                 }}
               />
             </Suspense>

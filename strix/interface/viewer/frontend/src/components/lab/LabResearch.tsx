@@ -88,6 +88,7 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
 
   const refreshed = targets?.refreshed_at ? new Date(targets.refreshed_at).toLocaleString() : "";
   const nothing = targets && !targets.one_day.length && !targets.zero_day.length;
+  const { systems, loose } = useMemo(() => groupBySystem(targets), [targets]);
 
   return (
     <div className="space-y-6">
@@ -135,32 +136,31 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
         </div>
       )}
 
-      {!!targets?.one_day.length && (
+      {!!systems.length && (
         <section className="space-y-2">
           <SectionTitle
-            title="1-day: published, and reproducible today"
-            hint="A fix commit exists, so the lab can build the vulnerable and patched versions and diff them."
+            title="Worth looking at"
+            hint="One card per system. A published CVE is reproduced and its fix attacked; the codebase itself is hunted for what nobody has found yet."
           />
-          {targets.one_day.map((candidate) => (
-            <CandidateCard
-              key={candidate.id}
-              candidate={candidate}
+          {systems.map((system) => (
+            <SystemCard
+              key={system.key}
+              system={system}
               busy={busy}
-              onHunt={() => void act("hunt", candidate.id)}
-              onSchedule={() => void act("schedule", candidate.id)}
-              onDismiss={() => void act("dismiss", candidate.id)}
+              act={act}
+              onOpenProject={onOpenProject}
             />
           ))}
         </section>
       )}
 
-      {!!targets?.zero_day.length && (
+      {!!loose.length && (
         <section className="space-y-2">
           <SectionTitle
-            title="0-day: a codebase worth looking at"
-            hint="Nothing is published for these. A phased campaign maps the attack surface, then reviews it area by area."
+            title="Published, with nothing here to hunt"
+            hint="No repository to clone, so these can be reproduced but not hunted for variants."
           />
-          {targets.zero_day.map((candidate) => (
+          {loose.map((candidate) => (
             <CandidateCard
               key={candidate.id}
               candidate={candidate}
@@ -168,7 +168,6 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
               onHunt={() => void act("hunt", candidate.id)}
               onSchedule={() => void act("schedule", candidate.id)}
               onDismiss={() => void act("dismiss", candidate.id)}
-              onOpenProject={onOpenProject}
             />
           ))}
         </section>
@@ -190,6 +189,168 @@ function SectionTitle({ title, hint }: { title: string; hint: string }) {
   );
 }
 
+/** One system, with everything the lab suggests doing to it. */
+interface System {
+  key: string;
+  name: string;
+  repo: string;
+  zero: TargetCandidate | null;
+  ones: TargetCandidate[];
+  score: number;
+}
+
+/** The repository a candidate belongs to, as a key both kinds agree on. */
+function systemKey(candidate: TargetCandidate): string {
+  const repo = String(candidate.repo ?? "").trim().toLowerCase();
+  if (!repo) return "";
+  return repo
+    .replace(/^https?:\/\/(www\.)?github\.com\//, "")
+    .replace(/\.git$/, "")
+    .replace(/\/+$/, "");
+}
+
+/**
+ * Group both kinds of suggestion by the system they are about.
+ *
+ * The lists used to be split by hunt kind, which meant a project with three
+ * recent CVEs appeared four times: once per CVE, and once as a codebase worth
+ * hunting. They are one decision about one system — reproduce what is
+ * published, and look for what is not — so they are shown together.
+ */
+function groupBySystem(targets: ResearchTargets | null): {
+  systems: System[];
+  loose: TargetCandidate[];
+} {
+  if (!targets) return { systems: [], loose: [] };
+  const byKey = new Map<string, System>();
+  const loose: TargetCandidate[] = [];
+
+  const ensure = (candidate: TargetCandidate, key: string): System => {
+    const held = byKey.get(key);
+    if (held) return held;
+    const made: System = {
+      key,
+      name: candidate.name ?? key.split("/").pop() ?? key,
+      repo: candidate.repo ?? "",
+      zero: null,
+      ones: [],
+      score: 0,
+    };
+    byKey.set(key, made);
+    return made;
+  };
+
+  for (const candidate of targets.zero_day) {
+    const key = systemKey(candidate);
+    if (!key) continue;
+    const system = ensure(candidate, key);
+    system.zero = candidate;
+    if (candidate.name) system.name = candidate.name;
+    system.score = Math.max(system.score, candidate.score);
+  }
+  for (const candidate of targets.one_day) {
+    const key = systemKey(candidate);
+    if (!key) {
+      loose.push(candidate);
+      continue;
+    }
+    const system = ensure(candidate, key);
+    system.ones.push(candidate);
+    system.score = Math.max(system.score, candidate.score);
+  }
+
+  const systems = [...byKey.values()].sort((a, b) => b.score - a.score);
+  for (const system of systems) system.ones.sort((a, b) => b.score - a.score);
+  return { systems, loose };
+}
+
+
+/**
+ * One system, and the two things that can be done to it.
+ *
+ * Reproducing a published CVE and hunting the codebase for an unpublished one
+ * are different work, but they are the same decision about the same system, so
+ * they are read in one place: what is already known about it, and what nobody
+ * knows yet.
+ */
+function SystemCard({
+  system,
+  busy,
+  act,
+  onOpenProject,
+}: {
+  system: System;
+  busy: string;
+  act: (action: "hunt" | "dismiss" | "schedule", id: string) => Promise<void>;
+  onOpenProject?: (id: string) => void;
+}) {
+  const zero = system.zero;
+  const stars = zero?.stars ?? 0;
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-white/[0.02]">
+      <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.06] px-4 py-3">
+        <span className="text-sm font-medium text-white">{system.name}</span>
+        {zero?.in_lab && <Chip tone="emerald">in the lab</Chip>}
+        {stars >= 3000 && <Chip>{Math.round(stars / 1000)}k stars</Chip>}
+        {zero?.archived && <Chip tone="amber">archived</Chip>}
+        {!!system.ones.length && (
+          <Chip>
+            {system.ones.length} published {system.ones.length === 1 ? "CVE" : "CVEs"}
+          </Chip>
+        )}
+        {system.repo && (
+          <a
+            href={system.repo}
+            target="_blank"
+            rel="noreferrer"
+            className="ml-auto truncate font-mono text-[12px] text-[#777] hover:text-[#aaa]"
+          >
+            {system.repo.replace("https://github.com/", "")}
+          </a>
+        )}
+      </div>
+
+      {zero && (
+        <div className="border-b border-white/[0.06] px-4 py-3 last:border-b-0">
+          <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-[#555]">
+            0-day · hunt the code
+          </p>
+          <CandidateCard
+            candidate={zero}
+            busy={busy}
+            bare
+            onHunt={() => void act("hunt", zero.id)}
+            onSchedule={() => void act("schedule", zero.id)}
+            onDismiss={() => void act("dismiss", zero.id)}
+            onOpenProject={onOpenProject}
+          />
+        </div>
+      )}
+
+      {!!system.ones.length && (
+        <div className="px-4 py-3">
+          <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-[#555]">
+            1-day · reproduce, then break the fix
+          </p>
+          <div className="space-y-2">
+            {system.ones.map((candidate) => (
+              <CandidateCard
+                key={candidate.id}
+                candidate={candidate}
+                busy={busy}
+                bare
+                onHunt={() => void act("hunt", candidate.id)}
+                onSchedule={() => void act("schedule", candidate.id)}
+                onDismiss={() => void act("dismiss", candidate.id)}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CandidateCard({
   candidate,
   busy,
@@ -197,6 +358,7 @@ function CandidateCard({
   onSchedule,
   onDismiss,
   onOpenProject,
+  bare = false,
 }: {
   candidate: TargetCandidate;
   busy: string;
@@ -204,6 +366,8 @@ function CandidateCard({
   onDismiss: () => void;
   onSchedule: () => void;
   onOpenProject?: (id: string) => void;
+  /** Inside a system card the frame is already drawn; don't draw it twice. */
+  bare?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const oneDay = candidate.kind === "one_day";
@@ -211,7 +375,7 @@ function CandidateCard({
   const working = busy === `hunt${candidate.id}`;
 
   return (
-    <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+    <div className={bare ? "" : "rounded-xl border border-white/[0.08] bg-white/[0.02] p-4"}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">

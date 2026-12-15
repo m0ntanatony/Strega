@@ -233,8 +233,11 @@ export default function WebSidebar({
               : "text-[#999] hover:bg-white/[0.06] hover:text-white"
           )}
         >
-          <LayoutDashboard className="h-4 w-4" /> Dashboard
+          <LayoutDashboard className="h-4 w-4" /> Overview
         </button>
+        <div className="px-3 pb-1 pt-3 text-[11px] font-medium uppercase tracking-wide text-[#555]">
+          Library
+        </div>
         <button
           onClick={onCves}
           className={cn(
@@ -267,7 +270,7 @@ export default function WebSidebar({
       </div>
 
       <nav className="mt-3 flex-1 overflow-y-auto px-2 pb-4 scrollbar-thin">
-        {items.live.length > 0 && <Section label="Running" />}
+        {items.live.length > 0 && <Section label="Running now" />}
         {items.live.map((item) => (
           <Row key={item.name} item={item} active={item.name === activeRun} actions={actions} />
         ))}

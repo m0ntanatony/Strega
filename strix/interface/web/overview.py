@@ -39,6 +39,14 @@ logger = logging.getLogger(__name__)
 PERIODS = {"1d": 1, "7d": 7, "30d": 30}
 DEFAULT_PERIOD = "7d"
 
+#: However recently you were last here, the page still shows a day's work. A
+#: refresh two minutes after the last one would otherwise answer "nothing
+#: happened", which is true and useless.
+MIN_WINDOW_HOURS = 24
+#: Re-opening the page within this of the last visit is the same visit, so the
+#: mark does not move: a refresh must not erase what you came back to read.
+SAME_VISIT_MINUTES = 30
+
 #: A mirror older than this is no longer a basis for deciding what to hunt.
 STALE_MIRROR_DAYS = 3
 #: Deployments that failed this many times in a row have stopped being bad luck.
@@ -124,11 +132,17 @@ class Overview:
         moment = now or datetime.now(UTC)
         prefs = self.prefs.read()
         last_visit = _parse(prefs.get("last_visit"))
-        if mark_visit:
+        if mark_visit and (
+            last_visit is None
+            or moment - last_visit > timedelta(minutes=SAME_VISIT_MINUTES)
+        ):
             self.prefs.update(last_visit=moment.isoformat(timespec="seconds"))
         # A first visit, or one after a long gap, shows the last week rather
-        # than everything ever recorded.
-        since = last_visit or (moment - timedelta(days=7))
+        # than everything ever recorded; a visit minutes ago still shows a day.
+        since = min(
+            last_visit or (moment - timedelta(days=7)),
+            moment - timedelta(hours=MIN_WINDOW_HOURS),
+        )
         ledger = Ledger(self.state.jobs)
         entries = ledger.entries()
         return {
@@ -186,10 +200,34 @@ class Overview:
                 "tokens": tally.tokens,
             }
         counts = self._finding_counts(since)
+        counts["active"]["findings"] = self._active_findings(entries, since)
         for mode, count in counts.items():
             out.setdefault(mode, {"running": 0, "runs": 0, "cost": 0.0, "tokens": 0})
             out[mode].update(count)
         return out
+
+    def _active_findings(self, entries: list[Any], since: datetime) -> int:
+        """What the operator's own scans turned up.
+
+        Active scans do not go in the exploit register -- that is the lab's
+        library of reproducible work -- so their findings are counted where
+        they are written, in each run's own file.
+        """
+        total = 0
+        for entry in entries:
+            if entry.mode != "active" or (entry.started is not None and entry.started < since):
+                continue
+            try:
+                raw = json.loads(
+                    (self.state.jobs.runs_dir / entry.name / "vulnerabilities.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, list):
+                total += len(raw)
+        return total
 
     def _finding_counts(self, since: datetime) -> dict[str, dict[str, int]]:
         counts = {
@@ -239,7 +277,14 @@ class Overview:
             }
             for entry in self._register_entries(since)
         ]
-        rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
+        rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+        rows.sort(
+            key=lambda r: (
+                rank.get(str(r.get("severity") or "").lower(), 4),
+                # Newest first inside a severity: a reversed string sorts late.
+                [-ord(c) for c in str(r.get("at") or "")],
+            )
+        )
         return rows[:_MAX_ROWS]
 
     # -- what needs the operator ------------------------------------------

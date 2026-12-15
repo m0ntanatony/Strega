@@ -287,6 +287,67 @@ def test_the_visit_is_only_marked_when_asked(state: _State) -> None:
     assert second["since"] == first.isoformat(timespec="seconds")
 
 
+def test_a_refresh_does_not_erase_what_you_came_back_to_read(state: _State) -> None:
+    """Re-opening the page minutes later is the same visit, not a new one."""
+    overview = Overview(state)
+    first = datetime(2026, 12, 15, 9, tzinfo=UTC)
+    overview.build(now=first, mark_visit=True)
+
+    again = overview.build(now=first + timedelta(minutes=2), mark_visit=True)
+    assert again["last_visit"] == first.isoformat(timespec="seconds"), "the mark stays put"
+
+    # Two hours on it is a new visit: the page still reports the one before
+    # it (that is what "since" means), and the mark moves for the next time.
+    later = overview.build(now=first + timedelta(hours=2), mark_visit=True)
+    assert later["last_visit"] == first.isoformat(timespec="seconds")
+    assert overview.prefs.read()["last_visit"] == (
+        (first + timedelta(hours=2)).isoformat(timespec="seconds")
+    )
+
+
+def test_the_window_never_shrinks_below_a_day(state: _State) -> None:
+    """Visiting twice in an hour must not answer "nothing happened"."""
+    overview = Overview(state)
+    now = datetime(2026, 12, 15, 9, tzinfo=UTC)
+    overview.prefs.update(last_visit=(now - timedelta(minutes=10)).isoformat())
+
+    page = overview.build(now=now)
+
+    assert page["since"] == (now - timedelta(hours=24)).isoformat(timespec="seconds")
+
+
+def test_an_active_scans_findings_are_counted_where_they_are_written(state: _State) -> None:
+    """They never reach the exploit register, so the run's own file is read."""
+    now = datetime.now(UTC)
+    _run(state.jobs, "pentest", started=now, cost=1.0)
+    (state.jobs.runs_dir / "pentest" / "vulnerabilities.json").write_text(
+        json.dumps([{"id": "v1", "severity": "high"}, {"id": "v2", "severity": "low"}]),
+        encoding="utf-8",
+    )
+
+    assert Overview(state).build(now=now)["modes"]["active"]["findings"] == 2
+
+
+def test_the_worst_findings_are_read_first(state: _State) -> None:
+    pocs = state.register()
+    for identifier, severity in (
+        ("HHV-2026-0001", "low"),
+        ("HHV-2026-0002", "critical"),
+        ("HHV-2026-0003", "high"),
+    ):
+        pocs.record(
+            identifier=identifier,
+            kind="zero_day",
+            path=f"projects/x/findings/{identifier}",
+            title=identifier,
+            severity=severity,
+        )
+
+    findings = Overview(state).build()["findings"]
+
+    assert [f["severity"] for f in findings] == ["critical", "high", "low"]
+
+
 def test_prefs_refuse_what_they_do_not_understand(tmp_path: Path) -> None:
     prefs = Prefs(tmp_path)
 
