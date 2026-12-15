@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 import { useUrlParam } from "@/lib/urlState";
 import LabProjectView from "./LabProject";
 import LabHostsPanel from "./LabHosts";
-import LabResearchPanel from "./LabResearch";
+import LabResearchPanel, { TabStrip, type ResearchTab } from "./LabResearch";
 
 /**
  * The research lab: open-source projects the operator hunts 0-days and
@@ -16,12 +16,25 @@ import LabResearchPanel from "./LabResearch";
 export default function LabView({
   onOpenRun,
   onLaunched,
+  openFinding,
+  onFindingShown,
 }: {
   onOpenRun: (run: string) => void;
   onLaunched: (run: string) => void;
+  /** A finding's folder, clicked on the Overview: open the Files tab at it. */
+  openFinding?: string | null;
+  onFindingShown?: () => void;
 }) {
   // In the address bar, so a reload stays on the project.
   const [selected, setSelected] = useUrlParam<string>("project", "");
+  const [tab, setTab] = useState<ResearchTab>("deploys");
+  const [suggestions, setSuggestions] = useState(0);
+
+  // Arriving from a finding means the question is "what did it say", not
+  // "what shall I deploy": the page opens on the answer.
+  useEffect(() => {
+    if (openFinding) setTab("files");
+  }, [openFinding]);
 
   if (selected) {
     return (
@@ -34,7 +47,39 @@ export default function LabView({
       />
     );
   }
-  return <ProjectList onOpen={setSelected} />;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="flex items-center gap-2 text-2xl font-semibold text-white">
+            <FlaskConical className="h-6 w-6 text-emerald-400" /> Research lab
+          </h1>
+          <p className="mt-1 max-w-3xl text-sm text-[#888]">
+            Hunt 0-days and 1-days in open-source software. The lab clones a project, runs the versions you pick on a
+            private Docker network, and points the agents at the source and those instances only.
+          </p>
+        </div>
+        <TabStrip
+          tab={tab}
+          setTab={setTab}
+          counts={{ deploys: null, suggestions, exploits: null, files: null }}
+        />
+      </div>
+
+      {tab === "deploys" ? (
+        <ProjectList onOpen={setSelected} />
+      ) : (
+        <LabResearchPanel
+          tab={tab}
+          counts={setSuggestions}
+          onOpenProject={setSelected}
+          focus={openFinding}
+          onFocusShown={onFindingShown}
+        />
+      )}
+    </div>
+  );
 }
 
 export function formatBytes(bytes: number): string {
@@ -101,20 +146,7 @@ function ProjectList({ onOpen }: { onOpen: (id: string) => void }) {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="flex items-center gap-2 text-2xl font-semibold text-white">
-          <FlaskConical className="h-6 w-6 text-emerald-400" /> Research lab
-        </h1>
-        <p className="mt-1 max-w-3xl text-sm text-[#888]">
-          Hunt 0-days and 1-days in open-source software. The lab clones a project, runs the versions you pick on a
-          private Docker network, and points the agents at the source and those instances only.
-        </p>
-      </div>
-
       <DiskWarning disk={disk} />
-
-      {/* What to hunt next comes before the list: it is the decision this page exists to make. */}
-      <LabResearchPanel onOpenProject={onOpen} />
 
       <form onSubmit={add} className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
         <div className="mb-3 text-sm font-medium text-white">Add a project</div>

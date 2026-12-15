@@ -372,9 +372,12 @@ function ModeCard({
 function FindingsCard({
   findings,
   onOpen,
+  onOpenFinding,
 }: {
   findings: OverviewFinding[];
   onOpen: () => void;
+  /** Open one finding's folder: the exploit, its evidence, the check. */
+  onOpenFinding?: (path: string) => void;
 }) {
   return (
     <Card>
@@ -406,7 +409,24 @@ function FindingsCard({
           </thead>
           <tbody>
             {findings.map((finding) => (
-              <tr key={finding.id}>
+              <tr
+                key={finding.id}
+                tabIndex={finding.path ? 0 : undefined}
+                role={finding.path ? "button" : undefined}
+                title={finding.path ? "Open the exploit and its evidence" : undefined}
+                onClick={() => finding.path && onOpenFinding?.(finding.path)}
+                onKeyDown={(event) => {
+                  if (finding.path && (event.key === "Enter" || event.key === " ")) {
+                    event.preventDefault();
+                    onOpenFinding?.(finding.path);
+                  }
+                }}
+                className={
+                  finding.path
+                    ? "cursor-pointer outline-none transition-colors hover:bg-white/[0.03] focus-visible:bg-white/[0.05]"
+                    : ""
+                }
+              >
                 <td className="border-b border-white/[0.05] px-4 py-3 align-top">
                   <span
                     className={
@@ -492,11 +512,14 @@ function ComingUpCard({ rows }: { rows: ComingUp[] }) {
 
 export function OverviewView({
   onOpenResearch,
+  onOpenFinding,
   onOpenCves,
   onOpenSettings,
   onOpenProject,
 }: {
   onOpenResearch: () => void;
+  /** Open one finding's own folder in the research repository. */
+  onOpenFinding?: (path: string) => void;
   onOpenCves: () => void;
   onOpenSettings: () => void;
   onOpenProject?: (id: string) => void;
@@ -594,7 +617,11 @@ export function OverviewView({
       {/* What was found, and what it cost. */}
       <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
         <div className="xl:col-span-8">
-          <FindingsCard findings={data.findings} onOpen={onOpenResearch} />
+          <FindingsCard
+            findings={data.findings}
+            onOpen={onOpenResearch}
+            onOpenFinding={onOpenFinding}
+          />
         </div>
         <div className="xl:col-span-4">
           <CostCard payload={data} onPrefs={(changes) => void onPrefs(changes)} />

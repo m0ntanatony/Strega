@@ -154,6 +154,9 @@ export default function App() {
   const [view, setView] = useState<View>(() => (web ? viewFromUrl() : null) ?? "overview");
   // Which CVE the tracker has open; in the URL so a reload lands back on it.
   const [openCve, setOpenCveState] = useState<string | null>(() => (web ? readParam("cve") : null));
+  // A finding the operator clicked on the Overview: the lab opens its folder
+  // in the repository rather than making them find it in a list.
+  const [openFinding, setOpenFinding] = useState<string | null>(null);
   const setOpenCve = useCallback((id: string | null) => {
     setOpenCveState(id);
     writeParams({ cve: id });
@@ -693,6 +696,12 @@ export default function App() {
               <OverviewView
                 onOpenResearch={() => {
                   setSelectedId(null);
+                  setOpenFinding(null);
+                  userSetView("lab");
+                }}
+                onOpenFinding={(path) => {
+                  setSelectedId(null);
+                  setOpenFinding(path);
                   userSetView("lab");
                 }}
                 onOpenCves={() => {
@@ -719,7 +728,12 @@ export default function App() {
             </Suspense>
           ) : view === "lab" && web ? (
             <Suspense fallback={<ViewLoading />}>
-              <LabView onOpenRun={openRunFromList} onLaunched={onLaunched} />
+              <LabView
+                onOpenRun={openRunFromList}
+                onLaunched={onLaunched}
+                openFinding={openFinding}
+                onFindingShown={() => setOpenFinding(null)}
+              />
             </Suspense>
           ) : view === "log" && web && !run ? (
             shownRunName ? (

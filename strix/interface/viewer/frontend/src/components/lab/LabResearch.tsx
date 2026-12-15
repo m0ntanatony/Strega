@@ -42,11 +42,25 @@ import { cn } from "@/lib/utils";
  * say no. Below that is the research repository itself -- findings as
  * folders, published analysis, and the commit log of how it got there.
  */
-export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (id: string) => void }) {
+export default function LabResearchPanel({
+  tab,
+  counts,
+  onOpenProject,
+  focus,
+  onFocusShown,
+}: {
+  tab: ResearchTab;
+  /** Reports the suggestion count up, so the strip can carry it. */
+  counts?: (found: number) => void;
+  onOpenProject?: (id: string) => void;
+  /** A finding's folder to open at once, clicked from the Overview. */
+  focus?: string | null;
+  onFocusShown?: () => void;
+}) {
   const [targets, setTargets] = useState<ResearchTargets | null>(null);
   const [busy, setBusy] = useState<string>("");
   const [notice, setNotice] = useState<{ kind: "ok" | "bad"; text: string } | null>(null);
-  const [tab, setTab] = useState<ResearchTab>("suggestions");
+
 
   const load = useCallback(async () => {
     try {
@@ -91,46 +105,40 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
   const nothing = targets && !targets.one_day.length && !targets.zero_day.length;
   const { systems, loose } = useMemo(() => groupBySystem(targets), [targets]);
 
+  // The strip lives on the page, not in here, so it needs the count.
+  useEffect(() => {
+    counts?.(systems.length + loose.length);
+  }, [counts, systems.length, loose.length]);
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
-            <Target className="h-5 w-5 text-emerald-400" /> What to hunt next
-          </h2>
-          <p className="mt-1 max-w-2xl text-[13px] text-[#888]">
-            Worked out by the lab from its CVE mirror and from projects with a recent history of bugs. Rebuilt every few
-            hours; nothing here is hunted until you say so.
-            {refreshed && <span className="text-[#666]"> Last rebuilt {refreshed}.</span>}
-          </p>
+      {tab === "suggestions" && (
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
+              <Target className="h-5 w-5 text-emerald-400" /> What to hunt next
+            </h2>
+            <p className="mt-1 max-w-2xl text-[13px] text-[#888]">
+              Worked out by the lab from its CVE mirror and from projects with a recent history of bugs. Rebuilt every
+              few hours; nothing here is hunted until you say so.
+              {refreshed && <span className="text-[#666]"> Last rebuilt {refreshed}.</span>}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void act("refresh")}
+            disabled={!!busy}
+            className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white transition-colors hover:bg-white/[0.08] disabled:opacity-40"
+          >
+            {busy === "refresh" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            Rebuild now
+          </button>
         </div>
-        <div className="flex items-center gap-2">
-          <TabStrip
-            tab={tab}
-            setTab={setTab}
-            counts={{
-              suggestions: systems.length + loose.length,
-              exploits: null,
-              files: null,
-            }}
-          />
-          {tab === "suggestions" && (
-            <button
-              type="button"
-              onClick={() => void act("refresh")}
-              disabled={!!busy}
-              className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-[13px] text-white transition-colors hover:bg-white/[0.08] disabled:opacity-40"
-            >
-              {busy === "refresh" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              Rebuild now
-            </button>
-          )}
-        </div>
-      </div>
+      )}
 
       {notice && (
         <div
@@ -195,15 +203,20 @@ export default function LabResearchPanel({ onOpenProject }: { onOpenProject?: (i
 
       {tab === "exploits" && <PocRegisterPanel />}
 
-      {tab === "files" && <Repository />}
+      {tab === "files" && <Repository focus={focus} onFocusShown={onFocusShown} />}
     </div>
   );
 }
 
-/** The three things this page holds, one at a time. */
-type ResearchTab = "suggestions" | "exploits" | "files";
+/**
+ * The four things the lab page holds, one at a time.
+ *
+ * Deploys first: it is the page's own subject, and the one that is opened to
+ * do something rather than to read something.
+ */
+export type ResearchTab = "deploys" | "suggestions" | "exploits" | "files";
 
-function TabStrip({
+export function TabStrip({
   tab,
   setTab,
   counts,
@@ -213,6 +226,7 @@ function TabStrip({
   counts: Record<ResearchTab, number | null>;
 }) {
   const tabs: { key: ResearchTab; label: string }[] = [
+    { key: "deploys", label: "Deploys" },
     { key: "suggestions", label: "Worth hunting" },
     { key: "exploits", label: "Exploits" },
     { key: "files", label: "Files" },
@@ -697,7 +711,14 @@ function Plan({ testing }: { testing: NonNullable<TargetCandidate["testing"]> })
 }
 
 /** The repository itself: what the lab has written down, and when. */
-function Repository() {
+function Repository({
+  focus,
+  onFocusShown,
+}: {
+  /** A folder to open at once: the finding somebody clicked elsewhere. */
+  focus?: string | null;
+  onFocusShown?: () => void;
+}) {
   const [files, setFiles] = useState<ResearchFile[] | null>(null);
   const [commits, setCommits] = useState<ResearchCommit[]>([]);
   const [open, setOpen] = useState<string>("");
@@ -731,17 +752,32 @@ function Repository() {
     setLoading(false);
   };
 
+  // Clicked from the Overview: show that finding's folder on its own, with
+  // its write-up already open, rather than making them hunt down the list.
+  const wanted = focus ? focus.replace(/\/+$/, "") : "";
+  useEffect(() => {
+    if (!wanted || files === null) return;
+    const inside = files.filter((f) => f.path === wanted || f.path.startsWith(wanted + "/"));
+    const first =
+      inside.find((f) => f.path.toLowerCase().endsWith(".md")) ?? inside[0];
+    if (first) void show(first.path);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wanted, files]);
+
   // Folders first, so a finding reads as the unit it is.
   const grouped = useMemo(() => {
     const byFolder = new Map<string, ResearchFile[]>();
-    for (const file of files ?? []) {
+    const shown = wanted
+      ? (files ?? []).filter((f) => f.path === wanted || f.path.startsWith(wanted + "/"))
+      : files ?? [];
+    for (const file of shown) {
       const folder = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : ".";
       const list = byFolder.get(folder) ?? [];
       list.push(file);
       byFolder.set(folder, list);
     }
     return [...byFolder.entries()].sort(([a], [b]) => a.localeCompare(b));
-  }, [files]);
+  }, [files, wanted]);
 
   if (files !== null && !files.length) {
     return (
@@ -753,6 +789,20 @@ function Repository() {
 
   return (
     <section className="space-y-3 pt-2">
+      {wanted && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-[12px] text-[#aaa]">
+          <span>
+            One finding: <span className="font-mono text-[#ededed]">{wanted}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => onFocusShown?.()}
+            className="text-[#ededed] underline underline-offset-2 hover:text-white"
+          >
+            Show everything
+          </button>
+        </div>
+      )}
       <SectionTitle
         title="Everything the lab has written down"
         hint="A git repository on this server, under <data>/research. Each finding is a folder holding a runnable exploit, the evidence for it, and what an independent check made of it — so it still works somewhere else, months later."
