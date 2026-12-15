@@ -34,8 +34,10 @@ keep running without asking again, within the limit.
 2. **Suggestions need approval.** Approving one is the only way a new lab target, campaign or CVE
    reproduction enters the queue.
 3. **One monthly limit**, in USD or tokens, whichever the owner sets it in.
-4. **Display preferences persist on the server** (not the browser), so the phone and the desktop agree:
-   unit `usd | tokens` (top left) and period `1d | 7d | 30d` (top right).
+4. **The cost card has two persistent toggles**: unit `usd | tokens` at its top left, period
+   `1d | 7d | 30d` at its top right. They change only that card: spend for the period, split by mode,
+   with the month to date against the limit underneath. The rest of the page covers "since your last
+   visit". The choices are kept on the server, so the phone and the desktop agree.
 5. Sidebar: Overview · Modes (Active scans, 0-lab, 1-lab) · Library (Exploits, CVE tracker, Research) ·
    **Running now** (live runs, with a red dot for a failing one) · Settings at the bottom.
 6. "Research" is the existing git-style research repository (project profiles, write-ups, finished PoC
@@ -83,17 +85,18 @@ keep running without asking again, within the limit.
 
 ## Piece 3: the Overview and the sidebar
 
-- `GET /api/overview?period=1d|7d|30d` returns, for the period:
+- `GET /api/overview` returns, since the last visit (recorded when the page is opened):
   - `needs_you`: pending suggestions; active scans refused by the coverage gate (owed cells,
     untested accounts); deploys failing repeatedly; mirror stale > 3 days or sync errors; disk below
     the deploy minimum; limit reached or no limit set.
   - `modes`: per mode, running/queued counts, findings, spend, the latest two items.
-  - `spend`: month to date in both units, limit, projection, split by mode.
+  - `spend`: for the cost card's period and for the month to date, in both units, split by mode;
+    the limit and the month's projection.
   - `coming_up`: next watch checks, timers, approved work waiting for a slot; free slots, free disk.
   - `findings`: new findings across modes (id, severity, class, mode, verified status, when).
   - `wild`: the in-the-wild feed with each CVE's lab state (suggested, approved, reproduced,
     reopened, can't hunt + reason, skipped + reason).
-- `GET/PUT /api/prefs` for unit and period.
+- `GET/PUT /api/prefs` for the cost card's unit and period.
 - New state the backend has to start recording: mirror sync errors, deploy failure counts per project.
 - The page replaces the current dashboard; the old figures go. Layout per the mockup on ≥1600px wide,
   single column below.
