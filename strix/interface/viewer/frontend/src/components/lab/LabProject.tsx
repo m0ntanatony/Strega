@@ -1715,21 +1715,29 @@ function RefPicker({
     () => new Set([...(refs?.branches ?? []), ...(refs?.tags ?? [])].map((r) => r.name)),
     [refs]
   );
-  if (custom || (value && !known.has(value))) {
+  // A vendor build has nothing to list until it has run something: the
+  // registry is not enumerated, so the first version is typed in.
+  const nothingToPick =
+    refs !== null && (refs.branches ?? []).length === 0 && (refs.tags ?? []).length === 0;
+  if (custom || nothingToPick || (value && !known.has(value))) {
     return (
       <div className="flex gap-2">
         <input
           value={value}
           onChange={(e) => onChange(e.target.value)}
           className={cn(inputClass, "font-mono")}
-          placeholder="branch, tag or commit"
+          placeholder={nothingToPick ? "version, such as 8.5.4" : "branch, tag or commit"}
         />
         <button
           onClick={() => {
             setCustom(false);
             onChange("");
           }}
-          className="text-[12px] text-[#888] hover:text-white"
+          disabled={nothingToPick}
+          className={cn(
+            "text-[12px] text-[#888] hover:text-white",
+            nothingToPick && "hidden"
+          )}
         >
           List
         </button>

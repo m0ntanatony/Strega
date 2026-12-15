@@ -1794,3 +1794,110 @@ def test_a_testing_policy_is_checked_before_it_is_stored(
     )
     assert status == 400 and "six hours and a year" in payload["error"]
     assert not (state.lab.projects.require(project_id).get("testing") or {}), "nothing was stored"
+
+
+_LabWeb = tuple[Client, WebState, FakeDocker]
+
+
+# -- vendor builds: software with no source ------------------------------------------
+
+
+def test_a_vendor_build_needs_no_repository(lab_web: _LabWeb) -> None:
+    """Confluence is worth hunting in and is not on GitHub."""
+    lab = lab_web[1].lab
+    project = lab.projects.create(
+        {"kind": "product", "image": "atlassian/confluence", "name": "Confluence"}
+    )
+
+    assert project["kind"] == "product"
+    assert project["repo_url"] == ""
+    # Nothing to clone, so nothing to wait for.
+    assert project["state"] == "ready"
+    assert project["deploy"]["mode"] == "image"
+    assert project["deploy"]["image"] == "atlassian/confluence"
+
+
+def test_a_version_of_a_vendor_build_travels_as_a_commit_would(lab_web: _LabWeb) -> None:
+    """Runs, slots and deployments all key on a commit; a tag becomes one."""
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+
+    sha = lab.projects.resolve(project["id"], "8.5.4")
+
+    assert len(sha) == 40, "a version has to look like a commit downstream"
+    assert lab.projects.resolve(project["id"], "8.5.4") == sha, "the same version, the same id"
+    assert lab.projects.resolve(project["id"], "8.5.0") != sha
+    assert lab.projects.require(project["id"])["tags"][sha] == "8.5.4"
+
+
+def test_each_slot_of_a_vendor_build_runs_its_own_version(lab_web: _LabWeb) -> None:
+    """The whole point of a 1-day pair: vulnerable beside patched."""
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    old = lab.projects.resolve(project["id"], "8.5.0")
+    new = lab.projects.resolve(project["id"], "8.5.4")
+    record = lab.projects.require(project["id"])
+    tree = lab.projects.checkout(project["id"], "target", old)
+
+    target, _ = lab.deployer.render(record, "target", tree, None, old)
+    patched, _ = lab.deployer.render(record, "patched", tree, None, new)
+
+    assert target["services"]["app"]["image"] == "atlassian/confluence:8.5.0"
+    assert patched["services"]["app"]["image"] == "atlassian/confluence:8.5.4"
+
+
+def test_a_vendor_build_still_has_somewhere_for_its_slot(lab_web: _LabWeb) -> None:
+    """Everything downstream wants a directory; it gets one, saying what runs."""
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    sha = lab.projects.resolve(project["id"], "8.5.4")
+
+    tree = lab.projects.checkout(project["id"], "target", sha)
+
+    assert tree.is_dir()
+    assert "atlassian/confluence:8.5.4" in (tree / "VERSION").read_text()
+
+
+def test_the_agents_are_told_there_is_no_source(lab_web: _LabWeb) -> None:
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    sha = lab.projects.resolve(project["id"], "8.5.4")
+    record = lab.projects.require(project["id"])
+
+    where = lab._where(
+        record,
+        {"slots": {"target": sha}, "urls": {"target": "http://target.lab:8090"}, "deployed": True},
+    )
+
+    assert "version 8.5.4" in where
+    assert "no source to read" in where
+    assert "source checkout" not in where
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "   ", "not a tag!", "../../etc", "a" * 200],
+)
+def test_a_version_that_is_not_a_version_is_refused(lab_web: _LabWeb, bad: str) -> None:
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+
+    with pytest.raises(LabError):
+        lab.projects.resolve(project["id"], bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "   ", "UPPER/Case!", "../escape", "x" * 300],
+)
+def test_an_image_that_is_not_an_image_is_refused(lab_web: _LabWeb, bad: str) -> None:
+    with pytest.raises(LabError):
+        lab_web[1].lab.projects.create({"kind": "product", "image": bad})
+
+
+def test_the_same_vendor_build_is_not_added_twice(lab_web: _LabWeb) -> None:
+    lab = lab_web[1].lab
+    lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+
+    with pytest.raises(LabError, match="already"):
+        lab.projects.create({"kind": "product", "image": "atlassian/confluence:8.5.4"})

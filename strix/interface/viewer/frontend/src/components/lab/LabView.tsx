@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, ChevronRight, Eye, FlaskConical, GitBranch, HardDrive, Loader2, Plus, Server } from "lucide-react";
-import { createLabProject, fetchLab, type LabDisk, type LabProjectSummary } from "@/data/serverSource";
+import {
+  createLabProduct,
+  createLabProject,
+  fetchLab,
+  type LabDisk,
+  type LabProjectSummary,
+} from "@/data/serverSource";
 import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
 import { useUrlParam } from "@/lib/urlState";
@@ -107,6 +113,8 @@ function ProjectList({ onOpen }: { onOpen: (id: string) => void }) {
   const [repoUrl, setRepoUrl] = useState("");
   const [name, setName] = useState("");
   const [adding, setAdding] = useState(false);
+  // Source, or a vendor build with no source to read.
+  const [kind, setKind] = useState<"source" | "product">("source");
   const [addError, setAddError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -131,7 +139,10 @@ function ProjectList({ onOpen }: { onOpen: (id: string) => void }) {
     if (!repoUrl.trim() || adding) return;
     setAdding(true);
     setAddError(null);
-    const res = await createLabProject(repoUrl.trim(), name.trim() || undefined);
+    const res =
+      kind === "product"
+        ? await createLabProduct(repoUrl.trim(), name.trim() || undefined)
+        : await createLabProject(repoUrl.trim(), name.trim() || undefined);
     setAdding(false);
     if (!res.ok) {
       setAddError(res.error);
@@ -149,14 +160,44 @@ function ProjectList({ onOpen }: { onOpen: (id: string) => void }) {
       <DiskWarning disk={disk} />
 
       <form onSubmit={add} className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
-        <div className="mb-3 text-sm font-medium text-white">Add a project</div>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm font-medium text-white">Add a project</span>
+          <div className="flex gap-0.5 rounded-lg border border-white/[0.08] p-0.5">
+            {([
+              { key: "source" as const, label: "Open source" },
+              { key: "product" as const, label: "Vendor build" },
+            ]).map((option) => (
+              <button
+                key={option.key}
+                type="button"
+                onClick={() => {
+                  setKind(option.key);
+                  setAddError(null);
+                }}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-[12px] transition-colors",
+                  kind === option.key
+                    ? "bg-white/[0.08] text-[#ededed]"
+                    : "text-[#777] hover:text-[#aaa]"
+                )}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <p className="mb-3 max-w-2xl text-[12px] leading-relaxed text-[#777]">
+          {kind === "source"
+            ? "A git repository. The lab clones it, runs the versions you pick, and the agents read the source."
+            : "Software a vendor lets you install but not read \u2014 Confluence, Jira, Nexus, an enterprise build. Give the image; a version is its tag. The lab runs two versions side by side, but there is no source and no diff, so the hunt is black-box."}
+        </p>
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
             value={repoUrl}
             onChange={(e) => setRepoUrl(e.target.value)}
-            placeholder="https://github.com/org/project"
+            placeholder={kind === "source" ? "https://github.com/org/project" : "atlassian/confluence"}
             className={cn(inputClass, "sm:flex-[2]")}
-            aria-label="Repository URL"
+            aria-label={kind === "source" ? "Repository URL" : "Vendor image"}
           />
           <input
             value={name}
@@ -204,7 +245,9 @@ function ProjectCard({ project, onOpen }: { project: LabProjectSummary; onOpen: 
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <div className="truncate text-[15px] font-medium text-white">{project.name}</div>
-          <div className="truncate font-mono text-[12px] text-[#666]">{project.repo_url}</div>
+          <div className="truncate font-mono text-[12px] text-[#666]">
+            {project.kind === "product" ? project.image : project.repo_url}
+          </div>
         </div>
         <ChevronRight className="h-4 w-4 flex-shrink-0 text-[#555] transition-colors group-hover:text-white" />
       </div>

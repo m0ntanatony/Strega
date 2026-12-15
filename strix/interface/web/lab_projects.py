@@ -22,6 +22,7 @@ first. Repository URLs are restricted to https (or an existing local checkout).
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -70,6 +71,43 @@ _METADATA = re.compile(
 )
 _HISTORY_MAX = 50
 DEPLOY_MODES = ("compose", "image", "auto", "none")
+
+#: A project whose software has source to read (the default), and one that
+#: has only a vendor's published build.
+SOURCE, PRODUCT = "source", "product"
+#: What a vendor version may be called. Docker's own rule for a tag.
+_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+#: An image reference without its tag: registry, path, name.
+_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,199}$")
+
+
+def normalize_image(raw: str) -> str:
+    """A vendor image reference, without the tag (which is the version)."""
+    image = raw.strip().lower()
+    if ":" in image.rsplit("/", 1)[-1]:
+        image = image.rsplit(":", 1)[0]
+    if not _IMAGE_RE.fullmatch(image) or ".." in image:
+        raise LabError("Enter the image, such as atlassian/confluence or ghcr.io/org/app.")
+    return image
+
+
+def check_image_tag(raw: str) -> str:
+    """One published version of a vendor image."""
+    tag = str(raw or "").strip()
+    if not _TAG_RE.fullmatch(tag):
+        raise LabError("Enter the version as the vendor publishes it, such as 8.5.4.")
+    return tag
+
+
+def product_sha(tag: str) -> str:
+    """A stable stand-in for a commit id, so a tag can travel as one.
+
+    Runs, slots and deployment records all key on a commit. Rather than teach
+    every one of them that a version is sometimes a string, a version gets an
+    id of the shape they already expect. It is derived from the tag, so the
+    same version is always the same id.
+    """
+    return hashlib.sha1(f"tag:{tag}".encode(), usedforsecurity=False).hexdigest()
 _COMPOSE_NAMES = re.compile(r"^(docker-)?compose(\.[\w-]+)*\.ya?ml$", re.IGNORECASE)
 _COMPOSE_SKIP_DIRS = {".git", "node_modules", "vendor", "third_party", ".venv", "dist", "build"}
 
@@ -300,6 +338,8 @@ class Projects:
     # -- create / clone ----------------------------------------------------------
 
     def create(self, body: dict[str, Any]) -> dict[str, Any]:
+        if str(body.get("kind") or "") == PRODUCT:
+            return self._create_product(body)
         repo_url = normalize_repo_url(
             str(body.get("repo_url") or ""), allow_local=self.allow_local_repos
         )
@@ -348,6 +388,68 @@ class Projects:
         threading.Thread(
             target=self._clone, args=(project_id,), name=f"lab-clone-{project_id}", daemon=True
         ).start()
+        return project
+
+    def _create_product(self, body: dict[str, Any]) -> dict[str, Any]:
+        """A project with no source: a vendor's published image.
+
+        Plenty of software worth hunting in is not on GitHub -- Confluence,
+        Jira, GitLab's enterprise build, Nexus, the whole shelf of things a
+        vendor lets you install but not read. The lab can still run two
+        versions side by side and work between them, which is what a 1-day
+        needs; what it cannot do is read the diff, so the hunt is black-box.
+
+        A version here is an image tag rather than a commit. Everything
+        downstream still speaks commits, so a tag is given a stable synthetic
+        id (see :func:`product_sha`) and remembered against it.
+        """
+        image = normalize_image(str(body.get("image") or ""))
+        for existing in self.all():
+            if (existing.get("deploy") or {}).get("image") == image and existing.get("kind") == (
+                PRODUCT
+            ):
+                raise LabError(f"This image is already the project '{existing['name']}'.")
+        base = re.sub(r"[^a-z0-9]+", "-", image.rsplit("/", 1)[-1].split(":")[0].lower())
+        project_id = f"{base.strip('-')[:30] or 'product'}-{secrets.token_hex(2)}"
+        name = " ".join(str(body.get("name") or "").split())[:80] or image.rsplit("/", 1)[-1]
+        project: dict[str, Any] = {
+            "id": project_id,
+            "name": name,
+            "kind": PRODUCT,
+            # No clone, so nothing to wait for: it is usable at once.
+            "repo_url": "",
+            "state": "ready",
+            "error": None,
+            "default_branch": None,
+            "created": now_iso(),
+            "tags": {},
+            "deploy": {
+                "mode": "image",
+                "compose_file": None,
+                "entry_service": None,
+                "port": None,
+                "image": image,
+                "env": {},
+                "fixtures": "",
+                "verify_findings": True,
+                "oob_dns": False,
+                "auto_teardown": True,
+            },
+            "deployments": {},
+            "watch": {
+                "enabled": False,
+                "interval_hours": 6,
+                "branch": None,
+                "last_reviewed": None,
+                "last_checked": None,
+                "security_only": False,
+                "per_scan_budget": 5.0,
+                "daily_budget": 20.0,
+                "deploy": False,
+                "history": [],
+            },
+        }
+        self.save(project)
         return project
 
     def _clone(self, project_id: str) -> None:
@@ -447,7 +549,17 @@ class Projects:
                 allow_file=local)  # fmt: skip
 
     def resolve(self, project_id: str, ref: str) -> str:
-        """The full commit id for a branch, tag, commit or ``<sha>^``."""
+        """The full commit id for a branch, tag, commit or ``<sha>^``.
+
+        For a product there is no repository: the ref is the vendor's version
+        tag, and what comes back is the synthetic id standing in for it.
+        """
+        project = self.require(project_id)
+        if project.get("kind") == PRODUCT:
+            tag = check_image_tag(ref)
+            sha = product_sha(tag)
+            self.update(project_id, lambda p: p.setdefault("tags", {}).update({sha: tag}))
+            return sha
         repo = self._ready_repo(project_id)
         ref = check_ref(ref)
         candidates = [ref]
@@ -460,6 +572,17 @@ class Projects:
         raise LabError(f"'{ref}' is not a commit in this repository (try fetching first).")
 
     def list_refs(self, project_id: str) -> dict[str, Any]:
+        project = self.require(project_id)
+        if project.get("kind") == PRODUCT:
+            # The registry is not enumerated here: the operator names the
+            # version the vendor publishes. What is offered back is what this
+            # project has already run, so a pair is easy to set up again.
+            known = sorted({str(t) for t in (project.get("tags") or {}).values()}, reverse=True)
+            return {
+                "default_branch": None,
+                "tags": [{"name": tag, "sha": product_sha(tag), "date": ""} for tag in known],
+                "branches": [],
+            }
         repo = self._ready_repo(project_id)
         out = git(repo, "for-each-ref", "--sort=-creatordate", "--count=300",
                   "--format=%(refname)\t%(objectname)\t%(creatordate:iso-strict)",
@@ -478,6 +601,18 @@ class Projects:
         }
 
     def commit_info(self, project_id: str, sha: str) -> dict[str, Any]:
+        project = self.require(project_id)
+        if project.get("kind") == PRODUCT:
+            tag = str((project.get("tags") or {}).get(sha) or "")
+            image = str((project.get("deploy") or {}).get("image") or "")
+            return {
+                "sha": sha,
+                "parents": [],
+                "author": image or "vendor",
+                "date": "",
+                "subject": f"version {tag}" if tag else "unknown version",
+                "body": "",
+            }
         repo = self._ready_repo(project_id)
         out = git(repo, "show", "-s", "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%b",
                   "--end-of-options", sha)  # fmt: skip
@@ -662,6 +797,32 @@ class Projects:
             return git(repo, "show", "--end-of-options", f"{sha}:{path}", timeout=60)[:max_chars]
         return ""
 
+    def _product_tree(self, project: dict[str, Any], slot: str, sha: str) -> Path:
+        """A stand-in for the worktree: there is no source, only a version.
+
+        Everything downstream expects a directory per slot, so it gets one --
+        holding the one fact there is to hold, which image is running there.
+        """
+        tag = str((project.get("tags") or {}).get(sha) or "")
+        if not tag:
+            raise LabError("That version was never resolved; set it again in Setup.")
+        path = self.tree_path(project["id"], slot, sha)
+        path.mkdir(parents=True, exist_ok=True)
+        image = (project.get("deploy") or {}).get("image") or ""
+        (path / "VERSION").write_text(
+            f"{project['name']}\n{image}:{tag}\n\nNo source: this is a vendor build.\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def product_image(self, project: dict[str, Any], sha: str) -> str:
+        """The image this slot's version means, repository and tag."""
+        image = str((project.get("deploy") or {}).get("image") or "")
+        tag = str((project.get("tags") or {}).get(sha) or "")
+        if not image or not tag:
+            raise LabError("This product has no image for that version.")
+        return f"{image}:{tag}"
+
     def tree_path(self, project_id: str, slot: str, sha: str) -> Path:
         return self.trees_dir / project_id / f"{slot}-{sha[:12]}"
 
@@ -669,6 +830,9 @@ class Projects:
         """A worktree of ``sha`` for ``slot`` (reused when it already exists)."""
         if not valid_slot(slot) or not _SHA_RE.fullmatch(sha):
             raise LabError("Invalid slot or commit.")
+        project = self.require(project_id)
+        if project.get("kind") == PRODUCT:
+            return self._product_tree(project, slot, sha)
         repo = self._ready_repo(project_id)
         path = self.tree_path(project_id, slot, sha)
         with self.repo_lock(project_id):

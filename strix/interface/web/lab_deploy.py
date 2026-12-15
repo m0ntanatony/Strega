@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from strix.interface.web.lab_projects import (
+    PRODUCT,
     LabError,
     min_free_bytes,
     now_iso,
@@ -780,7 +781,7 @@ class Deployer:
             self.ensure_network(project_id)
             if host:
                 self.ensure_network(project_id, host)
-            clean, notes = self.render(project, slot, tree, host)
+            clean, notes = self.render(project, slot, tree, host, sha)
             path = self.compose_path(project_id, slot)
             path.write_text(json.dumps(clean, indent=2), encoding="utf-8")
             self._update(project_id, slot, notes=notes)
@@ -947,7 +948,12 @@ class Deployer:
             capture.unlink(missing_ok=True)
 
     def render(
-        self, project: dict[str, Any], slot: str, tree: Path, host: str | None = None
+        self,
+        project: dict[str, Any],
+        slot: str,
+        tree: Path,
+        host: str | None = None,
+        sha: str = "",
     ) -> tuple[dict[str, Any], list[str]]:
         """The project's compose document (or image), rendered and sanitized."""
         deploy = project.get("deploy") or {}
@@ -955,7 +961,14 @@ class Deployer:
         if deploy.get("mode") == "image":
             if not deploy.get("image"):
                 raise LabError("Set the image to deploy.")
-            doc = image_compose(str(deploy["image"]), env)
+            # A product's slots are different versions of the same image, so
+            # the tag comes from the slot, not from the project.
+            image = (
+                self.projects.product_image(project, sha)
+                if project.get("kind") == PRODUCT and sha
+                else str(deploy["image"])
+            )
+            doc = image_compose(image, env)
             entry: str | None = "app"
         else:
             if deploy.get("mode") == "auto":

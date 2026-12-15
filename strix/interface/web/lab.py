@@ -31,7 +31,7 @@ from strix.interface.web.lab_autodeploy import SetupAgent
 from strix.interface.web.lab_deploy import Deployer, network_name, run_command
 from strix.interface.web.lab_hosts import LabHosts
 from strix.interface.web.lab_oob import Oob
-from strix.interface.web.lab_projects import LabError, Projects, same_repo
+from strix.interface.web.lab_projects import PRODUCT, LabError, Projects, same_repo
 
 
 if TYPE_CHECKING:
@@ -716,13 +716,29 @@ class Lab:
     def _where(
         self, project: dict[str, Any], lab: dict[str, Any], labels: dict[str, str] | None = None
     ) -> str:
+        product = project.get("kind") == PRODUCT
         lines = ["Versions in this lab:"]
         for slot, sha in lab["slots"].items():
             label = (labels or {}).get(slot, slot.upper())
-            tree = self.projects.tree_path(project["id"], slot, sha).name
             url = lab["urls"].get(slot)
-            running = f"running at {url}" if url else "not deployed (source only)"
-            lines.append(f"- {label} at commit {sha[:12]}: source checkout '{tree}', {running}")
+            running = f"running at {url}" if url else "not deployed"
+            if product:
+                tag = (project.get("tags") or {}).get(sha) or sha[:12]
+                lines.append(f"- {label} is version {tag}, {running}")
+                continue
+            tree = self.projects.tree_path(project["id"], slot, sha).name
+            lines.append(
+                f"- {label} at commit {sha[:12]}: source checkout '{tree}', "
+                f"{running if url else 'not deployed (source only)'}"
+            )
+        if product:
+            lines.append(
+                "This is a vendor build: there is no source to read and no diff between the "
+                "versions. Work from the running instances -- their behaviour, their responses, "
+                "their error messages, the files and binaries inside the container -- and from "
+                "what the vendor's own advisories and release notes say changed. Do not report "
+                "anything you have not shown against a running instance."
+            )
         recipe = (project.get("deploy") or {}).get("recipe") or {}
         if lab["deployed"] and (project.get("deploy") or {}).get("mode") == "auto":
             if recipe.get("credentials"):

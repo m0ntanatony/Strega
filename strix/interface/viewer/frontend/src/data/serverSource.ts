@@ -1738,6 +1738,9 @@ export interface LabProjectSummary {
   id: string;
   name: string;
   repo_url: string;
+  /** "product" is a vendor build: no source, versions are image tags. */
+  kind?: "source" | "product";
+  image?: string | null;
   state: LabProject["state"];
   error: string | null;
   default_branch: string | null;
@@ -1837,6 +1840,14 @@ export async function fetchLabDeployLog(
 
 export async function createLabProject(repoUrl: string, name?: string): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/projects/create", { repo_url: repoUrl, name }), "create_failed");
+}
+
+/** A project with no source: a vendor's published image, versions as tags. */
+export async function createLabProduct(image: string, name?: string): Promise<ActionResult> {
+  return toResult(
+    await postJson("/api/lab/projects/create", { kind: "product", image, name }),
+    "create_failed"
+  );
 }
 
 export async function updateLabProject(id: string, changes: Record<string, unknown>): Promise<ActionResult> {

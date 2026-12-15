@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from strix.interface.web.jobs import LaunchError
 from strix.interface.web.lab_deploy import DeployRefusedError
 from strix.interface.web.lab_projects import (
+    SOURCE,
     LabError,
     detect_compose,
     disk_free,
@@ -36,6 +37,9 @@ def _project_summary(lab: Lab, project: dict[str, Any]) -> dict[str, Any]:
         "id": project["id"],
         "name": project["name"],
         "repo_url": project["repo_url"],
+        # A vendor build has no repository; what identifies it is its image.
+        "kind": project.get("kind") or SOURCE,
+        "image": (project.get("deploy") or {}).get("image"),
         "state": project.get("state"),
         "error": project.get("error"),
         "default_branch": project.get("default_branch"),
