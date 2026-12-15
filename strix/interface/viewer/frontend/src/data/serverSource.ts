@@ -1593,6 +1593,10 @@ export interface LabDeployment {
   url: string | null;
   notes?: string[];
   started_at?: string;
+  /** When a run last wanted it: where the idle clock starts. */
+  used_at?: string;
+  /** Pinned by the operator, so the reaper leaves it up. */
+  keep?: boolean;
   /** The lab host it runs on; absent on this machine. */
   host?: string | null;
   containers?: { service: string; state: string; health: string | null; status: string; exit_code: number | null }[];
@@ -1844,6 +1848,11 @@ export async function startLabSetup(
 
 export async function stopLabSetup(id: string): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/setup/stop", { id }), "stop_failed");
+}
+
+/** Hold a deployment up, or let it be swept when it goes idle. */
+export async function pinLab(id: string, slot: string, keep: boolean): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/pin", { id, slot, keep }), "pin_failed");
 }
 
 export async function teardownLab(id: string, slot: string): Promise<ActionResult> {

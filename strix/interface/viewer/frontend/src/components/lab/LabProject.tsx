@@ -15,6 +15,8 @@ import {
   Search,
   Server,
   Settings2,
+  Pin,
+  PinOff,
   Sparkles,
   Square,
   Trash2,
@@ -41,6 +43,7 @@ import {
   setLabWatch,
   startLabSetup,
   stopLabSetup,
+  pinLab,
   teardownLab,
   updateLabProject,
   type LabAdvisory,
@@ -852,9 +855,24 @@ function DeploymentRow({
         <span className="font-mono text-[12px] text-[#888]">{deployment.sha.slice(0, 12)}</span>
         {deployment.url && <span className="font-mono text-[12px] text-sky-300">{deployment.url}</span>}
         {deployment.host && <Badge tone="purple">on {deployment.host}</Badge>}
+        {deployment.keep && <Badge tone="purple">kept up</Badge>}
         <span className="ml-auto flex gap-2">
           <SmallButton onClick={() => setShowLog((v) => !v)} icon={FileCode2}>
             {showLog ? "Hide log" : "Log"}
+          </SmallButton>
+          <SmallButton
+            icon={deployment.keep ? PinOff : Pin}
+            busy={busy}
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              const res = await pinLab(projectId, slot, !deployment.keep);
+              setBusy(false);
+              setError(res.ok ? null : res.error);
+              void reload();
+            }}
+          >
+            {deployment.keep ? "Let it go idle" : "Keep up"}
           </SmallButton>
           <SmallButton
             tone="danger"

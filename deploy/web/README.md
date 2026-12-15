@@ -218,6 +218,28 @@ by the limit, but they count towards it.
 Everything a run costs is read from its own record, so a scheduled campaign's
 map, area reviews and verify runs all count -- which they did not before.
 
+### Deployments look after themselves
+
+A deployment is somebody else's software running: a container or two, a
+database beside it, a few gigabytes of checkout. The lab brings up what a run
+needs when the run is prepared, and takes it down when the run ends.
+
+What that misses is everything that does not end tidily -- a run that died
+without its exit hook, a restart mid-scan, a project whose auto-teardown you
+turned off a month ago, an app you deployed by hand from Setup and forgot. A
+sweep every ten minutes takes those down once they have been idle for three
+hours. If the disk is near the floor the lab already refuses to work below,
+the grace drops to fifteen minutes, because by then the choice is not between
+keeping an app and tidying up, it is between keeping an app and the next scan
+running at all.
+
+Two things are never swept: an app a run is using, and an app you pinned.
+**Keep up** on the deployment card is how you say "I am in the middle of
+looking at this"; press it again to let the app go idle.
+
+Nothing is ever started by the sweep. Bringing an app up means running
+somebody else's code, and that follows from a run, never from a guess.
+
 ## What's new in the wild
 
 Under the Dashboard, what everyone else found today:

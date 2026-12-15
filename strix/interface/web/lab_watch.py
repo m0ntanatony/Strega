@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import run_record_path
 from strix.interface.web.lab_projects import LabError, disk_free, min_free_bytes, now_iso
+from strix.interface.web.lab_reaper import Reaper
 from strix.interface.web.spend import Ledger, Limit
 
 
@@ -37,6 +38,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 TICK_SECONDS = 300
+#: How often idle deployments are swept. Often enough that the room comes
+#: back the same day, rarely enough that it is not a background job.
+SWEEP_MINUTES = 10.0
 _SECURITY_WORDS = re.compile(
     r"\b(security|vuln\w*|cve-\d{4}-\d+|ghsa-[\w-]+|xss|csrf|ssrf|xxe|rce|sqli|sql injection|"
     r"inject\w*|traversal|path (?:check|validation)|sanitiz\w*|escap\w*|bypass\w*|unauthori[sz]ed|"
@@ -105,6 +109,10 @@ class Watcher:
         # the watcher stays idle: see ``spend.Limit.check``.
         self.limit = limit
         self.ledger = Ledger(lab.jobs)
+        # Nothing starts an app by itself, but an app nobody is using is taken
+        # down by itself: see :mod:`strix.interface.web.lab_reaper`.
+        self.reaper = Reaper(lab)
+        self.last_sweep: dict[str, Any] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -126,6 +134,7 @@ class Watcher:
 
     def tick(self, now: datetime | None = None) -> None:
         now = now or datetime.now(UTC)
+        self._sweep(now)
         for project in self.lab.projects.all():
             if project.get("state") != "ready":
                 continue
@@ -145,6 +154,16 @@ class Watcher:
                 self.check(project["id"])
             except LabError as exc:
                 logger.info("lab watch of %s: %s", project["id"], exc)
+
+    def _sweep(self, now: datetime) -> None:
+        """Take down deployments nobody is using. Never fatal to the tick."""
+        last = _parse_time((self.last_sweep or {}).get("at"))
+        if last is not None and now - last < timedelta(minutes=SWEEP_MINUTES):
+            return
+        try:
+            self.last_sweep = self.reaper.sweep(now=now).as_dict()
+        except (LabError, OSError):
+            logger.exception("lab sweep failed")
 
     def _run_timer(self, project_id: str) -> dict[str, Any]:
         """Start the scheduled 0-day pass, and remember that we did.

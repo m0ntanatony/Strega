@@ -219,6 +219,23 @@ def _research_post(
     return None
 
 
+def _deployment(lab: Lab, path: str, project_id: str, body: dict[str, Any]) -> Response:
+    """Bring a deployment up, hold it up, or take it down."""
+    slot = str(body.get("slot") or ("target" if path.endswith("deploy") else ""))
+    if not valid_slot(slot):
+        return HTTPStatus.BAD_REQUEST, {"error": "invalid slot"}
+    if path == "/api/lab/deploy":
+        sha = lab.projects.resolve(project_id, str(body.get("ref") or "HEAD"))
+        lab.deployer.deploy(project_id, slot, sha)
+    elif path == "/api/lab/pin":
+        lab.deployer.pin(project_id, slot, keep=bool(body.get("keep")))
+    else:
+        if lab.slot_users(project_id, slot):
+            return HTTPStatus.CONFLICT, {"error": "A running scan still uses this deployment."}
+        lab.deployer.teardown(project_id, slot)
+    return HTTPStatus.OK, {"ok": True}
+
+
 def handle_post(
     lab: Lab, watcher: Watcher, campaigns: Campaigns, path: str, body: dict[str, Any]
 ) -> Response:
@@ -259,19 +276,8 @@ def handle_post(
         if path == "/api/lab/projects/fetch":
             lab.projects.fetch(project_id)
             return HTTPStatus.OK, {"ok": True}
-        if path == "/api/lab/deploy":
-            slot = str(body.get("slot") or "target")
-            if not valid_slot(slot):
-                return HTTPStatus.BAD_REQUEST, {"error": "invalid slot"}
-            sha = lab.projects.resolve(project_id, str(body.get("ref") or "HEAD"))
-            lab.deployer.deploy(project_id, slot, sha)
-            return HTTPStatus.OK, {"ok": True}
-        if path == "/api/lab/teardown":
-            slot = str(body.get("slot") or "")
-            if lab.slot_users(project_id, slot):
-                return HTTPStatus.CONFLICT, {"error": "A running scan still uses this deployment."}
-            lab.deployer.teardown(project_id, slot)
-            return HTTPStatus.OK, {"ok": True}
+        if path in {"/api/lab/deploy", "/api/lab/pin", "/api/lab/teardown"}:
+            return _deployment(lab, path, project_id, body)
         if path == "/api/lab/launch":
             kind = str(body.get("kind") or "")
             if kind == "one_day":

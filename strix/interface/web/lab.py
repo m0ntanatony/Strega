@@ -528,6 +528,10 @@ class Lab:
             # The verifier holds the slots; it tears them down when it is done.
             return
         if not (project.get("deploy") or {}).get("auto_teardown", True):
+            # The app stays up on purpose, but its idle clock starts here: the
+            # reaper will take it down if nothing wants it again (lab_reaper).
+            for slot in (lab.get("slots") or {}):
+                self.deployer.touch(project_id, str(slot))
             return
         for slot, sha in (lab.get("slots") or {}).items():
             if self.slot_users(project_id, slot, exclude=name):

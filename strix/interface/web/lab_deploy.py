@@ -1197,6 +1197,17 @@ class Deployer:
             project_id, lambda p: p.setdefault("deployments", {}).update({slot: entry})
         )
 
+    def touch(self, project_id: str, slot: str) -> None:
+        """Mark a deployment as wanted just now, so it is not swept yet."""
+        self._update(project_id, slot, used_at=now_iso())
+
+    def pin(self, project_id: str, slot: str, *, keep: bool) -> None:
+        """Hold a deployment up, or let it be swept again.
+
+        The only way to tell the lab "I am in the middle of looking at this".
+        """
+        self._update(project_id, slot, keep=bool(keep))
+
     def _update(self, project_id: str, slot: str, **changes: Any) -> None:
         def mutate(p: dict[str, Any]) -> None:
             deployment = p.setdefault("deployments", {}).get(slot)
