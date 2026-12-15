@@ -1235,3 +1235,115 @@ def test_the_card_can_say_how_long_this_stage_has_taken(tmp_path: Path) -> None:
     assert hunt["stage_at"] >= hunt["started_at"]
     setup.release.set()
     hunts.wait("CVE-2021-44228", 10)
+
+
+# -- what somebody has already written -----------------------------------------------
+
+
+def test_a_nuclei_template_is_a_link_not_a_tick(tmp_path: Path) -> None:
+    """"There is a template" is a badge; the template is something to read."""
+    tracker = cves.CveTracker(tmp_path)
+    tracker.db.store_nuclei({"CVE-2021-44228": "http/cves/2021/CVE-2021-44228.yaml"})
+
+    found = tracker.exploits("CVE-2021-44228")
+
+    assert found["nuclei"]["path"] == "http/cves/2021/CVE-2021-44228.yaml"
+    assert found["nuclei"]["url"].endswith("/http/cves/2021/CVE-2021-44228.yaml")
+    assert tracker.exploits("CVE-2021-45046")["nuclei"] is None
+
+
+def test_a_database_written_before_paths_were_kept_still_answers(tmp_path: Path) -> None:
+    tracker = cves.CveTracker(tmp_path)
+    tracker.db.store_nuclei(["CVE-2021-44228"])  # the old shape: a bare list
+
+    template = tracker.exploits("CVE-2021-44228")["nuclei"]
+
+    assert template is not None, "a template is known to exist"
+    assert template["path"] == ""
+    assert tracker.db.has_nuclei("CVE-2021-44228") is True
+
+
+def test_the_advisorys_own_exploit_links_are_picked_out(tmp_path: Path) -> None:
+    tracker = cves.CveTracker(tmp_path)
+    tracker.db.store(
+        [
+            {
+                "cve": "CVE-2021-44228",
+                "published": "2021-12-10",
+                "severity": "critical",
+                "description": "log4j",
+                "references": [
+                    {"url": "https://example.test/advisory", "tags": ["Vendor Advisory"]},
+                    {"url": "https://example.test/poc", "tags": ["Exploit", "Third Party"]},
+                ],
+            }
+        ]
+    )
+
+    found = tracker.exploits("CVE-2021-44228")
+
+    assert [r["url"] for r in found["references"]] == ["https://example.test/poc"]
+
+
+def test_proof_of_concept_repos_are_asked_for_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Including when the answer is "none": an empty answer is still an answer."""
+    tracker = cves.CveTracker(tmp_path)
+    tracker.db.store([{"cve": "CVE-2021-44228", "published": "2021-12-10"}])
+    asked = []
+
+    def finder(cve: str) -> list[dict[str, Any]]:
+        asked.append(cve)
+        return [
+            {
+                "name": "a/one",
+                "url": "https://github.com/a/one",
+                "stars": 4,
+                "created": "2021-12-11",
+            }
+        ]
+
+    monkeypatch.setattr(cves, "enabled", lambda: True)
+    monkeypatch.setattr(cves, "fetch_pocs_for", finder)
+
+    first = tracker.exploits("CVE-2021-44228")
+    second = tracker.exploits("CVE-2021-44228")
+
+    assert asked == ["CVE-2021-44228"], "asked again for an answer it already had"
+    assert first["pocs"]["repos"] == second["pocs"]["repos"]
+    assert first["pocs"]["repos"][0]["url"] == "https://github.com/a/one"
+    assert first["pocs"]["asked"] is True
+
+
+def test_offline_says_it_did_not_look_rather_than_nobody_wrote_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = cves.CveTracker(tmp_path)
+    tracker.db.store([{"cve": "CVE-2021-44228", "published": "2021-12-10"}])
+    monkeypatch.setattr(cves, "enabled", lambda: False)
+
+    found = tracker.exploits("CVE-2021-44228")
+
+    assert found["pocs"] == {"repos": [], "fetched": "", "asked": False}
+
+
+def test_a_lookup_that_fails_is_not_cached_as_nothing_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = cves.CveTracker(tmp_path)
+    tracker.db.store([{"cve": "CVE-2021-44228", "published": "2021-12-10"}])
+    monkeypatch.setattr(cves, "enabled", lambda: True)
+
+    def broken(_cve: str) -> list[dict[str, Any]]:
+        raise OSError("the index is down")
+
+    monkeypatch.setattr(cves, "fetch_pocs_for", broken)
+    assert tracker.exploits("CVE-2021-44228")["pocs"]["asked"] is False
+
+    monkeypatch.setattr(
+        cves,
+        "fetch_pocs_for",
+        lambda _cve: [{"name": "a/one", "url": "https://github.com/a/one", "stars": 1}],
+    )
+    assert len(tracker.exploits("CVE-2021-44228")["pocs"]["repos"]) == 1

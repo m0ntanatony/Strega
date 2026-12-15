@@ -998,6 +998,23 @@ export async function fetchCveHunt(cve: string): Promise<CveHunt | null> {
 }
 
 /** Every hunt still going, whoever started it and whenever. */
+export interface CveExploits {
+  cve: string;
+  nuclei: { path: string; url: string } | null;
+  pocs: {
+    repos: { name: string; url: string; summary: string; stars: number; created: string; pushed: string }[];
+    fetched: string;
+    /** False when the lookup did not happen: offline, or the index was down. */
+    asked: boolean;
+  };
+  references: { url: string; tags: string[] }[];
+}
+
+/** What somebody has already written for this CVE: a template, PoCs, links. */
+export async function fetchCveExploits(cve: string): Promise<CveExploits> {
+  return (await getJson("/api/cve/exploits?cve=" + encodeURIComponent(cve))) as CveExploits;
+}
+
 export async function fetchCveHunts(): Promise<CveHunt[]> {
   const data = (await sandboxGet("/api/cve/hunts")) as unknown as { hunts?: CveHunt[] };
   return data.hunts ?? [];

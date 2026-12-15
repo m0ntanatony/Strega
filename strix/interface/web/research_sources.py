@@ -246,7 +246,37 @@ def public_pocs(cve: str, *, finder: Any = None) -> list[dict[str, str]]:
             )
         )
     scored.sort(key=lambda entry: (entry[0], entry[1]))
-    return [entry[2] for entry in scored[:MAX_POCS]]
+    found = [entry[2] for entry in scored[:MAX_POCS]]
+    return found or _pocs_from_index(cve)
+
+
+def _pocs_from_index(cve: str) -> list[dict[str, str]]:
+    """The same question asked of PoC-in-GitHub instead of GitHub itself.
+
+    GitHub's search API allows 60 unauthenticated requests an hour across the
+    whole machine, so on a server that is also cloning repositories it is
+    often simply unavailable -- and "no exploit exists" and "I was rate
+    limited" look identical from here. This index needs no key and answers
+    the one question that matters: who has published an exploit for this CVE.
+    """
+    from strix.interface.web.feeds import fetch_pocs_for  # noqa: PLC0415 - cycle
+
+    try:
+        repos = fetch_pocs_for(cve)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
+        logger.info("research: no PoC index for %s (%s)", cve, exc)
+        return []
+    return [
+        {
+            "name": str(repo.get("name") or ""),
+            "url": str(repo.get("url") or ""),
+            "clone": f"{repo.get('url')}.git" if repo.get("url") else "",
+            "stars": str(repo.get("stars") or 0),
+            "description": str(repo.get("summary") or "")[:300],
+            "updated": str(repo.get("pushed") or repo.get("created") or ""),
+        }
+        for repo in repos[:MAX_POCS]
+    ]
 
 
 #: Repositories that collect thousands of other people's exploits. Sorting by

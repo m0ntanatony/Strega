@@ -103,7 +103,13 @@ def test_ransomware_use_is_only_true_when_cisa_says_known(monkeypatch: pytest.Mo
 def test_the_nuclei_index_survives_a_broken_line(monkeypatch: pytest.MonkeyPatch) -> None:
     body = "\n".join(
         [
-            json.dumps({"ID": "CVE-2021-44228", "Info": {"Severity": "critical"}}),
+            json.dumps(
+                {
+                    "ID": "CVE-2021-44228",
+                    "Info": {"Severity": "critical"},
+                    "file_path": "http/cves/2021/CVE-2021-44228.yaml",
+                }
+            ),
             "{ this is not json",
             "",
             json.dumps({"ID": "not-a-cve", "Info": {}}),
@@ -111,7 +117,15 @@ def test_the_nuclei_index_survives_a_broken_line(monkeypatch: pytest.MonkeyPatch
         ]
     )
     monkeypatch.setattr(feeds, "_get", _serving(body.encode()))
-    assert feeds.fetch_nuclei() == {"CVE-2021-44228", "CVE-2023-1234"}
+
+    found = feeds.fetch_nuclei()
+
+    # The path comes back with the id: a template is something to read, and a
+    # row that does not carry one is still a template that exists.
+    assert found == {
+        "CVE-2021-44228": "http/cves/2021/CVE-2021-44228.yaml",
+        "CVE-2023-1234": "",
+    }
 
 
 def test_proof_of_concept_rows_without_a_cve_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -311,3 +325,59 @@ def test_the_feed_identifies_itself_as_software_and_never_as_the_operator() -> N
     """The sources are told what is calling, never who is running it."""
     assert feeds.USER_AGENT == "strix-web-feed/1.0"
     assert "@" not in feeds.USER_AGENT
+
+
+def test_the_best_proof_of_concept_is_not_cut_off_by_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capping before sorting keeps whichever the index happened to send first."""
+    body = {
+        "pocs": [
+            {
+                "cve_id": "CVE-2024-4577",
+                "full_name": f"nobody/fork-{i}",
+                "html_url": f"https://github.com/nobody/fork-{i}",
+                "stargazers_count": 0,
+            }
+            for i in range(feeds._MAX_POC_PER_CVE + 5)
+        ]
+        + [
+            {
+                "cve_id": "CVE-2024-4577",
+                "full_name": "watchtowrlabs/CVE-2024-4577",
+                "html_url": "https://github.com/watchtowrlabs/CVE-2024-4577",
+                "stargazers_count": 400,
+            }
+        ]
+    }
+    monkeypatch.setattr(feeds, "_get_json", lambda _url: body)
+
+    found = feeds.fetch_pocs_for("CVE-2024-4577")
+
+    assert len(found) == feeds._MAX_POC_PER_CVE
+    assert found[0]["name"] == "watchtowrlabs/CVE-2024-4577", "the one people used was dropped"
+
+
+def test_a_proof_of_concept_link_that_is_not_github_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = {
+        "pocs": [
+            {"cve_id": "CVE-2024-4577", "html_url": "https://example.test/not-github"},
+            {"cve_id": "CVE-2024-4577", "html_url": "https://github.com/a/real", "name": "a/real"},
+        ]
+    }
+    monkeypatch.setattr(feeds, "_get_json", lambda _url: body)
+
+    assert [r["url"] for r in feeds.fetch_pocs_for("CVE-2024-4577")] == [
+        "https://github.com/a/real"
+    ]
+
+
+def test_a_cve_id_that_is_not_one_is_never_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(_url: str) -> dict[str, Any]:
+        raise AssertionError("asked the index about something that is not a CVE")
+
+    monkeypatch.setattr(feeds, "_get_json", refuse)
+
+    assert feeds.fetch_pocs_for("../../etc/passwd") == []

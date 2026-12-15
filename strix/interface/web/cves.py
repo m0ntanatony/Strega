@@ -31,7 +31,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from strix.interface.web import cvedb, nvdfeeds, vendors
-from strix.interface.web.feeds import _get_json, enabled
+from strix.interface.web.feeds import _get_json, enabled, fetch_pocs_for
 
 
 if TYPE_CHECKING:
@@ -39,6 +39,13 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+#: Where a nuclei template is read on the web.
+NUCLEI_TREE = "https://github.com/projectdiscovery/nuclei-templates/blob/main"
+#: How long a proof-of-concept search is trusted. New exploits for an old CVE
+#: appear in weeks, not hours, and the lookup is a request to somebody else's
+#: free service.
+POC_DAYS = 7.0
 
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 EPSS_URL = "https://api.first.org/data/v1/epss"
@@ -552,6 +559,54 @@ class CveTracker:
             record["osv"] = self.osv(cve)
         return self._enrich(record)
 
+    def exploits(self, raw: Any) -> dict[str, Any]:
+        """What somebody has already written for this CVE.
+
+        Three different things, and the difference matters when the 1-lab is
+        deciding how to reproduce one:
+
+        * a **nuclei template** -- a check that has been reviewed and is known
+          to run, but which usually only proves the version is affected;
+        * **proof-of-concept repositories** -- somebody's working exploit,
+          of wildly varying quality, best read before writing another;
+        * **references NVD itself tagged as an exploit** -- the advisory's own
+          pointer, normally the most reliable of the three.
+
+        The repository list is asked once per CVE and then remembered, "none
+        found" included, so opening the same CVE again costs nothing.
+        """
+        cve = clean_cve(raw)
+        template = self.db.nuclei_path(cve)
+        record = self.db.get(cve) or {}
+        tagged = [
+            reference
+            for reference in (record.get("references") or [])
+            if any("exploit" in str(tag).lower() for tag in (reference.get("tags") or []))
+        ]
+        return {
+            "cve": cve,
+            "nuclei": _template(template),
+            "pocs": self._pocs(cve),
+            "references": tagged[:20],
+        }
+
+    def _pocs(self, cve: str) -> dict[str, Any]:
+        held = self.db.pocs_for(cve)
+        fresh_enough = held is not None and not _stale(held.get("fetched"), POC_DAYS)
+        if fresh_enough and held is not None:
+            return {"repos": held["repos"], "fetched": held["fetched"], "asked": True}
+        if not enabled():
+            # Offline: say so rather than claiming nobody has written one.
+            return {"repos": (held or {}).get("repos", []), "fetched": "", "asked": False}
+        try:
+            repos = fetch_pocs_for(cve)
+        except (OSError, ValueError) as exc:
+            logger.debug("PoC lookup failed for %s: %s", cve, exc)
+            return {"repos": (held or {}).get("repos", []), "fetched": "", "asked": False}
+        when = datetime.now(UTC).isoformat(timespec="seconds")
+        self.db.store_pocs(cve, repos, when=when)
+        return {"repos": repos, "fetched": when, "asked": True}
+
     def osv(self, raw: Any) -> dict[str, Any] | None:
         """OSV's record for one CVE, asked once and then remembered."""
         cve = clean_cve(raw)
@@ -587,6 +642,7 @@ class CveTracker:
         enriched.pop("products", None)
         enriched["kev"] = kev
         enriched["nuclei"] = self.db.has_nuclei(cve)
+        enriched["nuclei_template"] = _template(self.db.nuclei_path(cve))
         enriched["epss"] = self.db.epss_for([cve]).get(cve)
         enriched["osv_checked"] = record.get("osv") is not None
         enriched["one_day"] = self.one_day_plan(record)
@@ -658,3 +714,26 @@ __all__ = [
     "fetch_nvd",
     "fetch_osv",
 ]
+
+
+def _template(path: str | None) -> dict[str, str] | None:
+    """A nuclei template as something the page can link to."""
+    if path is None:
+        return None
+    if not path:
+        # An older database knows there is one but not where it is; the next
+        # feed cycle fills the path in.
+        return {"path": "", "url": NUCLEI_TREE}
+    return {"path": path, "url": f"{NUCLEI_TREE}/{path}"}
+
+
+def _stale(when: Any, days: float) -> bool:
+    if not isinstance(when, str) or not when:
+        return True
+    try:
+        asked = datetime.fromisoformat(when)
+    except ValueError:
+        return True
+    if asked.tzinfo is None:
+        asked = asked.replace(tzinfo=UTC)
+    return datetime.now(UTC) - asked > timedelta(days=days)

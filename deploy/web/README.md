@@ -240,6 +240,28 @@ looking at this"; press it again to let the app go idle.
 Nothing is ever started by the sweep. Bringing an app up means running
 somebody else's code, and that follows from a run, never from a guess.
 
+### What is already written for a CVE
+
+Open any CVE and the page asks three sources what exists for it:
+
+- **a nuclei template**, linked to the file in projectdiscovery's repository --
+  a check somebody has reviewed and knows runs, though it usually only proves
+  a version is affected rather than exploiting anything;
+- **proof-of-concept repositories** from the PoC-in-GitHub index, most-starred
+  first. Somebody else's code: read it before running it, and never run it
+  outside the lab;
+- **references the advisory itself tagged "Exploit"** -- normally the most
+  reliable of the three.
+
+The lookup happens when the CVE is opened, not on every search, and the answer
+is kept for a week -- "nobody has published one" included, so a quiet CVE is
+not asked about every visit. With `STRIX_WEB_FEEDS=0` the page says it could
+not look, rather than claiming nothing exists.
+
+The research lab uses the same index as a fallback when GitHub's own search is
+rate-limited, which on an unauthenticated server it usually is -- before, "no
+exploit exists" and "I was rate limited" looked identical from the inside.
+
 ## What's new in the wild
 
 Under the Dashboard, what everyone else found today:

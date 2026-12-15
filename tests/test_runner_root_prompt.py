@@ -71,6 +71,7 @@ def _patch_engine_scaffold(
             prompt_cache=True,
             extra_headers=None,
             extra_body=None,
+            max_output_tokens=None,
         ),
         runtime=types.SimpleNamespace(max_context_images=3),
         telemetry=types.SimpleNamespace(run_record_timings=False),

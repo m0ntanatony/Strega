@@ -30,6 +30,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -108,7 +109,15 @@ CREATE TABLE IF NOT EXISTS kev (
     title      TEXT,
     ransomware INTEGER
 );
-CREATE TABLE IF NOT EXISTS nuclei (cve TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS nuclei (cve TEXT PRIMARY KEY, path TEXT);
+-- Proof-of-concept repositories, asked per CVE and then remembered. The
+-- answer is kept even when it is "none found", so a CVE nobody has written
+-- an exploit for is not asked about on every visit.
+CREATE TABLE IF NOT EXISTS pocs (
+    cve     TEXT PRIMARY KEY,
+    found   TEXT,
+    fetched TEXT
+);
 CREATE TABLE IF NOT EXISTS epss (
     cve        TEXT PRIMARY KEY,
     score      REAL,
@@ -207,6 +216,11 @@ class CveDb:
         existing = {r[1] for r in db.execute("PRAGMA table_info(cves)")}
         if existing and "num" not in existing:
             db.execute("ALTER TABLE cves ADD COLUMN num INTEGER NOT NULL DEFAULT 0")
+        # The nuclei table held a bare list of CVEs before it held the path to
+        # each template; the next feed cycle fills the column in.
+        nuclei = {r[1] for r in db.execute("PRAGMA table_info(nuclei)")}
+        if nuclei and "path" not in nuclei:
+            db.execute("ALTER TABLE nuclei ADD COLUMN path TEXT")
         db.executescript(SCHEMA)
         version = db.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
         if not version or version[0] != SCHEMA_VERSION:
@@ -343,14 +357,58 @@ class CveDb:
             )
         return len(rows)
 
-    def store_nuclei(self, cves: Iterable[str]) -> int:
-        ids = sorted({str(c).upper() for c in cves if c})
+    def store_nuclei(self, cves: Iterable[str] | Mapping[str, str]) -> int:
+        """The CVEs nuclei ships a template for, and where each template is.
+
+        A plain iterable still works (the path is then unknown): the feed used
+        to hand over a bare set, and an old cache may still hold one.
+        """
+        paths = dict(cves) if isinstance(cves, Mapping) else {str(c): "" for c in cves}
+        rows = sorted(
+            {str(cve).upper(): str(path or "") for cve, path in paths.items() if cve}.items()
+        )
         self._wrote()
         db = self._connect()
         with self._lock, db:
             db.execute("DELETE FROM nuclei")
-            db.executemany("INSERT OR IGNORE INTO nuclei (cve) VALUES (?)", [(c,) for c in ids])
-        return len(ids)
+            db.executemany("INSERT OR IGNORE INTO nuclei (cve, path) VALUES (?, ?)", rows)
+        return len(rows)
+
+    def nuclei_path(self, cve: str) -> str | None:
+        """Where the template for this CVE lives, or None if there is none.
+
+        An empty string means "there is a template but this database was
+        written before the path was kept"; the caller still gets a truthy
+        answer from :meth:`has_nuclei`.
+        """
+        db = self._connect()
+        with self._lock:
+            found = db.execute("SELECT path FROM nuclei WHERE cve = ?", (cve,)).fetchone()
+        return str(found[0] or "") if found else None
+
+    def pocs_for(self, cve: str) -> dict[str, Any] | None:
+        """What was found last time proof-of-concept repos were looked for."""
+        db = self._connect()
+        with self._lock:
+            found = db.execute(
+                "SELECT found, fetched FROM pocs WHERE cve = ?", (cve,)
+            ).fetchone()
+        if not found:
+            return None
+        try:
+            repos = json.loads(found[0] or "[]")
+        except ValueError:
+            return None
+        return {"repos": repos if isinstance(repos, list) else [], "fetched": found[1] or ""}
+
+    def store_pocs(self, cve: str, repos: list[dict[str, Any]], *, when: str) -> None:
+        self._wrote()
+        db = self._connect()
+        with self._lock, db:
+            db.execute(
+                "INSERT OR REPLACE INTO pocs (cve, found, fetched) VALUES (?, ?, ?)",
+                (cve, json.dumps(repos), when),
+            )
 
     def store_epss(self, scores: dict[str, dict[str, float]]) -> int:
         """Add or update a handful of scores."""

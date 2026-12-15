@@ -18,6 +18,7 @@ import {
 import {
   CVE_PAGE,
   fetchCve,
+  fetchCveExploits,
   fetchCveHunt,
   fetchCveHunts,
   fetchCveOneDay,
@@ -29,6 +30,7 @@ import {
   stopCveHunt,
   type CveDetail,
   type CveFilters,
+  type CveExploits,
   type CveHunt,
   type CveOneDay,
   type CveRow,
@@ -1008,6 +1010,8 @@ function Detail({
             </Card>
           </div>
 
+          <ExploitsCard cve={data.cve} />
+
           {data.affected.length > 0 && (
             <Card title="Affected software">
               <div className="overflow-x-auto">
@@ -1368,6 +1372,107 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
       )}
       {error && <p className="mt-2 text-[11px] text-rose-300">{error}</p>}
     </section>
+  );
+}
+
+/**
+ * What somebody has already written for this CVE.
+ *
+ * Three different things, and a 1-day run wants all three: a nuclei template
+ * is a reviewed check that usually only proves the version is affected; a PoC
+ * repository is somebody's working exploit, of any quality; and a reference
+ * NVD itself tagged "Exploit" is the advisory's own pointer. Asked when the
+ * CVE is opened rather than on every search, and remembered for a week.
+ */
+function ExploitsCard({ cve }: { cve: string }) {
+  const [found, setFound] = useState<CveExploits | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    setFound(null);
+    setFailed(false);
+    void fetchCveExploits(cve)
+      .then((data) => live && setFound(data))
+      .catch(() => live && setFailed(true));
+    return () => {
+      live = false;
+    };
+  }, [cve]);
+
+  if (failed) return null;
+  const repos = found?.pocs.repos ?? [];
+  const nothing =
+    found !== null && !found.nuclei && !repos.length && !found.references.length;
+
+  return (
+    <Card title="Exploits and templates">
+      {found === null && <p className="text-xs text-[#777]">Looking…</p>}
+
+      {found?.nuclei && (
+        <a
+          href={found.nuclei.url}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="flex items-center gap-2 rounded-lg border border-white/[0.08] px-3 py-2 text-xs text-[#bbb] transition-colors hover:border-white/20 hover:text-white"
+        >
+          <Zap className="h-3.5 w-3.5 flex-shrink-0 text-sky-300" aria-hidden="true" />
+          <span className="flex-1 truncate font-mono text-[11px]">
+            {found.nuclei.path || "nuclei-templates"}
+          </span>
+          <span className="text-[10px] text-[#666]">a check that already runs</span>
+        </a>
+      )}
+
+      {repos.length > 0 && (
+        <div className="mt-3 space-y-1.5">
+          <p className="text-[11px] text-[#666]">
+            Published proof of concept{repos.length === 1 ? "" : "s"}, most-starred first. Somebody
+            else&rsquo;s code: read it before running it.
+          </p>
+          {repos.slice(0, 8).map((repo) => (
+            <a
+              key={repo.url}
+              href={repo.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="flex items-baseline gap-2 rounded px-1.5 py-1 text-xs text-[#bbb] transition-colors hover:bg-white/[0.04] hover:text-white"
+            >
+              <span className="font-mono text-[11px]">{repo.name}</span>
+              {repo.stars > 0 && (
+                <span className="tabular-nums text-[10px] text-[#777]">★ {repo.stars}</span>
+              )}
+              <span className="ml-auto flex-shrink-0 text-[10px] text-[#666]">{repo.created}</span>
+            </a>
+          ))}
+        </div>
+      )}
+
+      {(found?.references.length ?? 0) > 0 && (
+        <div className="mt-3 space-y-1">
+          <p className="text-[11px] text-[#666]">Tagged as an exploit by the advisory itself.</p>
+          {found?.references.slice(0, 6).map((reference) => (
+            <a
+              key={reference.url}
+              href={reference.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="block truncate px-1.5 text-[11px] text-sky-300/80 hover:text-sky-200"
+            >
+              {reference.url}
+            </a>
+          ))}
+        </div>
+      )}
+
+      {nothing && (
+        <p className="text-xs text-[#777]">
+          {found?.pocs.asked
+            ? "No template, no published proof of concept, and no exploit link in the advisory. A reproduction here starts from the patch."
+            : "Nothing stored, and the lookup could not run — outbound feeds are off, or the index was unreachable."}
+        </p>
+      )}
+    </Card>
   );
 }
 

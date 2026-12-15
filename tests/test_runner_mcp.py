@@ -41,6 +41,7 @@ def _settings() -> Any:
         action_approvals=ActionApprovalSettings(),
         llm=types.SimpleNamespace(
             model="openai/gpt-4o",
+            api_base=None,
             effort_models=[],
             reasoning_effort="high",
             force_required_tool_choice=False,
@@ -49,6 +50,7 @@ def _settings() -> Any:
             prompt_cache=True,
             extra_headers=None,
             extra_body=None,
+            max_output_tokens=None,
         ),
         runtime=types.SimpleNamespace(max_context_images=3),
         telemetry=types.SimpleNamespace(run_record_timings=False),

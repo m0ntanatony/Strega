@@ -8,7 +8,8 @@ about you -- no run names, no targets, no account, and a generic User-Agent:
 - **NVD** -- how many CVEs were published in the last 7 and 30 days.
 - **nuclei-templates** -- which CVEs projectdiscovery ships a template for,
   so a KEV entry can say whether you can test for it right now.
-- **PoC-in-GitHub** -- recently published proof-of-concept repositories.
+- **PoC-in-GitHub** -- recently published proof-of-concept repositories, and
+  (asked per CVE, when a CVE's page is opened) the ones written for it.
 
 Everything is fetched on a timer in the background and served from a disk
 cache, so a request never waits on the network and a source being down leaves
@@ -30,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
 
@@ -110,10 +112,15 @@ def fetch_kev() -> dict[str, Any]:
             "entries": entries}  # fmt: skip
 
 
-def fetch_nuclei() -> set[str]:
-    """Every CVE projectdiscovery ships a template for (JSON lines)."""
+def fetch_nuclei() -> dict[str, str]:
+    """Every CVE projectdiscovery ships a template for, and where it lives.
+
+    The path matters: "there is a template" is a badge, but the template
+    itself is a check somebody has already written and verified, which is
+    worth reading before writing a reproduction from scratch.
+    """
     text = _get(NUCLEI_URL).decode("utf-8", "replace")
-    found = set()
+    found: dict[str, str] = {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -124,8 +131,53 @@ def fetch_nuclei() -> set[str]:
             continue
         cve = str(row.get("ID") or "").upper()
         if _CVE.fullmatch(cve):
-            found.add(cve)
+            found[cve] = str(row.get("file_path") or "")
     return found
+
+
+#: How many proof-of-concept repositories are kept for one CVE. Enough to see
+#: the serious ones and the forks around them; a popular CVE has hundreds.
+_MAX_POC_PER_CVE = 25
+
+
+def _by_stars(repo: dict[str, Any]) -> tuple[int, str]:
+    return int(repo.get("stars") or 0), str(repo.get("created") or "")
+
+
+def fetch_pocs_for(cve: str) -> list[dict[str, Any]]:
+    """Proof-of-concept repositories published for one CVE, best first.
+
+    Asked per CVE rather than taken from the daily list: the daily list only
+    holds what appeared this week, and the CVE being reproduced is usually
+    older than that.
+    """
+    if not _CVE.fullmatch(cve.upper()):
+        return []
+    data = _get_json(f"{POC_URL}?cve_id={cve.upper()}&sort=stargazers&sort_type=desc")
+    out: list[dict[str, Any]] = []
+    # Everything first, then sorted, then capped. Capping an unsorted answer
+    # throws away the repository everybody actually used and keeps whichever
+    # dozen the index happened to return first.
+    for row in data.get("pocs") or []:
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("html_url") or "")
+        if not url.startswith("https://github.com/"):
+            continue
+        out.append(
+            {
+                "name": str(row.get("full_name") or row.get("name") or ""),
+                "url": url,
+                "summary": str(row.get("description") or "")[:400],
+                "stars": int(str(row.get("stargazers_count") or "0") or 0),
+                "created": _day(row.get("created_at")),
+                "pushed": _day(row.get("pushed_at")),
+            }
+        )
+    # Most-starred first: with sixty repos for one CVE, the one people
+    # actually used is the one worth reading.
+    out.sort(key=_by_stars, reverse=True)
+    return out[:_MAX_POC_PER_CVE]
 
 
 def _nvd_total(days: int) -> int:
@@ -169,7 +221,7 @@ def fetch_pocs() -> list[dict[str, Any]]:
 
 
 def _merge(
-    kev: dict[str, Any], pocs: list[dict[str, Any]], nuclei: set[str]
+    kev: dict[str, Any], pocs: list[dict[str, Any]], nuclei: Mapping[str, str]
 ) -> list[dict[str, Any]]:
     """One row per CVE, newest first, carrying every signal we have for it."""
     items: dict[str, dict[str, Any]] = {}
@@ -248,7 +300,7 @@ def build() -> dict[str, Any]:
         return fallback
 
     kev = run("kev", fetch_kev, {"version": "", "total": 0, "entries": []})
-    nuclei = run("nuclei", fetch_nuclei, set())
+    nuclei = run("nuclei", fetch_nuclei, {})
     pocs = run("pocs", fetch_pocs, [])
     counts = run("nvd", fetch_nvd_counts, {"last_7_days": 0, "last_30_days": 0})
 
