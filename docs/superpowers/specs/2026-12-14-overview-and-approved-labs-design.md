@@ -1,6 +1,6 @@
 # Overview, one spending limit, and labs that work from approved suggestions
 
-Status: proposed · 2026-12-14 · mockup: `2026-12-14-overview-mockup.png`
+Status: pieces 1 and 3 built · 2026-12-14, updated 2026-12-15 · mockup: `2026-12-14-overview-mockup.png`
 
 ## Why
 
@@ -100,6 +100,25 @@ keep running without asking again, within the limit.
 - New state the backend has to start recording: mirror sync errors, deploy failure counts per project.
 - The page replaces the current dashboard; the old figures go. Layout per the mockup on ≥1600px wide,
   single column below.
+
+## Built so far
+
+- **Piece 1** (commit `cc02e34`): `spend.py` -- the ledger and the one monthly limit, in dollars
+  or tokens; campaign runs counted and seen by the busy check; `works_on_patched` on reports, a
+  bypass filed under its own HHV id with `bypass_of`, and findings sharing an id merged rather than
+  overwritten.
+- **Piece 3** (commits `1371356`, `0a16ede`): `overview.py` and `GET /api/overview`, the Overview
+  page in place of the dashboard, the sidebar's Library group, and the research lab grouped by
+  system instead of by hunt kind.
+- Two corrections the live page forced: re-opening within 30 minutes is the same visit (a refresh
+  must not erase what you came back to read) and the window never shrinks below 24 hours; spend
+  per mode lives only on the cost card, because two windows disagreed with each other.
+
+## Still to build
+
+- **Piece 2**: the suggestion queue proper -- approve/dismiss with memory, "approve all", and
+  approved work starting when a slot and the limit allow. Today the Overview counts the scout's
+  list as what is waiting, and each suggestion is still acted on one at a time in the lab.
 
 ## Out of scope
 
