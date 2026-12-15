@@ -257,8 +257,18 @@ class Pocs:
         status: str = UNVERIFIED,
         run: str = "",
         advisory: str = "",
+        bypass_of: str = "",
     ) -> dict[str, Any]:
-        """Add an exploit to the register, or update what we know about it."""
+        """Add an exploit to the register, or update what we know about it.
+
+        One run can produce more than one finding about the same published
+        bug -- the reproduction, then a second way in. They share the CVE's
+        id, so the later one used to erase the earlier: its folder, its class
+        and its evidence all disappeared from the register while staying on
+        disk. Findings that arrive under an id already held are kept beside
+        it in ``also``, and only a finding with a higher severity takes over
+        the headline.
+        """
         entry = {
             "id": identifier,
             "kind": kind,
@@ -273,7 +283,12 @@ class Pocs:
             "advisory": advisory,
             "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
+        if bypass_of:
+            entry["bypass_of"] = bypass_of
         with _lock:
+            held = next((e for e in self.all() if e.get("id") == identifier), None)
+            if held is not None and held.get("path") != path:
+                entry = _merge(held, entry)
             entries = [e for e in self.all() if e.get("id") != identifier]
             entries.append(entry)
             entries.sort(key=lambda e: str(e.get("id")))
@@ -316,6 +331,33 @@ class Pocs:
             },
             message=message,
         )
+
+
+#: Worst first, so the headline entry is the one worth reading.
+_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+
+
+def _merge(held: dict[str, Any], arriving: dict[str, Any]) -> dict[str, Any]:
+    """Keep both findings under one id, the more severe one in front."""
+    held = dict(held)
+    others = [e for e in (held.pop("also", None) or []) if isinstance(e, dict)]
+    rank = _RANK.get(str(arriving.get("severity") or "").strip().lower(), -1)
+    if rank > _RANK.get(str(held.get("severity") or "").strip().lower(), -1):
+        front, behind = arriving, held
+    else:
+        front, behind = held, arriving
+    front = dict(front)
+    seen = {str(e.get("path")) for e in others}
+    if str(behind.get("path")) not in seen:
+        others.append({k: v for k, v in behind.items() if k != "also"})
+    front["also"] = others[:20]
+    # Everything the run found is still this exploit's work.
+    classes = list(front.get("classes") or [])
+    for name in behind.get("classes") or []:
+        if name not in classes:
+            classes.append(name)
+    front["classes"] = classes
+    return front
 
 
 def markdown(entries: list[dict[str, Any]]) -> str:

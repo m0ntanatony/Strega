@@ -789,8 +789,10 @@ class Lab:
             "paths that skip the new check, edge cases the check gets wrong.",
             "5. Variant analysis: find the same root-cause pattern elsewhere in the code base and "
             "test every candidate on PATCHED.",
-            "For every finding say whether it works on PATCHED (a new vulnerability: a bypass or "
-            "a variant) or only on VULNERABLE (the known bug, reproduced).",
+            "Every report must set works_on_patched: true when your PoC still works against "
+            "PATCHED (a new vulnerability: a bypass or a variant, filed under a name of its "
+            "own), false when it works only on VULNERABLE (the known bug, reproduced). Run it "
+            "against PATCHED before you answer.",
         ]
         if extra.strip():
             lines += ["", "Operator notes:", _clip(extra, 3000)]

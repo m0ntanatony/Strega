@@ -833,6 +833,7 @@ async def _do_create(
     confidence_rationale: str | None = None,
     fix_verification: str | None = None,
     fix_pr_body: str | None = None,
+    works_on_patched: bool | None = None,
     agent_id: str | None = None,
     agent_name: str | None = None,
 ) -> dict[str, Any]:
@@ -937,6 +938,7 @@ async def _do_create(
             "code_locations": parsed_locations,
             "fix_verification": fix_verification,
             "fix_pr_body": fix_pr_body,
+            "works_on_patched": works_on_patched,
             "http_exchange_ids": normalized_http_exchange_ids,
         }
 
@@ -1032,6 +1034,7 @@ async def create_vulnerability_report(
     confidence_rationale: str | None = None,
     fix_verification: str | None = None,
     fix_pr_body: str | None = None,
+    works_on_patched: bool | None = None,
     screenshots: list[Any] | None = None,
 ) -> str:
     """File a vulnerability report — one report per fully-verified finding.
@@ -1438,6 +1441,13 @@ async def create_vulnerability_report(
             fix (summary + rationale). Prose/markdown only — the code
             change itself belongs in ``code_locations``. Omit for
             black-box findings.
+        works_on_patched: REQUIRED when the run has a PATCHED version
+            deployed beside a VULNERABLE one (a 1-day pair). True when
+            your PoC still works against PATCHED: that is not the known
+            bug, it is a new vulnerability -- a bypass or a variant --
+            and it is filed under a name of its own. False when it works
+            only on VULNERABLE: the published bug, reproduced. Do not
+            guess: run the PoC against PATCHED and say what happened.
         screenshots: Optional. Images in the sandbox that show the
             vulnerability to a reader: the alert box, the other user's
             data on screen, the admin page reached. Each item is a path
@@ -1498,6 +1508,7 @@ async def create_vulnerability_report(
         http_exchange_ids=http_exchange_ids,
         fix_verification=fix_verification,
         fix_pr_body=fix_pr_body,
+        works_on_patched=works_on_patched,
         agent_id=agent_id,
         agent_name=agent_name,
     )

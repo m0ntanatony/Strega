@@ -74,6 +74,7 @@ from strix.interface.web.research_pocs import CHAINS, CLASSES, Pocs
 from strix.interface.web.research_scout import Scout
 from strix.interface.web.research_scout import policy_for as scout_policy
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
+from strix.interface.web.spend import Ledger, Limit
 from strix.interface.web.transcripts import TranscriptCache
 from strix.interface.web.updater import ScansActive, UpdateError, Updater
 from strix.interface.web.versions import VersionService, build_info_path
@@ -181,9 +182,14 @@ class WebState:
         self.lab = lab or Lab(data_dir, jobs)
         # Phased 0-day hunts; ``cli`` resumes any that outlived a restart.
         self.campaigns = Campaigns(data_dir, self.lab, jobs)
+        # One ceiling for the whole month, and the ledger that reads what
+        # every run cost from its own record.
+        self.limit = Limit(data_dir)
+        self.ledger = Ledger(jobs)
         # The watcher runs both schedules: commits as they land, and the
-        # projects whose clock has come round.
-        self.watcher = Watcher(self.lab, self.campaigns)
+        # projects whose clock has come round. Neither may spend past the
+        # limit, and neither runs at all while no limit is set.
+        self.watcher = Watcher(self.lab, self.campaigns, self.limit)
         # Findings, exploits and what the lab learned, as a git repository
         # under <data>/research: filed automatically as runs end.
         self.research = Store(data_dir)

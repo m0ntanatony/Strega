@@ -409,6 +409,9 @@ def lab_web(
     state = WebState(
         data_dir=data_dir, auth=WebAuth(secret=b"s" * 48, password=PASSWORD), jobs=jobs, lab=lab
     )
+    # An instance with no monthly limit starts nothing by itself (see
+    # ``spend.Limit``), so the lab under test is given one.
+    state.limit.set(1000, "usd")
     httpd, url = serve_in_thread(state)
     client = Client(url)
     client.login()
@@ -1701,6 +1704,54 @@ def test_a_scheduled_pass_runs_without_waiting_for_a_commit(
     due = datetime.now(UTC) + timedelta(days=15)
     state.watcher.tick(now=due)
     assert len(state.campaigns.all()) == 2, "when it is up, it runs again"
+
+
+def test_the_clock_will_not_spend_past_the_months_limit(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    """A schedule the operator approved still answers to the one ceiling."""
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream)
+    client.post(
+        "/api/lab/projects/update",
+        {"id": project_id, "testing": {"zero_day": {"mode": "timer", "every_days": 14}}},
+    )
+    state.limit.set(0.01, "usd")
+    (state.jobs.runs_dir / "spent").mkdir(parents=True, exist_ok=True)
+    (state.jobs.runs_dir / "spent" / "run.json").write_text(
+        json.dumps({"llm_usage": {"cost": 5.0}}), encoding="utf-8"
+    )
+    (state.jobs.jobs_dir / "spent.json").write_text(
+        json.dumps(
+            {"started_at": datetime.now(UTC).isoformat(), "request": {"lab": {"kind": "zero_day"}}}
+        ),
+        encoding="utf-8",
+    )
+
+    state.watcher.tick()
+
+    assert state.campaigns.all() == [], "the limit is reached, so nothing starts"
+    history = (state.lab.projects.require(project_id).get("watch") or {}).get("history") or []
+    assert any("limit is reached" in str(entry.get("message")) for entry in history), history
+
+
+def test_without_a_limit_the_lab_starts_nothing_by_itself(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    """The safe default for an instance that runs while nobody watches."""
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream)
+    client.post(
+        "/api/lab/projects/update",
+        {"id": project_id, "testing": {"zero_day": {"mode": "timer", "every_days": 14}}},
+    )
+    state.limit.set(None)
+
+    state.watcher.tick()
+
+    assert state.campaigns.all() == []
+    history = (state.lab.projects.require(project_id).get("watch") or {}).get("history") or []
+    assert any("No monthly limit" in str(entry.get("message")) for entry in history), history
 
 
 def test_an_unset_policy_keeps_doing_what_it_did(

@@ -12,7 +12,7 @@ from strix.interface.web import research_sources as sources
 from strix.interface.web.lab_projects import git
 from strix.interface.web.research import Store, slug
 from strix.interface.web.research_cve import CveKnowledge
-from strix.interface.web.research_harvest import Harvester
+from strix.interface.web.research_harvest import Harvester, reopens_the_fix
 from strix.interface.web.research_pocs import Pocs, classify
 from strix.interface.web.research_scout import (
     Scout,
@@ -831,3 +831,93 @@ def test_a_suggested_cadence_becomes_a_policy() -> None:
     }, "silent-fix hunting is only promised where the project has had CVEs"
     assert policy_for(ticking) == {"testing": {"zero_day": {"mode": "timer", "every_days": 14.0}}}
     assert policy_for(once) == {}, "a single pass is not a schedule"
+
+
+def test_a_bypass_of_the_fix_gets_a_name_of_its_own(tmp_path: Path) -> None:
+    """The most valuable thing a 1-day run can produce is not that CVE."""
+    store = Store(tmp_path)
+    jobs = _Jobs(tmp_path / "strix_runs")
+    harvester = Harvester(store, jobs, lab=None)  # type: ignore[arg-type]
+    _run(
+        jobs.runs_dir,
+        "1day-zitadel-1",
+        [
+            {
+                "title": "Enrolment on an identify-only session",
+                "severity": "high",
+                "description": "Reproduced; it works only on VULNERABLE.",
+            },
+            {
+                "title": "Authenticator bypass survives the fix",
+                "severity": "critical",
+                "description": "The same call still works on PATCHED.",
+                "works_on_patched": True,
+            },
+        ],
+    )
+    jobs.jobs["1day-zitadel-1"] = {
+        "request": {
+            "lab": {
+                "project_name": "zitadel",
+                "repo_url": "https://github.com/zitadel/zitadel",
+                "advisory_id": "CVE-2026-110796",
+                "slots": {"patched": "b" * 40},
+            }
+        }
+    }
+
+    harvester.on_scan_exit("1day-zitadel-1")
+
+    pocs = Pocs(store)
+    reproduced = pocs.get("CVE-2026-110796")
+    assert reproduced is not None, "the reproduction keeps the published name"
+    assert reproduced["kind"] == "one_day"
+
+    bypass = next(e for e in pocs.all() if e["id"].startswith("HHV-"))
+    assert bypass["kind"] == "zero_day", "a working bypass is a new vulnerability"
+    assert bypass["bypass_of"] == "CVE-2026-110796"
+    assert bypass["title"].startswith("Authenticator bypass")
+
+
+def test_two_findings_from_one_run_do_not_erase_each_other(tmp_path: Path) -> None:
+    pocs = Pocs(Store(tmp_path))
+    shared = {"kind": "one_day", "target": "geoserver", "advisory": "CVE-2026-129245"}
+
+    pocs.record(
+        identifier="CVE-2026-129245",
+        path="projects/geoserver/findings/2026-12-01-remember-me",
+        title="Remember-me cookie signed with a reused key",
+        severity="high",
+        classes=["auth"],
+        **shared,  # type: ignore[arg-type]
+    )
+    pocs.record(
+        identifier="CVE-2026-129245",
+        path="projects/geoserver/findings/2026-12-01-second-way-in",
+        title="The same key signs the password reset token",
+        severity="critical",
+        classes=["auth", "rce"],
+        **shared,  # type: ignore[arg-type]
+    )
+
+    entry = pocs.get("CVE-2026-129245")
+    assert entry is not None
+    assert entry["severity"] == "critical", "the worse one leads"
+    assert len(entry["also"]) == 1, "and the first is still there"
+    assert entry["also"][0]["title"].startswith("Remember-me")
+    assert set(entry["classes"]) == {"auth", "rce"}
+
+
+@pytest.mark.parametrize(
+    ("finding", "expected"),
+    [
+        ({"works_on_patched": True}, True),
+        ({"works_on_patched": False}, False),
+        ({"description": "The exploit still works on PATCHED."}, True),
+        ({"description": "Reproduced; it works only on VULNERABLE."}, False),
+        ({"title": "SSRF in the reflector"}, False),
+        ({"impact": "A fix bypass: the check can be skipped entirely."}, True),
+    ],
+)
+def test_reopening_is_read_from_the_finding(finding: dict[str, Any], expected: bool) -> None:
+    assert reopens_the_fix(finding) is expected

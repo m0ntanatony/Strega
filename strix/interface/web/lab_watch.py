@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import run_record_path
 from strix.interface.web.lab_projects import LabError, disk_free, min_free_bytes, now_iso
+from strix.interface.web.spend import Ledger, Limit
 
 
 if TYPE_CHECKING:
@@ -93,11 +94,17 @@ def timer_due(project: dict[str, Any], kind: str, now: datetime) -> bool:
 
 
 class Watcher:
-    def __init__(self, lab: Lab, campaigns: Campaigns | None = None) -> None:
+    def __init__(
+        self, lab: Lab, campaigns: Campaigns | None = None, limit: Limit | None = None
+    ) -> None:
         self.lab = lab
         # A scheduled 0-day pass is a campaign, not a single scan: mapping the
         # attack surface and then working through it is what the clock is for.
         self.campaigns = campaigns
+        # Nothing the clock starts may run past the month's limit. Without one
+        # the watcher stays idle: see ``spend.Limit.check``.
+        self.limit = limit
+        self.ledger = Ledger(lab.jobs)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -147,6 +154,9 @@ class Watcher:
         never marked would retry it every five minutes for a week.
         """
         self._mark_timer(project_id, "zero_day")
+        blocked = self._limit_blocked()
+        if blocked:
+            return self._log(project_id, "skipped", blocked)
         busy = [n for n in self._watch_runs(project_id) if self.lab.jobs.is_active(n)]
         if busy:
             return self._log(project_id, "skipped", f"a scan is still running ({busy[0]})")
@@ -168,6 +178,7 @@ class Watcher:
             "launched",
             f"scheduled 0-day campaign (every {every:g} day(s))",
             campaign=campaign["id"],
+            runs=[r["name"] for r in campaign.get("runs") or []],
         )
 
     def _mark_timer(self, project_id: str, kind: str) -> None:
@@ -207,16 +218,9 @@ class Watcher:
             self.lab.projects.update(
                 project_id, lambda p: p.setdefault("watch", {}).update(last_checked=now_iso())
             )
-            busy = [n for n in self._watch_runs(project_id) if self.lab.jobs.is_active(n)]
-            if busy:
-                return self._log(
-                    project_id, "skipped", f"a watch scan is still running ({busy[0]})"
-                )
-            if disk_free(self.lab.data_dir) < min_free_bytes():
-                return self._log(project_id, "skipped", "not enough free disk")
-            spent = self.spent_today(project_id)
-            if spent >= float(watch.get("daily_budget") or 0):
-                return self._log(project_id, "skipped", f"daily budget used (${spent:.2f})")
+            stop = self._cannot_start(project_id, float(watch.get("daily_budget") or 0))
+            if stop:
+                return self._log(project_id, "skipped", stop)
 
             self.lab.projects.fetch(project_id)
             head = self.lab.projects.resolve(project_id, branch)
@@ -230,7 +234,7 @@ class Watcher:
             runs: list[str] = []
             notes: list[str] = []
             # Budget for this check: what is left today, spent one scan at a time.
-            remaining = float(watch.get("daily_budget") or 0) - spent
+            remaining = float(watch.get("daily_budget") or 0) - self.spent_today(project_id)
             plan: list[tuple[str, Any]] = []
             # Each kind answers to its own policy: a project can watch commits
             # for silent fixes without paying for a diff review of every
@@ -282,12 +286,53 @@ class Watcher:
         self.lab.projects.record_watch(project_id, entry)
         return entry
 
+    def _cannot_start(self, project_id: str, daily_budget: float) -> str:
+        """Why this project's watch may not start a scan now, or empty."""
+        blocked = self._limit_blocked()
+        if blocked:
+            return blocked
+        busy = [n for n in self._watch_runs(project_id) if self.lab.jobs.is_active(n)]
+        if busy:
+            return f"a watch scan is still running ({busy[0]})"
+        if disk_free(self.lab.data_dir) < min_free_bytes():
+            return "not enough free disk"
+        spent = self.spent_today(project_id)
+        if spent >= daily_budget:
+            return f"daily budget used (${spent:.2f})"
+        return ""
+
+    def _limit_blocked(self) -> str:
+        """Why nothing may start right now, or empty when it may."""
+        if self.limit is None:  # pragma: no cover - wired at startup
+            return ""
+        return self.limit.check(self.ledger)
+
     def _watch_runs(self, project_id: str) -> list[str]:
+        """Every run this project's watch has started, campaigns included.
+
+        A campaign logs its id when it starts and grows run by run after
+        that, so the names are read back from the campaign record: without
+        this the busy check would wave a running campaign through and start
+        a second one on top of it.
+        """
         runs: list[str] = []
         project = self.lab.projects.get(project_id) or {}
         for entry in (project.get("watch") or {}).get("history") or []:
             runs.extend(entry.get("runs") or [])
+            runs.extend(self._campaign_runs(str(entry.get("campaign") or "")))
         return runs
+
+    def _campaign_runs(self, campaign_id: str) -> list[str]:
+        if not campaign_id or self.campaigns is None:
+            return []
+        try:
+            campaign = self.campaigns.get(campaign_id)
+        except (LabError, OSError, ValueError):  # a campaign record that went away
+            logger.info("lab watch: campaign %s could not be read", campaign_id, exc_info=True)
+            return []
+        if not isinstance(campaign, dict):
+            return []
+        return [str(run.get("name") or "") for run in campaign.get("runs") or [] if run.get("name")]
 
     def spent_today(self, project_id: str) -> float:
         """What this project's watch scans cost since midnight UTC."""
@@ -297,7 +342,9 @@ class Watcher:
         for entry in (project.get("watch") or {}).get("history") or []:
             if not str(entry.get("at", "")).startswith(today):
                 continue
-            for run in entry.get("runs") or []:
+            names = list(entry.get("runs") or [])
+            names.extend(self._campaign_runs(str(entry.get("campaign") or "")))
+            for run in dict.fromkeys(names):
                 total += _run_cost(self.lab.jobs.runs_dir / run)
         return total
 

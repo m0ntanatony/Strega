@@ -35,6 +35,51 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Said of a finding that survives the published fix. The 1-day instructions
+#: (``lab.py``) require every finding to answer this, and the report tool
+#: carries the answer as a field; the wording is the fallback for runs that
+#: predate the field.
+_REOPEN_FIELDS = ("works_on_patched", "survives_fix", "bypasses_fix")
+_REOPEN_PHRASES = (
+    "works on patched",
+    "works against patched",
+    "still works on patched",
+    "survives the fix",
+    "bypasses the fix",
+    "fix bypass",
+    "patch bypass",
+)
+_ONLY_VULNERABLE = (
+    "only on vulnerable",
+    "does not work on patched",
+    "fails on patched",
+    "fixed in patched",
+)
+
+
+def reopens_the_fix(finding: dict[str, Any]) -> bool:
+    """Whether this finding still works once the published fix is in.
+
+    A 1-day run deploys the vulnerable and the patched version side by side.
+    Something that works on both is not the CVE being reproduced: it is a new
+    vulnerability -- a bypass or a variant -- and filing it under the CVE
+    would hide the most valuable thing the lab can produce.
+    """
+    for field in _REOPEN_FIELDS:
+        value = finding.get(field)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower() not in {"false", "no", "0", "unknown"}
+    text = " ".join(
+        str(finding.get(key) or "")
+        for key in ("title", "description", "impact", "technical_analysis", "notes")
+    ).lower()
+    if any(phrase in text for phrase in _ONLY_VULNERABLE):
+        return False
+    return any(phrase in text for phrase in _REOPEN_PHRASES)
+
+
 #: Verdicts a verification run can reach, in the words it is asked to use.
 REPRODUCED = "reproduced"
 NOT_REPRODUCED = "not reproduced"
@@ -101,19 +146,32 @@ class Harvester:
         advisory = str(context["advisory"] or "").strip().upper()
         pocs = Pocs(self.store)
         folders = []
+        known = bool(CVE_ID.match(advisory))
         for finding in findings:
             # A bug with a CVE already has a name everybody uses. One without
             # needs ours, allocated now and carried by everything that cites it.
-            identifier = advisory if CVE_ID.match(advisory) else pocs.allocate()
+            # A bug that still works once the fix is in is not that CVE: it is
+            # a new vulnerability, and it gets a name of its own.
+            reopens = known and reopens_the_fix(finding)
+            ours = reopens or not known
+            identifier = pocs.allocate() if ours else advisory
             folder = self.store.save_finding(
                 project=project,
                 finding=finding,
                 run=name,
                 context=context,
-                identifier="" if CVE_ID.match(advisory) else identifier,
+                identifier=identifier if ours else "",
             )
             folders.append(folder)
-            self._register(pocs, identifier, folder, finding, context, run=name)
+            self._register(
+                pocs,
+                identifier,
+                folder,
+                finding,
+                context,
+                run=name,
+                bypass_of=advisory if reopens else "",
+            )
         logger.info("research: filed %d finding(s) from %s", len(folders), name)
         self._remember_folders(name, folders)
         self._file_our_poc(advisory, findings, run=name)
@@ -127,13 +185,15 @@ class Harvester:
         context: dict[str, Any],
         *,
         run: str,
+        bypass_of: str = "",
     ) -> None:
         """Put the exploit in the register, so it can be found by class later."""
         advisory = str(context.get("advisory") or "").strip().upper()
+        known = bool(CVE_ID.match(advisory)) and not bypass_of
         try:
             pocs.record(
                 identifier=identifier,
-                kind="one_day" if CVE_ID.match(advisory) else "zero_day",
+                kind="one_day" if known else "zero_day",
                 path=folder,
                 title=str(finding.get("title") or ""),
                 target=str(context.get("project_name") or ""),
@@ -147,6 +207,7 @@ class Harvester:
                 ),
                 run=run,
                 advisory=advisory,
+                bypass_of=bypass_of,
             )
         except (LabError, OSError):
             logger.info("research: could not register %s", identifier, exc_info=True)
