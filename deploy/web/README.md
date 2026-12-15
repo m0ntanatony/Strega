@@ -426,9 +426,19 @@ CVE. The dashboard's globe works the same way.
 
 ## Research lab
 
-- **Projects:** Lab → **Add a project** takes a git URL. The lab clones it and
-  runs the versions you pick on a private Docker network that only the scan's
-  sandbox joins.
+- **Projects:** Lab → **Deploys** → **Add a project** takes a git URL. The lab
+  clones it and runs the versions you pick on a private Docker network that
+  only the scan's sandbox joins.
+- **Vendor builds** (**Add a project** → **Vendor build**) are for software you
+  can install but not read: Confluence, Jira, Nexus, an enterprise edition.
+  Give the image (`atlassian/confluence`); a version is its tag (`8.5.4`),
+  typed in Setup where a branch would go. Two versions still run side by side
+  for a 1-day pair, but there is no source and no diff, so the hunt is
+  black-box and the agents are told so. Windows-only software (IIS, Exchange)
+  is not covered: that needs a lab host with KVM.
+- **The page is tabbed:** Deploys (projects and hosts), Worth hunting (what to
+  go after next), Exploits (the PoC register), Files (the research repository).
+  A finding on the Overview opens its own folder under Files.
 - **How the app runs** (project → Setup): the project's compose file, a
   published Docker image, **Set up with AI**, or source only.
 - **Set up with AI** is for projects with no compose file or image that works.
