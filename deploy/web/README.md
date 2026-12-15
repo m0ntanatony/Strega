@@ -436,7 +436,22 @@ CVE. The dashboard's globe works the same way.
   `.tar.gz`, `.zip`, `.war` or `.jar` under **Versions you have uploaded** and
   the lab unpacks it into the slot, where the compose file inside it — or
   **Set up with AI**, which reads what is in the archive — runs it. Software
-  with no published image at all needs no image: name it and upload. Two versions still run side by side
+  with no published image at all needs no image: name it and upload.
+- **How it is installed** (vendor builds): vendor software installs by
+  instructions, not by a command. Write your own notes ("download X, licence
+  goes in conf/licence.xml, run bin/setup.sh --silent, it listens on 8080"),
+  point the lab at the vendor's documentation URL or upload the manual
+  (`.md`, `.txt`, `.html`, `.pdf`, …), and **Set up with AI** works from all
+  of it. The same box downloads the vendor's distribution straight onto the
+  server, so a large build never goes through your browser. Documentation is
+  read as material, never as instructions to the model, and a deployment that
+  asks for privileges, host networking, the Docker socket or outside mounts
+  is refused however the manual words it. URLs that resolve to a private or
+  link-local address are refused outright.
+- **Licence and key material** is written into every slot at deploy and
+  nowhere else: not into the compose document, not into the deploy log, and
+  never served back to the browser. The setup agent is told the path and told
+  not to read it. Two versions still run side by side
   for a 1-day pair, but there is no source and no diff, so the hunt is
   black-box and the agents are told so. Windows-only software (IIS, Exchange)
   is not covered: that needs a lab host with KVM.

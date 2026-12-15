@@ -1639,6 +1639,9 @@ export interface LabProject {
   kind?: "source" | "product";
   dists?: Record<string, LabDist>;
   tags?: Record<string, string>;
+  install_notes?: string;
+  docs?: LabDoc[];
+  key_files?: LabKeyFile[];
   state: "cloning" | "ready" | "error";
   error: string | null;
   default_branch: string | null;
@@ -1847,6 +1850,49 @@ export async function createLabProject(repoUrl: string, name?: string): Promise<
   return toResult(await postJson("/api/lab/projects/create", { repo_url: repoUrl, name }), "create_failed");
 }
 
+/** A vendor document the lab has read: a manual page, a PDF, a release note. */
+export interface LabDoc {
+  id: string;
+  title: string;
+  origin: string;
+  chars: number;
+}
+
+export interface LabKeyFile {
+  path: string;
+  added: string;
+}
+
+export async function saveLabNotes(id: string, notes: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/install/notes", { id, notes }), "save_failed");
+}
+
+export async function addLabDocUrl(id: string, url: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/install/doc-url", { id, url }), "fetch_failed");
+}
+
+export async function deleteLabDoc(id: string, doc: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/install/doc-delete", { id, doc }), "delete_failed");
+}
+
+export async function saveLabKeyFile(id: string, path: string, content: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/install/key", { id, path, content }), "save_failed");
+}
+
+export async function deleteLabKeyFile(id: string, path: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/install/key-delete", { id, path }), "delete_failed");
+}
+
+/** Have the server download the distribution the vendor publishes. */
+export async function fetchLabDistFromUrl(id: string, url: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/install/fetch-dist", { id, url }), "fetch_failed");
+}
+
+/** Send a document (manual, release note, PDF) for the setup agent to read. */
+export async function uploadLabDoc(id: string, file: File): Promise<ActionResult> {
+  return uploadBinary("/api/lab/doc/upload", id, file);
+}
+
 /** One version of a vendor build that arrived as a file rather than a tag. */
 export interface LabDist {
   id: string;
@@ -1862,12 +1908,21 @@ export async function uploadLabDist(
   file: File,
   onProgress?: (fraction: number) => void
 ): Promise<ActionResult> {
+  return uploadBinary("/api/lab/dist/upload", id, file, onProgress);
+}
+
+function uploadBinary(
+  route: string,
+  id: string,
+  file: File,
+  onProgress?: (fraction: number) => void
+): Promise<ActionResult> {
   const query = `?id=${encodeURIComponent(id)}&name=${encodeURIComponent(file.name)}`;
   // XHR rather than fetch: a vendor distribution is big enough that an
   // upload with no progress to show is an upload that looks frozen.
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/lab/dist/upload" + query);
+    xhr.open("POST", route + query);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress?.(e.loaded / e.total);

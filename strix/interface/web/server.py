@@ -55,6 +55,7 @@ from strix.interface.web import (
     feeds,
     goals,
     issues,
+    lab_docs,
     lab_routes,
     sandbox,
     settings_store,
@@ -941,17 +942,19 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
         # -- POST ------------------------------------------------------------------
 
         def _post_api(self, path: str) -> None:  # noqa: PLR0911, PLR0912, PLR0915
-            if not self._same_origin(binary=path == "/api/lab/dist/upload"):
+            if not self._same_origin(
+                binary=path in {"/api/lab/dist/upload", "/api/lab/doc/upload"}
+            ):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross_origin"})
                 return
             # A vendor distribution is a file, often a large one. It is read
             # off the socket rather than parsed as JSON: a gigabyte of base64
             # in memory would be a poor way to receive a tarball.
-            if path == "/api/lab/dist/upload":
+            if path in {"/api/lab/dist/upload", "/api/lab/doc/upload"}:
                 if not self._authenticated():
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                     return
-                self._dist_upload()
+                self._binary_upload(document=path.endswith("/doc/upload"))
                 return
             body = self._read_body(
                 _MAX_UPLOAD_BYTES if path == "/api/issues/screenshot-upload" else _MAX_BODY_BYTES
@@ -1083,26 +1086,31 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
 
-        def _dist_upload(self) -> None:
-            """Receive an archive and hand it to the lab as a version."""
+        def _binary_upload(self, *, document: bool) -> None:
+            """Receive a distribution or an install document, straight to disk."""
             query = parse_qs(urlsplit(self.path).query)
             project_id = (query.get("id") or [""])[0]
             name = (query.get("name") or [""])[0]
             length = int(self.headers.get("Content-Length") or 0)
+            limit = lab_docs.MAX_DOC_BYTES if document else _MAX_DIST_BYTES
             if not project_id or not name:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id and name are required"})
                 return
-            if length <= 0 or length > _MAX_DIST_BYTES:
+            if length <= 0 or length > limit:
+                readable = (
+                    f"{limit // 2**20} MB" if document else f"{limit // 2**30} GB"
+                )
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
-                    {
-                        "error": "The file must be between 1 byte and "
-                        f"{_MAX_DIST_BYTES // 2**30} GB."
-                    },
+                    {"error": f"The file must be between 1 byte and {readable}."},
                 )
                 return
             try:
-                folder = state.lab.projects.dists_dir(project_id)
+                folder = (
+                    state.lab.projects.docs.dir(project_id)
+                    if document
+                    else state.lab.projects.dists_dir(project_id)
+                )
                 incoming = folder / f".incoming-{secrets.token_hex(8)}"
                 remaining = length
                 with incoming.open("wb") as handle:
@@ -1116,8 +1124,18 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     incoming.unlink(missing_ok=True)
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "the upload was cut short"})
                     return
+                if document:
+                    try:
+                        text = lab_docs.read_document(incoming, name)
+                    finally:
+                        incoming.unlink(missing_ok=True)
+                    record = state.lab.projects.add_doc(
+                        project_id, title=name, text=text, origin=f"uploaded: {name}"
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "doc": record})
+                    return
                 record = state.lab.projects.adopt_dist(project_id, name, incoming)
-            except (LabError, OSError) as exc:
+            except (LabError, lab_docs.DocError, OSError) as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "dist": record})

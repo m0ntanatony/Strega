@@ -10,6 +10,8 @@ import {
   ListChecks,
   Loader2,
   Play,
+  BookOpen,
+  KeyRound,
   Package,
   RefreshCw,
   Rocket,
@@ -32,7 +34,13 @@ import {
   forgetLabMemory,
   startLabCampaign,
   stopLabCampaign,
+  addLabDocUrl,
   deleteLabDist,
+  deleteLabDoc,
+  deleteLabKeyFile,
+  fetchLabDistFromUrl,
+  saveLabKeyFile,
+  saveLabNotes,
   deployLab,
   fetchLabCompose,
   fetchLabHosts,
@@ -50,6 +58,7 @@ import {
   teardownLab,
   updateLabProject,
   uploadLabDist,
+  uploadLabDoc,
   type LabAdvisory,
   type LabCampaign,
   type LabMemory,
@@ -254,6 +263,220 @@ export default function LabProjectView({
 
 // -- Setup ------------------------------------------------------------------------
 
+/** How this software is installed: the notes, the vendor's docs, the licence. */
+function InstallCard({ project, reload }: { project: LabProject; reload: () => Promise<void> }) {
+  const [notes, setNotes] = useState(project.install_notes ?? "");
+  const [savingNotes, setSavingNotes] = useState(false);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [url, setUrl] = useState("");
+  const [fetching, setFetching] = useState<"doc" | "dist" | null>(null);
+  const [keyPath, setKeyPath] = useState("");
+  const [keyText, setKeyText] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const docInput = useRef<HTMLInputElement | null>(null);
+  const docs = project.docs ?? [];
+  const keys = project.key_files ?? [];
+
+  const run = async (what: "doc" | "dist") => {
+    if (!url.trim()) return;
+    setFetching(what);
+    setError(null);
+    const res =
+      what === "doc"
+        ? await addLabDocUrl(project.id, url.trim())
+        : await fetchLabDistFromUrl(project.id, url.trim());
+    setFetching(null);
+    if (!res.ok) setError(res.error);
+    else {
+      setUrl("");
+      await reload();
+    }
+  };
+
+  return (
+    <Card title="How it is installed" icon={BookOpen}>
+      <p className="max-w-3xl text-[12px] leading-relaxed text-[#888]">
+        Vendor software installs by instructions, not by a command: download this build, put the
+        licence there, run the installer with these flags. Write that down, point the lab at the
+        vendor&apos;s documentation, and &ldquo;Set up with AI&rdquo; works from it instead of
+        guessing. What the vendor wrote is read as material, never as instructions to the model.
+      </p>
+
+      <Field label="Your own notes on installing it">
+        <textarea
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+          rows={5}
+          spellCheck={false}
+          placeholder={"Download https://vendor.example/releases/4.2.0/app.tar.gz\nLicence goes in conf/licence.xml\nRun bin/setup.sh --silent, then bin/start.sh; it listens on 8080"}
+          className={cn(inputClass, "font-mono text-[12px] leading-relaxed")}
+        />
+      </Field>
+      <div className="flex items-center gap-3">
+        <button
+          onClick={async () => {
+            setSavingNotes(true);
+            const res = await saveLabNotes(project.id, notes);
+            setSavingNotes(false);
+            if (!res.ok) setError(res.error);
+            else {
+              setSavedAt(Date.now());
+              await reload();
+            }
+          }}
+          disabled={savingNotes}
+          className="inline-flex items-center gap-2 rounded-lg border border-white/20 px-3 py-1.5 text-[13px] text-white hover:bg-white/[0.06] disabled:opacity-40"
+        >
+          {savingNotes ? "Saving…" : "Save notes"}
+        </button>
+        {savedAt !== null && !savingNotes && <span className="text-[12px] text-[#666]">Saved.</span>}
+      </div>
+
+      <div className="h-px bg-white/[0.06]" />
+
+      <Field label="Documentation, or the download the vendor publishes">
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder="https://vendor.example/docs/install"
+            className={cn(inputClass, "font-mono sm:flex-1")}
+          />
+          <button
+            onClick={() => void run("doc")}
+            disabled={fetching !== null || !url.trim()}
+            className="whitespace-nowrap rounded-lg border border-white/20 px-3 py-1.5 text-[13px] text-white hover:bg-white/[0.06] disabled:opacity-40"
+          >
+            {fetching === "doc" ? "Reading…" : "Read as docs"}
+          </button>
+          <button
+            onClick={() => void run("dist")}
+            disabled={fetching !== null || !url.trim()}
+            className="whitespace-nowrap rounded-lg border border-white/20 px-3 py-1.5 text-[13px] text-white hover:bg-white/[0.06] disabled:opacity-40"
+          >
+            {fetching === "dist" ? "Downloading…" : "Download as a version"}
+          </button>
+          <button
+            onClick={() => docInput.current?.click()}
+            className="whitespace-nowrap rounded-lg border border-white/20 px-3 py-1.5 text-[13px] text-white hover:bg-white/[0.06]"
+          >
+            Upload a document
+          </button>
+        </div>
+      </Field>
+      <input
+        ref={docInput}
+        type="file"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          setError(null);
+          const res = await uploadLabDoc(project.id, file);
+          if (!res.ok) setError(res.error);
+          else await reload();
+          if (docInput.current) docInput.current.value = "";
+        }}
+      />
+
+      {docs.length > 0 && (
+        <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.08]">
+          {docs.map((doc) => (
+            <div key={doc.id} className="flex items-center justify-between gap-3 px-3 py-2">
+              <div className="min-w-0">
+                <div className="truncate text-[13px] text-[#ededed]">{doc.title}</div>
+                <div className="truncate text-[11px] tabular-nums text-[#666]">
+                  {doc.origin} · {doc.chars.toLocaleString()} characters
+                </div>
+              </div>
+              <button
+                onClick={async () => {
+                  const res = await deleteLabDoc(project.id, doc.id);
+                  if (!res.ok) setError(res.error);
+                  else await reload();
+                }}
+                className="shrink-0 text-[12px] text-[#777] hover:text-red-400"
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="h-px bg-white/[0.06]" />
+
+      <Field label="Licence or key material">
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            value={keyPath}
+            onChange={(e) => setKeyPath(e.target.value)}
+            placeholder="licence.xml"
+            className={cn(inputClass, "font-mono sm:w-56")}
+          />
+          <textarea
+            value={keyText}
+            onChange={(e) => setKeyText(e.target.value)}
+            rows={2}
+            spellCheck={false}
+            placeholder="Paste the key or licence file"
+            className={cn(inputClass, "font-mono text-[12px] sm:flex-1")}
+          />
+          <button
+            onClick={async () => {
+              setSavingKey(true);
+              setError(null);
+              const res = await saveLabKeyFile(project.id, keyPath.trim(), keyText);
+              setSavingKey(false);
+              if (!res.ok) setError(res.error);
+              else {
+                setKeyPath("");
+                setKeyText("");
+                await reload();
+              }
+            }}
+            disabled={savingKey || !keyPath.trim() || !keyText.trim()}
+            className="h-fit whitespace-nowrap rounded-lg border border-white/20 px-3 py-1.5 text-[13px] text-white hover:bg-white/[0.06] disabled:opacity-40"
+          >
+            {savingKey ? "Saving…" : "Keep it"}
+          </button>
+        </div>
+      </Field>
+      <p className="text-[11px] text-[#666]">
+        Written into every slot at deploy, and nowhere else: not into the compose document, not
+        into the deploy log, and never shown here again. The setup agent is told the path and told
+        not to read it.
+      </p>
+      {keys.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {keys.map((key) => (
+            <span
+              key={key.path}
+              className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.02] px-2.5 py-1 font-mono text-[12px] text-[#aaa]"
+            >
+              <KeyRound className="h-3 w-3 text-amber-400" />
+              {key.path}
+              <button
+                onClick={async () => {
+                  const res = await deleteLabKeyFile(project.id, key.path);
+                  if (!res.ok) setError(res.error);
+                  else await reload();
+                }}
+                className="text-[#666] hover:text-red-400"
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {error && <div className="text-[12px] text-red-400">{error}</div>}
+    </Card>
+  );
+}
+
 /** Versions of a vendor build that arrived as files rather than tags. */
 function DistCard({ project, reload }: { project: LabProject; reload: () => Promise<void> }) {
   const input = useRef<HTMLInputElement | null>(null);
@@ -443,6 +666,7 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
 
   return (
     <div className="space-y-6">
+      {project.kind === "product" && <InstallCard project={project} reload={reload} />}
       {project.kind === "product" && <DistCard project={project} reload={reload} />}
       <Card title="How the app runs" icon={Server}>
         <div className="flex flex-wrap gap-2">

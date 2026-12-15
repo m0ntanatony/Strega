@@ -6,10 +6,12 @@ paths here. Each handler returns ``(status, payload)``.
 
 from __future__ import annotations
 
+import secrets
 import threading
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
+from strix.interface.web import lab_docs
 from strix.interface.web.jobs import LaunchError
 from strix.interface.web.lab_deploy import DeployRefusedError
 from strix.interface.web.lab_projects import (
@@ -20,6 +22,10 @@ from strix.interface.web.lab_projects import (
     min_free_bytes,
     valid_slot,
 )
+
+
+#: Matches the upload route's limit: the same file either way.
+MAX_DIST_BYTES = 8 * 1024 * 1024 * 1024
 
 
 if TYPE_CHECKING:
@@ -50,6 +56,7 @@ def _project_summary(lab: Lab, project: dict[str, Any]) -> dict[str, Any]:
             slot: {k: d.get(k) for k in ("state", "sha", "url", "error")}
             for slot, d in (project.get("deployments") or {}).items()
         },
+        **lab_docs.summary(project),
         "dists": sorted(
             (project.get("dists") or {}).values(),
             key=lambda d: str(d.get("added") or ""),
@@ -65,6 +72,55 @@ def _project_summary(lab: Lab, project: dict[str, Any]) -> dict[str, Any]:
         "active_runs": sum(1 for r in runs if r["active"]),
         "created": project.get("created"),
     }
+
+
+def _install(
+    lab: Lab, path: str, project_id: str, body: dict[str, Any]
+) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Notes, vendor documents and key material: how this software installs."""
+    try:
+        if path == "/api/lab/install/notes":
+            lab.projects.set_notes(project_id, str(body.get("notes") or ""))
+            return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/install/doc-url":
+            url = str(body.get("url") or "")
+            title, text = lab_docs.fetch_doc(url)
+            record = lab.projects.add_doc(
+                project_id, title=str(body.get("title") or title), text=text, origin=url
+            )
+            return HTTPStatus.OK, {"ok": True, "doc": record}
+        if path == "/api/lab/install/doc-delete":
+            lab.projects.remove_doc(project_id, str(body.get("doc") or ""))
+            return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/install/key":
+            record = lab.projects.add_key_file(
+                project_id, str(body.get("path") or ""), str(body.get("content") or "")
+            )
+            return HTTPStatus.OK, {"ok": True, "key": record}
+        if path == "/api/lab/install/key-delete":
+            lab.projects.remove_key_file(project_id, str(body.get("path") or ""))
+            return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/install/fetch-dist":
+            return _fetch_dist(lab, project_id, body)
+    except lab_docs.DocError as exc:
+        return HTTPStatus.CONFLICT, {"error": str(exc)}
+    return HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"}
+
+
+def _fetch_dist(
+    lab: Lab, project_id: str, body: dict[str, Any]
+) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Download the distribution the vendor publishes, onto the server."""
+    url = str(body.get("url") or "")
+    folder = lab.projects.dists_dir(project_id)
+    incoming = folder / f".incoming-{secrets.token_hex(8)}"
+    try:
+        name = lab_docs.download(url, incoming, max_bytes=MAX_DIST_BYTES)
+    except (lab_docs.DocError, OSError, ValueError) as exc:
+        incoming.unlink(missing_ok=True)
+        return HTTPStatus.CONFLICT, {"error": f"Could not download it: {exc}"}
+    record = lab.projects.adopt_dist(project_id, str(body.get("name") or name), incoming)
+    return HTTPStatus.OK, {"ok": True, "dist": record}
 
 
 def _project_runs(lab: Lab, project_id: str) -> list[dict[str, Any]]:
@@ -290,6 +346,8 @@ def handle_post(
         if path == "/api/lab/dist/delete":
             lab.projects.remove_dist(project_id, str(body.get("dist") or ""))
             return HTTPStatus.OK, {"ok": True}
+        if path.startswith("/api/lab/install/"):
+            return _install(lab, path, project_id, body)
         if path == "/api/lab/launch":
             kind = str(body.get("kind") or "")
             if kind == "one_day":

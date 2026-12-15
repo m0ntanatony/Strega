@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 
 from strix.interface.web.lab_dists import DistError, archive_kind, digest, safe_name, unpack
+from strix.interface.web.lab_docs import MAX_NOTES_CHARS, Docs
 
 
 logger = logging.getLogger(__name__)
@@ -271,6 +272,7 @@ class Projects:
         self.records_dir = data_dir / ".web" / "lab" / "projects"
         self.repos_dir = data_dir / "lab" / "repos"
         self.trees_dir = data_dir / "lab" / "trees"
+        self.docs = Docs(data_dir)
         for directory in (self.records_dir, self.repos_dir, self.trees_dir):
             directory.mkdir(parents=True, exist_ok=True)
         if allow_local_repos is None:
@@ -434,6 +436,11 @@ class Projects:
             "tags": {},
             # Uploaded distributions, keyed by the id standing in for a commit.
             "dists": {},
+            # How this software is actually installed: the operator's notes,
+            # the vendor's documents, and where its licence lives.
+            "install_notes": "",
+            "docs": [],
+            "key_files": [],
             "deploy": {
                 # With no image there is nothing to run yet: the versions will
                 # arrive as archives, and what runs them is worked out then.
@@ -877,6 +884,91 @@ class Projects:
             shutil.rmtree(tree, ignore_errors=True)
         self.update(project_id, lambda p: (p.get("dists") or {}).pop(dist_id, None) and None)
 
+    # -- installation material -------------------------------------------------
+
+    def set_notes(self, project_id: str, notes: str) -> None:
+        """The operator's own account of how this software is installed."""
+        text = str(notes or "")[:MAX_NOTES_CHARS]
+        self.update(project_id, lambda p: p.update(install_notes=text))
+
+    def add_doc(self, project_id: str, *, title: str, text: str, origin: str) -> dict[str, Any]:
+        """Keep a vendor document against this project."""
+        project = self.require(project_id)
+        if project.get("kind") != PRODUCT:
+            raise LabError("Documents belong to a vendor build; a repository has its own docs.")
+        record = self.docs.write(project_id, title, text, origin)
+        self.update(project_id, lambda p: p.setdefault("docs", []).append(record))
+        return record
+
+    def remove_doc(self, project_id: str, doc_id: str) -> None:
+        self.require(project_id)
+        self.docs.forget(project_id, doc_id)
+        self.update(
+            project_id,
+            lambda p: p.update(
+                docs=[d for d in (p.get("docs") or []) if str(d.get("id")) != doc_id]
+            ),
+        )
+
+    def add_key_file(self, project_id: str, name: str, content: str) -> dict[str, Any]:
+        """Licence or key material, written into every slot but never shown.
+
+        The setup agent is told the path and told not to read it. Keeping it
+        out of the compose document keeps it out of the deploy log, the
+        project record and anything the agents are handed.
+        """
+        project = self.require(project_id)
+        if project.get("kind") != PRODUCT:
+            raise LabError("Key material belongs to a vendor build.")
+        clean = safe_name(name) if name else ""
+        if not clean:
+            raise LabError("Name the file, such as licence.xml.")
+        if not str(content or "").strip():
+            raise LabError("Paste the licence or key.")
+        path = self.keys_dir(project_id) / clean
+        path.write_text(str(content), encoding="utf-8")
+        path.chmod(0o600)
+        record = {"path": clean, "added": now_iso(), "bytes": path.stat().st_size}
+        self.update(
+            project_id,
+            lambda p: p.update(
+                key_files=[k for k in (p.get("key_files") or []) if k.get("path") != clean]
+                + [record]
+            ),
+        )
+        return record
+
+    def remove_key_file(self, project_id: str, name: str) -> None:
+        self.require(project_id)
+        clean = Path(str(name)).name
+        (self.keys_dir(project_id) / clean).unlink(missing_ok=True)
+        self.update(
+            project_id,
+            lambda p: p.update(
+                key_files=[k for k in (p.get("key_files") or []) if k.get("path") != clean]
+            ),
+        )
+
+    def keys_dir(self, project_id: str) -> Path:
+        path = self.data_dir / ".web" / "lab" / "keys" / project_id
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0o700)
+        return path
+
+    def place_key_files(self, project: dict[str, Any], tree: Path) -> list[str]:
+        """Copy the licence into a slot's tree, where the app can read it."""
+        placed = []
+        for record in project.get("key_files") or []:
+            name = Path(str(record.get("path") or "")).name
+            source = self.keys_dir(project["id"]) / name
+            if not name or not source.is_file():
+                continue
+            target = tree / name
+            target.write_bytes(source.read_bytes())
+            target.chmod(0o600)
+            placed.append(name)
+        return placed
+
     def dist_file(self, project: dict[str, Any], sha: str) -> Path | None:
         record = (project.get("dists") or {}).get(sha)
         if not record:
@@ -901,6 +993,7 @@ class Projects:
                 except DistError as exc:
                     raise LabError(str(exc)) from exc
                 (path / ".unpacked").write_text(f"{archive.name}\n", encoding="utf-8")
+            self.place_key_files(project, path)
             return path
         tag = str((project.get("tags") or {}).get(sha) or "")
         if not tag:
@@ -911,6 +1004,7 @@ class Projects:
             f"{project['name']}\n{image}:{tag}\n\nNo source: this is a vendor build.\n",
             encoding="utf-8",
         )
+        self.place_key_files(project, path)
         return path
 
     def product_image(self, project: dict[str, Any], sha: str) -> str:
