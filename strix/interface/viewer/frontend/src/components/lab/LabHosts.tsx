@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { AlertTriangle, Check, Copy, Cpu, Loader2, Plus, RefreshCw, Server, ShieldCheck, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy, Cpu, Loader2, Plus, RefreshCw, Server, ShieldCheck, Trash2 } from "lucide-react";
 import { addLabHost, fetchLabHosts, labHostAction, type LabHost } from "@/data/serverSource";
 import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
@@ -17,6 +17,7 @@ export default function LabHostsPanel() {
   const [users, setUsers] = useState<Record<string, string[]>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [open, setOpen] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -34,20 +35,36 @@ export default function LabHostsPanel() {
     void load();
   }, [load]);
 
+  // Setting a host up is a page of instructions you read once and never
+  // again, so it is folded away: the page below it is the one in daily use.
+  const count = hosts?.length ?? 0;
   return (
     <Card title="Lab hosts" icon={Server}>
-      <p className="max-w-3xl text-[13px] text-[#888]">
-        Run a project&apos;s app on another Linux machine with Docker, chosen per project in Setup. Scans still run
-        here and reach the app at the same private URL, through an SSH tunnel. A host with KVM can later run Windows
-        targets.
-      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="max-w-2xl flex-1 text-[13px] text-[#888]">
+          {count
+            ? `${count} machine${count === 1 ? "" : "s"} this lab can deploy apps on, besides this one.`
+            : "Apps run on this machine. Another Linux box with Docker can take them instead."}
+        </p>
+        <SmallButton icon={open ? ChevronUp : ChevronDown} onClick={() => setOpen((v) => !v)}>
+          {open ? "Hide" : count ? "Manage" : "Set one up"}
+        </SmallButton>
+      </div>
+
+      {open && (
+        <p className="max-w-3xl text-[13px] text-[#888]">
+          Run a project&apos;s app on another Linux machine with Docker, chosen per project in Setup. Scans still run
+          here and reach the app at the same private URL, through an SSH tunnel. A host with KVM can later run Windows
+          targets.
+        </p>
+      )}
       {loadError && <p className="text-[13px] text-red-400">{loadError}</p>}
 
-      {(hosts ?? []).map((h) => (
+      {open && (hosts ?? []).map((h) => (
         <HostRow key={h.name} host={h} users={users[h.name] ?? []} reload={load} />
       ))}
 
-      {adding || (hosts && hosts.length === 0) ? (
+      {!open ? null : adding || (hosts && hosts.length === 0) ? (
         <AddHost keys={keys} onDone={() => { setAdding(false); void load(); }} onCancel={hosts?.length ? () => setAdding(false) : undefined} />
       ) : (
         <SmallButton icon={Plus} onClick={() => setAdding(true)}>
