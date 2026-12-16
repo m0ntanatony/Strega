@@ -87,19 +87,29 @@ def test_wordpress_plugins_are_known_by_their_slug() -> None:
     assert vendor_downloads.source_for("someone", "openfire", {}) is None
 
 
-def test_a_link_from_the_model_must_be_on_the_vendors_own_host() -> None:
+def test_a_link_from_the_model_must_be_on_the_vendors_own_site() -> None:
     vendor_ref = {"url": "https://example-vendor.com/security/x", "tags": ["Vendor Advisory"]}
     detail = {"references": [vendor_ref]}
     assert vendor_downloads.allowed("https://example-vendor.com/dl/p-1.2.tar.gz", detail)
     assert vendor_downloads.allowed("https://downloads.example-vendor.com/p-1.2.tar.gz", detail)
     assert not vendor_downloads.allowed("http://downloads.example-vendor.com/p.tgz", detail)
     assert not vendor_downloads.allowed("https://evil.test/p-1.2.tar.gz", detail)
-    # Fails closed: a sibling of the advisory's host is not assumed to be the
-    # vendor's, as "the parent domain" needs the public suffix list to be safe.
+    # The vendor's site by the public suffix list: a sister host of the
+    # advisory's is the vendor's, a neighbour under the same suffix is not.
     sub = {"references": [{"url": "https://sa.vendor.co.uk/x", "tags": ["Vendor Advisory"]}]}
+    assert vendor_downloads.allowed("https://dl.vendor.co.uk/p-1.2.tgz", sub)
     assert not vendor_downloads.allowed("https://evil.co.uk/p-1.2.tgz", sub)
-    assert not vendor_downloads.allowed("https://dl.vendor.co.uk/p-1.2.tgz", sub)
     assert not vendor_downloads.allowed("https://user@sa.vendor.co.uk/p.tgz", sub)
+    atlassian = {
+        "references": [{"url": "https://confluence.atlassian.com/sa", "tags": ["Release Notes"]}]
+    }
+    link = "https://product-downloads.atlassian.com/software/x/x-8.5.3.tar.gz"
+    assert vendor_downloads.allowed(link, atlassian)
+    # One tenant of a shared host is not another, even on a host we do not list.
+    app = {"references": [{"url": "https://vendor.vercel.app/sa", "tags": ["Vendor Advisory"]}]}
+    assert not vendor_downloads.allowed("https://evil.vercel.app/p-1.2.tgz", app)
+    assert vendor_downloads.site_of("a.b.azurewebsites.net") == "b.azurewebsites.net"
+    assert vendor_downloads.site_of("10.0.0.1") == ""
 
 
 def test_shared_hosts_and_forges_vouch_for_nobody() -> None:
@@ -113,8 +123,11 @@ def test_shared_hosts_and_forges_vouch_for_nobody() -> None:
         detail = {"references": [{"url": ref, "tags": ["Vendor Advisory"]}]}
         assert not vendor_downloads.allowed(link, detail), link
     # "Patch" and "Product" often point at a forge or a store: not evidence.
-    patch = {"references": [{"url": "https://vendor.test/p", "tags": ["Patch", "Product"]}]}
-    assert not vendor_downloads.allowed("https://vendor.test/p-1.2.tgz", patch)
+    patch = {"references": [{"url": "https://acme-vendor.com/p", "tags": ["Patch", "Product"]}]}
+    assert not vendor_downloads.allowed("https://acme-vendor.com/p-1.2.tgz", patch)
+    # A host with no known public suffix is nobody's site: refused.
+    odd = {"references": [{"url": "https://vendor.test/sa", "tags": ["Vendor Advisory"]}]}
+    assert not vendor_downloads.allowed("https://vendor.test/p-1.2.tgz", odd)
 
 
 def test_the_catalog_is_trusted_for_its_own_addresses_only() -> None:
@@ -189,8 +202,8 @@ def test_the_models_download_link_becomes_a_checked_pattern(
 ) -> None:
     monkeypatch.setattr(vendor_lookup.feeds, "enabled", lambda: True)
     there = {
-        "https://dl.vendor.test/p/2.4.1/p-2.4.1.tar.gz",
-        "https://dl.vendor.test/p/2.4.0/p-2.4.0.tar.gz",
+        "https://dl.acme-vendor.com/p/2.4.1/p-2.4.1.tar.gz",
+        "https://dl.acme-vendor.com/p/2.4.0/p-2.4.0.tar.gz",
     }
     look = vendor_lookup.VendorLookup(
         cvedb.CveDb(tmp_path),
@@ -199,14 +212,18 @@ def test_the_models_download_link_becomes_a_checked_pattern(
         ask=None,
     )
     detail = {
-        "references": [{"url": "https://vendor.test/advisory/1", "tags": ["Vendor Advisory"]}]
+        "references": [
+            {"url": "https://www.acme-vendor.com/advisory/1", "tags": ["Vendor Advisory"]}
+        ]
     }
     reply = {
-        "download_url": "https://dl.vendor.test/p/2.4.1/p-2.4.1.tar.gz",
+        "download_url": "https://dl.acme-vendor.com/p/2.4.1/p-2.4.1.tar.gz",
         "download_version": "2.4.1",
     }
     checked = look.checked(reply, detail)
-    assert checked["download_template"] == "https://dl.vendor.test/p/{version}/p-{version}.tar.gz"
+    assert (
+        checked["download_template"] == "https://dl.acme-vendor.com/p/{version}/p-{version}.tar.gz"
+    )
     # Not the vendor's site: dropped, however real the file.
     elsewhere = {**reply, "download_url": "https://mirror.test/p/2.4.1/p-2.4.1.tar.gz"}
     assert "download_template" not in look.checked(elsewhere, detail)

@@ -33,6 +33,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import tldextract
+
 from strix.interface.web import feeds
 
 
@@ -338,20 +340,21 @@ def template_from(url: str, version: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
-# References whose host is the vendor's own: NVD tags them so. "Patch" and
+# References whose site is the vendor's own: NVD tags them so. "Patch" and
 # "Product" are left out -- they often point at a code forge or a store.
 _VENDOR_TAGS = frozenset({"Vendor Advisory", "Release Notes"})
 
 
 def allowed(url: str, detail: dict[str, Any]) -> bool:
-    """A model's download link on the vendor's own host. HTTPS only.
+    """A model's download link on the vendor's own site. HTTPS only.
 
-    Fails closed rather than guessing at domains: the link's host must be
-    the very host of a reference NVD tags as the vendor's advisory or
-    release notes, or a name under that host. Nothing is widened to a
-    "parent" domain (that needs the public suffix list to be safe), and
-    hosts where anyone can publish -- code forges, shared hosting -- never
-    count, whatever the tag says.
+    The vendor's site is that of a reference NVD tags as the vendor's
+    advisory or release notes, so ``product-downloads.atlassian.com`` is the
+    vendor's when the advisory is on ``confluence.atlassian.com``. "Site"
+    is the registrable domain by the Public Suffix List, its private part
+    included: ``vendor.co.uk``, not ``co.uk``, and one Heroku app is not
+    another. Hosts where anyone can publish -- code forges, shared hosting
+    -- never count, whatever the tag says.
     """
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower().rstrip(".")
@@ -359,16 +362,30 @@ def allowed(url: str, detail: dict[str, Any]) -> bool:
         return False
     if _is_ip(host) or _shared(host):
         return False
+    site = site_of(host)
+    if not site:
+        return False
     for ref in detail.get("references") or []:
         if not _VENDOR_TAGS & {str(t) for t in ref.get("tags") or []}:
             continue
         ref_host = (urllib.parse.urlsplit(str(ref.get("url") or "")).hostname or "").lower()
         ref_host = ref_host.rstrip(".")
-        if not ref_host or _is_ip(ref_host) or _shared(ref_host) or ref_host.count(".") < 1:
+        if not ref_host or _is_ip(ref_host) or _shared(ref_host):
             continue
-        if host == ref_host or host.endswith("." + ref_host):
+        if site_of(ref_host) == site:
             return True
     return False
+
+
+# The Public Suffix List as the package ships it: no network, ever.
+_PSL = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_psl_private_domains=True)
+
+
+def site_of(host: str) -> str:
+    """The registrable domain: ``dl.vendor.co.uk`` -> ``vendor.co.uk``; "" if none."""
+    if not host or _is_ip(host):
+        return ""
+    return str(_PSL(host).top_domain_under_public_suffix or "").lower()
 
 
 def from_catalog(url: str) -> bool:
@@ -489,6 +506,7 @@ __all__ = [
     "is_archive",
     "listing_urls",
     "parse_versions",
+    "site_of",
     "size_of",
     "source_for",
     "template_from",
