@@ -63,6 +63,7 @@ from strix.interface.web import (
 )
 from strix.interface.web.attention import Attention
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
+from strix.interface.web.automation import Automation
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
 from strix.interface.web.lab import Lab
@@ -216,6 +217,9 @@ class WebState:
         self.attention = Attention(self)
         # ... and the same, sent to the operator's own channels.
         self.notifier = Notifier(self)
+        # What the lab may start by itself, and how much at once.
+        self.automation = Automation(self)
+        self.watcher.capacity = self.automation.capacity_blocked
         # Findings, exploits and what the lab learned, as a git repository
         # under <data>/research: filed automatically as runs end.
         self.research = Store(data_dir)
@@ -256,6 +260,15 @@ class WebState:
         )
 
     # -- run helpers -----------------------------------------------------------
+
+    def approve_candidate(
+        self, candidate: dict[str, Any], options: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Start what a suggestion proposes: a 1-day hunt, or a 0-day campaign."""
+        if candidate.get("kind") == "one_day":
+            return {"hunt": self.hunts.start(candidate["cve"])}
+        project, _created = cve_lab.ensure_project(self.lab, candidate["repo"])
+        return {"campaign": self.campaigns.start(project["id"], dict(options or {}))}
 
     def _hunted(self) -> set[str]:
         """CVEs and repositories the lab has already been pointed at.
@@ -781,6 +794,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
             elif path == "/api/overview":
                 self._send_json(HTTPStatus.OK, state.overview.build())
+            elif path == "/api/automation":
+                self._send_json(HTTPStatus.OK, state.automation.public())
             elif path == "/api/notify":
                 self._send_json(HTTPStatus.OK, state.notifier.channels.public())
             elif path == "/api/overview/prefs":
@@ -1084,6 +1099,11 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path in {"/api/notify/save", "/api/notify/delete", "/api/notify/test",
                           "/api/notify/settings"}:  # fmt: skip
                 self._notify(path, body)
+            elif path == "/api/automation/save":
+                try:
+                    self._send_json(HTTPStatus.OK, state.automation.update(body))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             elif path == "/api/overview/dismiss":
                 try:
                     state.attention.dismissed.add(str(body.get("key") or ""))
@@ -1322,13 +1342,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "No such candidate."})
                 return
             try:
-                if candidate["kind"] == "one_day":
-                    hunt = state.hunts.start(candidate["cve"])
-                    self._send_json(HTTPStatus.OK, {"ok": True, "hunt": hunt})
-                    return
-                project, _created = cve_lab.ensure_project(state.lab, candidate["repo"])
-                campaign = state.campaigns.start(project["id"], dict(body.get("options") or {}))
-                self._send_json(HTTPStatus.OK, {"ok": True, "campaign": campaign})
+                started = state.approve_candidate(candidate, dict(body.get("options") or {}))
+                self._send_json(HTTPStatus.OK, {"ok": True, **started})
             except cves.NotFoundError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except (LabError, LaunchError, ValueError) as exc:

@@ -126,6 +126,8 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.watcher.start()
     # Messages to the operator's own channels, when any are set up.
     state.notifier.start()
+    # Auto-approval of suggestions, when the operator has turned it on.
+    state.automation.start()
     # Goals: review running scans and hand their agents the follow-up work.
     state.goals.watch()
     # The exploit feed refreshes on a timer; off with STRIX_WEB_FEEDS=0.
@@ -175,6 +177,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     console.print("\n[dim]Stopping web UI; interrupting scans it started...[/]")
     state.watcher.stop()
     state.notifier.stop()
+    state.automation.stop()
     state.goals.stop()
     state.feeds.stop()
     state.cves.stop()

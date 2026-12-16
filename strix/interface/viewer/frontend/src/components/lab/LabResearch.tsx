@@ -34,6 +34,7 @@ import {
 } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
 import { writeParams } from "@/lib/urlState";
+import AutomationPanel from "@/components/lab/AutomationPanel";
 
 /**
  * What the lab knows and what it suggests hunting next.
@@ -182,6 +183,8 @@ export default function LabResearchPanel({
           </button>
         </div>
       )}
+
+      {tab === "suggestions" && <AutomationPanel />}
 
       {notice && (
         <div

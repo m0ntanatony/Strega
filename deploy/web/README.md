@@ -665,6 +665,23 @@ A query derived from an unpublished finding is never sent to a third party --
 asking a search engine whether a project sanitizes archive paths is the
 disclosure.
 
+### On its own: the cap, and auto-approval
+
+**On its own**, at the top of Worth hunting, says what the lab may start by
+itself.
+
+- **A cap on lab runs at once** (default 2; 0 for none). The commit watch, the
+  timers and auto-approved suggestions wait while that many lab runs are
+  going: on local models the money is free but the GPU is not, and four deep
+  hunts at once make each slower than one. Your own scans and the verifier a
+  hunt starts for its findings never wait.
+- **Auto-approval, per kind, off by default.** Turn it on for 1-day
+  reproductions or 0-day hunts and the scout's best suggestions above a score
+  are approved without you, at most so many a day (1-days: only CVEs in CISA
+  KEV unless you untick it). It checks every ten minutes, never approves the
+  same suggestion twice, and respects the monthly limit if one is set. What it
+  approved, and what failed, is listed there.
+
 ### Exploits, under names, and how often each project is tested
 
 **Every exploit the lab holds is in one register**, in the repository as

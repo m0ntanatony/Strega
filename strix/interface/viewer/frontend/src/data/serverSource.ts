@@ -2284,3 +2284,33 @@ export const deleteNotifyChannel = (id: string) => notifyPost("delete", { id });
 export const testNotifyChannel = (id: string) => notifyPost("test", { id });
 export const saveNotifySettings = (changes: { base_url?: string; digest_hour?: number }) =>
   notifyPost("settings", changes);
+
+// -- what the lab may start by itself -------------------------------------------
+
+export interface AutoRule {
+  enabled: boolean;
+  min_score: number;
+  per_day: number;
+  kev_only: boolean;
+}
+
+export interface AutomationSettings {
+  /** 0 means no cap. */
+  max_auto_runs: number;
+  auto_approve: { one_day: AutoRule; zero_day: AutoRule };
+  running: number;
+  approved_today: { one_day: number; zero_day: number };
+  history: { at: string; kind: string; what: string; ok: boolean; error?: string; score?: number }[];
+}
+
+export async function fetchAutomation(): Promise<AutomationSettings> {
+  return (await getJson("/api/automation")) as AutomationSettings;
+}
+
+export async function saveAutomation(
+  changes: Partial<{ max_auto_runs: number; auto_approve: Partial<Record<"one_day" | "zero_day", Partial<AutoRule>>> }>
+): Promise<{ ok: true; settings: AutomationSettings } | { ok: false; error: string }> {
+  const reply = await postJson("/api/automation/save", changes as Record<string, unknown>);
+  if (reply.ok) return { ok: true, settings: reply.data as unknown as AutomationSettings };
+  return { ok: false, error: String(reply.data.error ?? "Could not save.") };
+}

@@ -2083,3 +2083,20 @@ def test_the_app_stays_up_while_the_goals_resume_the_run(
     _wait(lambda: (state.goals.status(run) or {}).get("state") == "stopped", timeout=60.0)
     _wait(lambda: "tore down" in state.jobs.read_log(run), timeout=40.0)
     del docker
+
+
+def test_the_watcher_waits_when_the_cap_on_lab_runs_is_reached(
+    lab_web: tuple[Client, WebState, FakeDocker],
+) -> None:
+    client, state, _ = lab_web
+    client.login()
+    state.limit.set(None)
+    assert state.watcher._limit_blocked() == ""
+
+    status, _ = client.post("/api/automation/save", {"max_auto_runs": 1})
+    assert status == 200
+    state.automation.running = lambda: ["0day-p-1"]  # type: ignore[method-assign]
+
+    assert "cap is 1" in state.watcher._limit_blocked()
+    assert client.get("/api/automation")[1]["max_auto_runs"] == 1
+    assert client.post("/api/automation/save", {"max_auto_runs": 99})[0] == 400

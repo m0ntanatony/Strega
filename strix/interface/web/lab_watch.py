@@ -32,6 +32,8 @@ from strix.interface.web.spend import Ledger, Limit
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from strix.interface.web.lab import Lab
     from strix.interface.web.lab_campaign import Campaigns
 
@@ -110,6 +112,9 @@ class Watcher:
         # the watcher stays idle: see ``spend.Limit.check``.
         self.limit = limit
         self.ledger = Ledger(lab.jobs)
+        #: Set by the web server: why one more lab run may not start now
+        #: (the cap on runs at once, see :mod:`automation`), or empty.
+        self.capacity: Callable[[], str] | None = None
         # Nothing starts an app by itself, but an app nobody is using is taken
         # down by itself: see :mod:`strix.interface.web.lab_reaper`.
         self.reaper = Reaper(lab)
@@ -335,9 +340,10 @@ class Watcher:
 
     def _limit_blocked(self) -> str:
         """Why nothing may start right now, or empty when it may."""
-        if self.limit is None:  # pragma: no cover - wired at startup
-            return ""
-        return self.limit.check(self.ledger)
+        reason = self.limit.check(self.ledger) if self.limit is not None else ""
+        if not reason and self.capacity is not None:
+            reason = self.capacity()
+        return reason
 
     def _watch_runs(self, project_id: str) -> list[str]:
         """Every run this project's watch has started, campaigns included.
