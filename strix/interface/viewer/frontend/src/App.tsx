@@ -665,7 +665,15 @@ export default function App() {
           </div>
         </div>
 
-        <div className="max-w-[88rem] mx-auto px-3 sm:px-6 py-8 sm:py-12 space-y-6">
+        {/* The Overview lays itself out to the screen (one viewport on a wide
+            one); every other page reads in the centred column. */}
+        <div
+          className={
+            web && view === "dashboard"
+              ? "w-full"
+              : "max-w-[88rem] mx-auto px-3 sm:px-6 py-8 sm:py-12 space-y-6"
+          }
+        >
           {error && !run && !STANDALONE_VIEWS.has(view) && (
             web ? (
               <WebNoRunData
@@ -1323,7 +1331,11 @@ function OverviewTab({
   return (
     <div className="space-y-6">
       <div className="animate-card-in">
-        <RunDetails raw={raw} durationSeconds={summary.durationSeconds} />
+        <RunDetails
+          raw={raw}
+          durationSeconds={summary.durationSeconds}
+          folded={!!summary.executiveSummary}
+        />
       </div>
 
       {total > 0 && (

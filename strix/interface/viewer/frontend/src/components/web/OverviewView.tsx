@@ -217,7 +217,7 @@ function NeedsYouCard({
           </>
         }
       />
-      <div>
+      <div className="max-h-[32vh] overflow-y-auto">
         {items.map((item, index) => {
           const Icon = TONE_ICON[item.tone] ?? AlertTriangle;
           return (
@@ -485,7 +485,7 @@ function FindingsCard({
     else if (f.run) onOpenRun?.(f.run, f.id);
   };
   return (
-    <Card>
+    <Card className="flex flex-col xl:h-full xl:min-h-0">
       <CardHead
         title="New findings"
         right={
@@ -503,13 +503,14 @@ function FindingsCard({
           Nothing found in this window.
         </p>
       ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         <table className="w-full table-fixed border-collapse">
-          <thead>
+          <thead className="sticky top-0 z-10 bg-[#0a0a0a]">
             <tr className="text-left text-[11px] font-medium text-[#525252]">
               <th className="w-[84px] border-b border-white/[0.05] px-4 py-2.5">Severity</th>
               <th className="border-b border-white/[0.05] px-4 py-2.5">Finding</th>
               <th className="w-[132px] border-b border-white/[0.05] px-4 py-2.5">Status</th>
-              <th className="w-[50px] border-b border-white/[0.05] px-4 py-2.5">When</th>
+              <th className="w-[68px] border-b border-white/[0.05] px-4 py-2.5">When</th>
             </tr>
           </thead>
           <tbody>
@@ -613,6 +614,7 @@ function FindingsCard({
             ))}
           </tbody>
         </table>
+        </div>
       )}
     </Card>
   );
@@ -749,8 +751,11 @@ export function OverviewView({
   const said =
     PERIODS.find((p) => p.key === data.prefs.period)?.said ?? "the last 7 days";
   return (
-    <div className="mx-auto max-w-[2200px] px-9 py-7">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
+    // On a wide screen the page is exactly one viewport tall: the top rows
+    // keep their size and the findings take what is left, scrolling inside
+    // their own card. Narrower screens read it top to bottom as before.
+    <div className="mx-auto flex max-w-[2200px] flex-col px-6 py-6 xl:h-screen xl:overflow-y-auto xl:px-8 xl:py-5">
+      <header className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[22px] font-semibold tracking-[-0.01em] text-[#ededed]">Overview</h1>
           <p className="mt-1 text-[13px] text-[#777]">
@@ -765,7 +770,7 @@ export function OverviewView({
       </header>
 
       {/* What needs answering, first and across the width. */}
-      <div className="mb-4">
+      <div className="mb-4 shrink-0">
         {data.needs_you.length ? (
           <NeedsYouCard
             items={data.needs_you}
@@ -783,7 +788,7 @@ export function OverviewView({
       </div>
 
       {/* The three modes, and what is scheduled next. */}
-      <div className="mb-4 grid grid-cols-1 items-stretch gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="mb-4 grid shrink-0 grid-cols-1 items-stretch gap-4 md:grid-cols-2 xl:grid-cols-4">
         {MODES.map((mode) => (
           <ModeCard key={mode.key} mode={mode} data={data.modes[mode.key]} />
         ))}
@@ -791,8 +796,8 @@ export function OverviewView({
       </div>
 
       {/* What was found, and what it cost. */}
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
-        <div className="xl:col-span-8">
+      <div className="grid grid-cols-1 items-start gap-4 xl:min-h-[300px] xl:flex-1 xl:grid-cols-12 xl:items-stretch">
+        <div className="xl:col-span-8 xl:min-h-0">
           <FindingsCard
             findings={data.findings}
             onOpen={onOpenResearch}
@@ -800,7 +805,7 @@ export function OverviewView({
             onOpenRun={onOpenRun}
           />
         </div>
-        <div className="space-y-4 xl:col-span-4">
+        <div className="space-y-4 xl:col-span-4 xl:min-h-0 xl:overflow-y-auto">
           <CostCard payload={data} onPrefs={(changes) => void onPrefs(changes)} />
           {(data.taken_down ?? []).length > 0 && (
             <Card>

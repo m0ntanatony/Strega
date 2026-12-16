@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Check, CircleDashed, Flag, Loader2, Pause, Play, Slash, X } from "lucide-react";
+import { ArrowRight, Check, ChevronRight, CircleDashed, Flag, Loader2, Pause, Play, Slash, X } from "lucide-react";
 import {
   continueGoals,
   pauseGoals,
@@ -42,6 +42,10 @@ export function GoalsPanel({
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  // Folded by default: the goals and leads otherwise push the activity feed
+  // (and the chat with the agents) off the screen. The header still says
+  // where it stands.
+  const [expanded, setExpanded] = useState(false);
 
   const act = async (fn: () => Promise<{ ok: boolean; error?: string }>) => {
     setBusy(true);
@@ -60,8 +64,20 @@ export function GoalsPanel({
   return (
     <section className="rounded-xl border border-[#222] bg-[rgba(255,255,255,0.02)] p-4">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <Flag className="h-4 w-4 text-[#888]" aria-hidden="true" />
-        <h2 className="text-sm font-semibold text-white">Goals</h2>
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="flex items-center gap-2 text-left"
+          title={expanded ? "Fold the goals" : "Show the goals and leads"}
+        >
+          <ChevronRight
+            className={cn("h-4 w-4 text-[#888] transition-transform", expanded && "rotate-90")}
+            aria-hidden="true"
+          />
+          <Flag className="h-4 w-4 text-[#888]" aria-hidden="true" />
+          <h2 className="text-sm font-semibold text-white">Goals</h2>
+        </button>
         <span className="text-xs text-[#888]">
           {goals.met} of {goals.total} met
           {goals.leads_open > 0 ? ` · ${goals.leads_open} lead${goals.leads_open === 1 ? "" : "s"} open` : ""}
@@ -92,6 +108,7 @@ export function GoalsPanel({
             onClick={() => {
               setDraft(goals.goals.map((g) => g.text).join("\n"));
               setEditing((v) => !v);
+              setExpanded(true);
             }}
             disabled={busy}
           >
@@ -100,9 +117,13 @@ export function GoalsPanel({
         </div>
       </div>
 
-      {goals.progress && <p className="mt-2 text-xs text-[#999]">{goals.progress}</p>}
+      {/* What needs attention shows even folded; the lists do not. */}
       {goals.error && <p className="mt-2 text-xs text-[#eab308]">{goals.error}</p>}
       {error && <p className="mt-2 text-xs text-[#f87171]">{error}</p>}
+
+      {expanded && (
+      <>
+      {goals.progress && <p className="mt-2 text-xs text-[#999]">{goals.progress}</p>}
 
       {editing ? (
         <GoalEditor
@@ -134,6 +155,8 @@ export function GoalsPanel({
           Continue gives it another stretch of rounds on the same run. Waive a goal instead when the
           access it needs does not exist.
         </p>
+      )}
+      </>
       )}
     </section>
   );

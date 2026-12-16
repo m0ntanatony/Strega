@@ -51,11 +51,21 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 export function RunDetails({
   raw,
   durationSeconds,
+  folded = false,
 }: {
   raw: Rec;
   durationSeconds: number | null;
+  /** Start folded: once the executive summary is there, it is what to read. */
+  folded?: boolean;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(!folded);
+  // The summary can arrive while the page is open (the scan just finished):
+  // fold then, once, and leave the operator's own choice alone after that.
+  const [wasFolded, setWasFolded] = useState(folded);
+  if (folded !== wasFolded) {
+    setWasFolded(folded);
+    if (folded) setOpen(false);
+  }
 
   // Configuration (launch inputs)
   const targets = arr(raw.targets_info).map((t) => {
