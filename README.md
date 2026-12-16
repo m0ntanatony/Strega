@@ -1,24 +1,26 @@
 <div align="center">
 
-# 🦉 Roost
+# 🧙‍♀️ Strega
 
-### Where the Strix owls live.
+### Strix, after dark.
 
 A home-lab fork of [Strix](https://github.com/usestrix/strix) with a permanent web UI:
-the agents move in, hunt on their own, and you check in once a day.
+the agents live on your server, hunt on their own, and you check in once a day.
 
 </div>
 
 ---
 
-Strix is a genus of owls, and the [upstream project](https://github.com/usestrix/strix)
-releases its agents for one scan at a time from a terminal. A roost is where owls
-settle and live. **Roost** keeps the same engine and gives it a home: one Docker
-container behind a password, running all the time, with a research lab next to it.
-Scans, findings, exploits and lab deployments all live there between visits.
+In Roman myth a *strix* was a night creature that slipped in where it was not
+wanted; Italian folklore turned it into the *strega*, the witch. The
+[upstream project](https://github.com/usestrix/strix) summons its agents for one
+scan at a time from a terminal. **Strega** keeps the same engine and gives it a
+house: one Docker container behind a password, running all the time, with a
+research lab next to it. Scans, findings, exploits and lab deployments all stay
+there between visits.
 
 <div align="center">
-  <img src=".github/roost-overview.png" alt="The Roost overview" width="1000">
+  <img src=".github/strega-overview.png" alt="The Strega overview" width="1000">
 </div>
 
 ## What the fork adds
@@ -76,7 +78,7 @@ You need Linux with Docker Engine 24+ and the Compose plugin (or macOS with Dock
 and about 10 GB of disk plus room for lab deployments.
 
 ```bash
-git clone git@github.com:m0ntanatony/strix-web.git roost && cd roost
+git clone git@github.com:m0ntanatony/strix-web.git strega && cd strega
 bash deploy/web/install.sh
 ```
 
@@ -118,7 +120,7 @@ get its key.
 
 ## Relationship to Strix
 
-Roost is an unofficial fork, not affiliated with or endorsed by the Strix team.
+Strega is an unofficial fork, not affiliated with or endorsed by the Strix team.
 - The agent engine, tools and sandbox are theirs, and the web UI is built on their
   viewer. Engine changes in this fork are kept small, so upstream updates merge.
 - Use it only against systems you own or are authorised to test.
