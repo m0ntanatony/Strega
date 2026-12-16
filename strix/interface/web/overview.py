@@ -316,6 +316,10 @@ class Overview:
 
     def _needs_you(self, ledger: Ledger, *, now: datetime) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        # What broke comes first: it is why the operator opened the page.
+        attention = getattr(self.state, "attention", None)
+        if attention is not None:
+            items.extend(attention.items(now=now))
         items.extend(self._suggestion_items())
         items.extend(self._limit_items(ledger, now=now))
         items.extend(self._deploy_items())

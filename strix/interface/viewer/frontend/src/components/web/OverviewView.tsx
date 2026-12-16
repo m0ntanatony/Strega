@@ -23,7 +23,9 @@ import {
 } from "lucide-react";
 
 import {
+  dismissNeedsYou,
   fetchOverview,
+  resumeScan,
   saveOverviewPrefs,
   type ComingUp,
   type NeedsYou,
@@ -185,10 +187,23 @@ function Segmented({
 function NeedsYouCard({
   items,
   onAct,
+  onResume,
+  onDismiss,
 }: {
   items: NeedsYou[];
   onAct: (item: NeedsYou) => void;
+  onResume: (item: NeedsYou) => Promise<void>;
+  onDismiss: (item: NeedsYou) => Promise<void>;
 }) {
+  const [busy, setBusy] = useState("");
+  const run = async (key: string, work: () => Promise<void>) => {
+    setBusy(key);
+    try {
+      await work();
+    } finally {
+      setBusy("");
+    }
+  };
   if (!items.length) return null;
   return (
     <Card>
@@ -222,6 +237,16 @@ function NeedsYouCard({
                 <p className="truncate text-[13px] text-[#ededed]">{item.title}</p>
                 <p className="truncate text-[12px] text-[#777]">{item.detail}</p>
               </div>
+              {item.resumable && item.run && (
+                <button
+                  type="button"
+                  disabled={busy !== ""}
+                  onClick={() => void run("resume" + item.key, () => onResume(item))}
+                  className="shrink-0 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-[12px] text-[#ededed] hover:bg-white/[0.06] disabled:opacity-40"
+                >
+                  {busy === "resume" + item.key ? "Resuming…" : "Resume"}
+                </button>
+              )}
               {item.action && (
                 <button
                   type="button"
@@ -229,6 +254,17 @@ function NeedsYouCard({
                   className="shrink-0 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-[12px] text-[#ededed] hover:bg-white/[0.06]"
                 >
                   {item.kind === "suggestions" ? "Review" : "Open"}
+                </button>
+              )}
+              {item.key && (
+                <button
+                  type="button"
+                  title="Put it away until it happens again"
+                  disabled={busy !== ""}
+                  onClick={() => void run("dismiss" + item.key, () => onDismiss(item))}
+                  className="shrink-0 rounded-lg px-2 py-1.5 text-[12px] text-[#777] hover:text-[#ededed] disabled:opacity-40"
+                >
+                  Dismiss
                 </button>
               )}
             </div>
@@ -633,7 +669,7 @@ export function OverviewView({
   onOpenResearch: () => void;
   /** Open one finding's own folder in the research repository. */
   onOpenFinding?: (path: string) => void;
-  onOpenCves: () => void;
+  onOpenCves: (id?: string) => void;
   onOpenSettings: () => void;
   onOpenProject?: (id: string) => void;
   /** Open a scan, optionally at one of its issues. */
@@ -678,8 +714,28 @@ export function OverviewView({
       else if (item.action === "cves") onOpenCves();
       else if (item.action === "settings") onOpenSettings();
       else if (item.action === "project" && item.project) onOpenProject?.(item.project);
+      else if (item.action === "run" && item.run) onOpenRun?.(item.run);
+      else if (item.action === "cve" && item.cve) onOpenCves(item.cve);
     },
-    [onOpenCves, onOpenProject, onOpenResearch, onOpenSettings]
+    [onOpenCves, onOpenProject, onOpenResearch, onOpenSettings, onOpenRun]
+  );
+  const onResume = useCallback(
+    async (item: NeedsYou) => {
+      if (!item.run) return;
+      const res = await resumeScan(item.run);
+      if (!res.ok) setError(res.error);
+      await load();
+    },
+    [load]
+  );
+  const onDismiss = useCallback(
+    async (item: NeedsYou) => {
+      if (!item.key) return;
+      const res = await dismissNeedsYou(item.key);
+      if (!res.ok) setError(res.error);
+      await load();
+    },
+    [load]
   );
 
   if (!data) {
@@ -711,7 +767,12 @@ export function OverviewView({
       {/* What needs answering, first and across the width. */}
       <div className="mb-4">
         {data.needs_you.length ? (
-          <NeedsYouCard items={data.needs_you} onAct={onAct} />
+          <NeedsYouCard
+            items={data.needs_you}
+            onAct={onAct}
+            onResume={onResume}
+            onDismiss={onDismiss}
+          />
         ) : (
           <Card className="flex items-center gap-2.5 px-4 py-3 text-[13px] text-[#aaa]">
             <CheckSquare className="h-4 w-4 text-[#34d399]" />

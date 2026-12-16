@@ -61,6 +61,7 @@ from strix.interface.web import (
     settings_store,
     stops,
 )
+from strix.interface.web.attention import Attention
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
 from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
@@ -205,11 +206,13 @@ class WebState:
         self.ledger = Ledger(jobs)
         # The watcher runs both schedules: commits as they land, and the
         # projects whose clock has come round. Neither may spend past the
-        # limit, and neither runs at all while no limit is set.
+        # limit, when one is set.
         self.watcher = Watcher(self.lab, self.campaigns, self.limit)
         # What happened while nobody was watching, assembled from the records
         # the rest of the server already keeps.
         self.overview = Overview(self)
+        # Scans and hunts that broke, or wait on the operator.
+        self.attention = Attention(self)
         # Findings, exploits and what the lab learned, as a git repository
         # under <data>/research: filed automatically as runs end.
         self.research = Store(data_dir)
@@ -1071,6 +1074,13 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, hunt)
             elif path == "/api/overview/prefs":
                 self._overview_prefs(body)
+            elif path == "/api/overview/dismiss":
+                try:
+                    state.attention.dismissed.add(str(body.get("key") or ""))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                else:
+                    self._send_json(HTTPStatus.OK, {"ok": True})
             elif path in {"/api/research/targets/refresh", "/api/research/targets/dismiss",
                           "/api/research/targets/hunt",
                           "/api/research/targets/schedule",

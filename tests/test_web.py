@@ -1994,3 +1994,26 @@ def test_a_hunt_that_failed_a_week_ago_may_be_suggested_again(
     _, state = web
     _write_hunt(state, "CVE-2026-1002", failed_days_ago=8)
     assert "CVE-2026-1002" not in state._hunted()
+
+
+# -- needs you: what broke ------------------------------------------------------
+
+
+def test_a_failed_scan_needs_you_until_dismissed(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    run_dir = _make_run(state.data_dir, "broke", status="failed")
+    record = json.loads((run_dir / "run.json").read_text())
+    record["end_time"] = datetime.now(UTC).isoformat(timespec="seconds")
+    (run_dir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+
+    items = client.get("/api/overview")[1]["needs_you"]
+    failed = [i for i in items if i["kind"] == "run_failed"]
+    assert [i["run"] for i in failed] == ["broke"]
+
+    status, _ = client.post("/api/overview/dismiss", {"key": failed[0]["key"]})
+    assert status == 200
+    items = client.get("/api/overview")[1]["needs_you"]
+    assert not [i for i in items if i["kind"] == "run_failed"]
+
+    assert client.post("/api/overview/dismiss", {"key": ""})[0] == 400

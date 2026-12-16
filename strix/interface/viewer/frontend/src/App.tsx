@@ -502,6 +502,7 @@ export default function App() {
       }
       setView(nextView);
       setSelectedId(readParam("issue"));
+      setOpenCveState(readParam("cve"));
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -706,8 +707,9 @@ export default function App() {
                   setOpenFinding(path);
                   userSetView("lab");
                 }}
-                onOpenCves={() => {
+                onOpenCves={(id) => {
                   setSelectedId(null);
+                  if (id) setOpenCve(id);
                   userSetView("cves");
                 }}
                 onOpenSettings={() => {

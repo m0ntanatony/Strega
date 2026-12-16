@@ -379,6 +379,15 @@ export interface NeedsYou {
   count?: number;
   project?: string;
   action?: string;
+  /** Set when the item can be put away; it stays away until it happens again. */
+  key?: string;
+  run?: string;
+  cve?: string;
+  resumable?: boolean;
+}
+
+export async function dismissNeedsYou(key: string): Promise<ActionResult> {
+  return toResult(await postJson("/api/overview/dismiss", { key }), "save_failed");
 }
 
 export interface ComingUp {
