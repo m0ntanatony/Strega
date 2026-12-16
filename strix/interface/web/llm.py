@@ -8,6 +8,7 @@ reply is text the caller parses.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from typing import Any
@@ -73,19 +74,145 @@ def ask_sync(system: str, messages: str | list[dict[str, str]], *, timeout: floa
 
 
 def json_object(text: str) -> dict[str, Any]:
-    """The JSON object in a reply, tolerating code fences and prose around it."""
+    """The JSON object in a reply, tolerating code fences and prose around it.
+
+    Local models often get the JSON itself slightly wrong: a payload such as
+    ``{"id":{}}`` quoted inside a string without escaping its quotes, a
+    trailing comma, or a reply cut off by the output limit. Strict parsing is
+    tried first; then a repair of exactly those mistakes. A reply that is
+    still unreadable raises ``ValueError`` with the parser's message.
+    """
     text = text.strip()
-    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+    start = text.find("{")
     if match:
-        text = match.group(1)
+        candidates = [match.group(1)]
+    elif start != -1:
+        end = text.rfind("}")
+        whole = text[start : end + 1] if end > start else text[start:]
+        # Repairing from the first brace to the end keeps a cut-off reply's
+        # last part; the slice to the last brace drops prose after the object.
+        candidates = [whole, text[start:]] if end > start else [whole]
     else:
-        start, end = text.find("{"), text.rfind("}")
-        if start != -1 and end > start:
-            text = text[start : end + 1]
-    data = json.loads(text)
+        candidates = [text]
+    try:
+        data = json.loads(candidates[0])
+    except ValueError as exc:
+        data = None
+        with contextlib.suppress(ValueError):  # a whole object, then more prose
+            data, _ = json.JSONDecoder().raw_decode(text[max(start, 0) :])
+        for candidate in [] if data is not None else reversed(candidates):
+            try:
+                data = json.loads(repair_json(candidate))
+                break
+            except ValueError:
+                continue
+        if data is None:
+            raise exc from None
     if not isinstance(data, dict):
         raise TypeError("the model did not return a JSON object")
     return data
+
+
+def repair_json(text: str) -> str:
+    """Fix the JSON mistakes models make: stray quotes, trailing commas, truncation.
+
+    A double quote inside a string is taken as the end of the string only when
+    what follows could follow a string there -- ``:`` after a key; ``,``, ``}``
+    or ``]`` after a value (and after ``,`` another key or value). Any other
+    quote is escaped. Whatever is still open at the end is closed.
+    """
+    return _Repair(text).run()
+
+
+class _Repair:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.out: list[str] = []
+        self.stack: list[str] = []  # "{" or "["
+        self.expect_key: list[bool] = []  # per object: is the next string a key
+        self.in_string = False
+        self.string_is_key = False
+
+    def run(self) -> str:
+        i = 0
+        while i < len(self.text):
+            i = self._in_string(i) if self.in_string else self._structure(i)
+        return self._close()
+
+    def _in_string(self, i: int) -> int:
+        ch = self.text[i]
+        if ch == "\\" and i + 1 < len(self.text):
+            self.out.append(self.text[i : i + 2])
+            return i + 2
+        if ch == "\n":
+            self.out.append("\\n")
+        elif ch != '"':
+            self.out.append(ch)
+        elif _closes_string(self.text, i + 1, self.string_is_key):
+            self.in_string = False
+            self.out.append(ch)
+        else:
+            self.out.append('\\"')
+        return i + 1
+
+    def _structure(self, i: int) -> int:
+        ch = self.text[i]
+        in_object = bool(self.stack) and self.stack[-1] == "{"
+        if ch == '"':
+            self.in_string = True
+            self.string_is_key = in_object and self.expect_key[-1]
+        elif ch in "{[":
+            self.stack.append(ch)
+            self.expect_key.append(ch == "{")
+        elif ch in "}]":
+            while self.out and self.out[-1].isspace():
+                self.out.pop()
+            if self.out and self.out[-1] == ",":
+                self.out.pop()  # trailing comma
+            if self.stack:
+                self.stack.pop()
+                self.expect_key.pop()
+        elif ch in ":," and in_object:
+            self.expect_key[-1] = ch == ","
+        self.out.append(ch)
+        return i + 1
+
+    def _close(self) -> str:
+        if self.in_string:
+            self.out.append('"')
+        repaired = "".join(self.out).rstrip()
+        # Cut off after a key or a comma: drop the dangling part.
+        repaired = re.sub(r'(,\s*"[^"]*"\s*:?\s*|,\s*)$', "", repaired)
+        if repaired.endswith(":"):
+            repaired += " null"
+        for opener in reversed(self.stack):
+            repaired += "}" if opener == "{" else "]"
+        return repaired
+
+
+def _closes_string(text: str, j: int, is_key: bool) -> bool:
+    """Whether the quote just before ``j`` can end the string it is in."""
+    n = len(text)
+    while j < n and text[j] in " \t\r\n":
+        j += 1
+    if j >= n:
+        return True
+    if is_key:
+        return text[j] == ":"
+    # A value ends where closers, a comma before the next item, or the end follow.
+    while j < n and text[j] in "}]":
+        j += 1
+        while j < n and text[j] in " \t\r\n":
+            j += 1
+    if j >= n:
+        return True
+    if text[j] != ",":
+        return False
+    k = j + 1
+    while k < n and text[k] in " \t\r\n":
+        k += 1
+    return k >= n or text[k] in '"{[}]-0123456789tfn'
 
 
 def model_name() -> str:

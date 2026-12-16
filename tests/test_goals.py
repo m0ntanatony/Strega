@@ -753,3 +753,73 @@ def test_live_reviews_can_be_switched_off(
     keeper.tick()
     keeper.wait(run)
     assert (keeper.status(run) or {})["leads"] == []
+
+
+def _raw(replies: list[str]) -> Any:
+    """A judge that answers with raw text, as a local model might."""
+    seen: list[Any] = []
+
+    def ask(system: str, question: Any) -> str:
+        del system
+        seen.append(question)
+        return replies[min(len(seen) - 1, len(replies) - 1)]
+
+    ask.seen = seen  # type: ignore[attr-defined]
+    return ask
+
+
+def _one_goal() -> dict[str, Any]:
+    return {
+        "goals": [{"id": "g1", "text": "Prove the bypass", "met": False}],
+        "leads": [],
+    }
+
+
+def test_an_unescaped_payload_in_the_verdict_is_repaired() -> None:
+    payload = {"findings": [{"id": "v1", "title": "Bypass"}]}
+    reply = (
+        '{"goals": [{"id": "g1", "met": true, "evidence": ["v1"]}], '
+        '"new": [{"goal": "g1", "from": ["v1"], "lead": "sign-in takes an object", '
+        '"test": "call session/sign-in with {"id":{}} and {"id":"<token>"}"}], '
+        '"progress": "Proved."}'
+    )
+    ask = _raw([reply])
+    state = goal_rules.review(_one_goal(), payload, ask)
+    assert state["goals"][0]["met"] is True
+    assert state["progress"] == "Proved."
+    assert len(ask.seen) == 1  # repaired, not asked again
+
+
+def test_an_unreadable_verdict_is_asked_for_again_with_the_error() -> None:
+    payload = {"findings": [{"id": "v1", "title": "Bypass"}]}
+    good = json.dumps({"goals": [{"id": "g1", "met": True, "evidence": ["v1"]}]})
+    ask = _raw(["I think g1 is met: {{{ evidence v1", good])
+    state = goal_rules.review(_one_goal(), payload, ask)
+    assert state["goals"][0]["met"] is True
+    retry = ask.seen[1]
+    assert isinstance(retry, list)
+    assert "not valid JSON" in retry[-1]["content"]
+
+
+def test_a_verdict_unreadable_twice_says_so_plainly() -> None:
+    ask = _raw(["{{{ nothing", "still {{{ nothing"])
+    with pytest.raises(goal_rules.ReviewUnreadableError, match="broken JSON twice"):
+        goal_rules.review(_one_goal(), {"findings": []}, ask)
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ('{"a": "x",}', {"a": "x"}),
+        ('{"a": [1, 2,], "b": "y"}', {"a": [1, 2], "b": "y"}),
+        ('{"a": {"b": "cut off', {"a": {"b": "cut off"}}),
+        ('{"a": "say "hi" now", "b": 1}', {"a": 'say "hi" now', "b": 1}),
+        ('{"a": "one\ntwo"}', {"a": "one\ntwo"}),
+        ('{"a": 1} trailing words {not json}', {"a": 1}),
+        ('```json\n{"a": "x"}\n```', {"a": "x"}),
+    ],
+)
+def test_json_replies_are_repaired(reply: str, expected: dict[str, Any]) -> None:
+    from strix.interface.web.llm import json_object  # noqa: PLC0415
+
+    assert json_object(reply) == expected

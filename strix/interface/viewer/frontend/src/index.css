@@ -19,21 +19,49 @@ body {
   font-family: var(--font-geist-sans);
 }
 
-/* Thin sidebar scrollbar */
-.scrollbar-thin {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.15) transparent;
+/* Scrollbars ---------------------------------------------------------------
+   One look everywhere: a slim pill on a clear track, no arrow buttons,
+   brighter under the pointer. Chrome, Edge and Safari take the ::-webkit
+   rules (they would ignore them if scrollbar-color were set), Firefox the
+   standard properties. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  }
 }
-.scrollbar-thin::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.scrollbar-thin::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
-  border-radius: 3px;
-}
-.scrollbar-thin::-webkit-scrollbar-track {
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
   background: transparent;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+::-webkit-scrollbar-thumb {
+  /* 3px of clear border each side leaves a 4px pill that widens on hover. */
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14) padding-box;
+  min-height: 32px;
+}
+::-webkit-scrollbar-thumb:hover {
+  border-width: 2px;
+  background-color: rgba(255, 255, 255, 0.28);
+}
+::-webkit-scrollbar-thumb:active {
+  background-color: rgba(255, 255, 255, 0.38);
+}
+/* Kept for the components that ask for it; same look, a little narrower. */
+.scrollbar-thin::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
 }
 
 /* Motion vocabulary --------------------- */
