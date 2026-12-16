@@ -24,9 +24,13 @@ import gzip
 import io
 import json
 import logging
+import os
 import re
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from strix.interface.web.feeds import USER_AGENT
@@ -43,6 +47,15 @@ logger = logging.getLogger(__name__)
 FEED_URL = "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{name}.json.gz"
 META_URL = "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{name}.meta"
 EPSS_URL = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
+API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+#: NVD regenerates its feeds every two hours. Older than this, they have stalled.
+STALE_HOURS = 26
+_API_PAGE = 2000
+_API_MAX_PAGES = 40
+#: NVD's limit is 5 requests per 30 s without a key, 50 with one.
+_API_PAUSE = (6.5, 0.7)
+#: lastModStartDate/lastModEndDate may span at most 120 days.
+_API_MAX_DAYS = 119
 
 # NVD's yearly files start at 2002; that one also holds 1999-2001.
 FIRST_YEAR = 2002
@@ -180,6 +193,96 @@ def load_feed(
     if progress:
         progress(name, written)
     return written
+
+
+def catch_up(
+    db: CveDb,
+    *,
+    to_row: Callable[[dict[str, Any]], dict[str, Any]],
+    get: Callable[[str, dict[str, str]], bytes] | None = None,
+    now: datetime | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Fetch what NVD changed since its feeds stalled, from its API.
+
+    The feeds are the cheap way in, and the only one needed while NVD keeps
+    regenerating them. It sometimes stops for days (December 2026: six days,
+    three thousand CVEs) while its API stays current. When the newest feed is
+    older than a day, the gap is asked of the API: no key needed, 2000 CVEs a
+    request, and only from where the last catch-up ended.
+    """
+    current = now or datetime.now(UTC)
+    fed = _parse_time(meta("modified").get("lastModifiedDate", ""))
+    if fed is None or current - fed < timedelta(hours=STALE_HOURS):
+        return 0
+    start = fed - timedelta(hours=1)
+    done = _parse_time(db.marked("api_caught_up"))
+    if done is not None and done > start:
+        start = done - timedelta(minutes=10)
+    start = max(start, current - timedelta(days=_API_MAX_DAYS))
+    from strix.interface.web.exploit_index import _setting  # noqa: PLC0415 - cycle
+
+    key = os.environ.get("NVD_API_KEY", "").strip() or _setting("nvd_api_key")
+    fetch = get or _api_get
+    stamp = "%Y-%m-%dT%H:%M:%S.000"
+    written, index = 0, 0
+    for page in range(_API_MAX_PAGES):
+        query = urllib.parse.urlencode(
+            {
+                "lastModStartDate": start.astimezone(UTC).strftime(stamp),
+                "lastModEndDate": current.astimezone(UTC).strftime(stamp),
+                "resultsPerPage": _API_PAGE,
+                "startIndex": index,
+            }
+        )
+        if page:
+            sleep(_API_PAUSE[1 if key else 0])
+        data = json.loads(fetch(f"{API_URL}?{query}", {"apiKey": key} if key else {}))
+        items = [i.get("cve") for i in data.get("vulnerabilities") or [] if isinstance(i, dict)]
+        rows, gone = [], []
+        for cve in items:
+            if not isinstance(cve, dict) or not cve.get("id"):
+                continue
+            if str(cve.get("vulnStatus") or "") == "Rejected":
+                gone.append(str(cve["id"]))
+            else:
+                rows.append(to_row(cve))
+        if gone:
+            db.forget(gone)
+        written += db.store(rows) if rows else 0
+        index += len(items)
+        if not items or index >= int(data.get("totalResults") or 0):
+            break
+    db.mark("api_caught_up", current.isoformat(timespec="seconds"))
+    db.mark("feeds_stale_since", fed.isoformat(timespec="seconds"))
+    return written
+
+
+def _parse_time(text: str) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(text).strip())
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def _api_get(url: str, headers: dict[str, str]) -> bytes:
+    """One API request, retried when NVD says to slow down."""
+    for attempt in range(3):
+        request = urllib.request.Request(  # noqa: S310 - fixed https URL
+            url, headers={"User-Agent": USER_AGENT, **headers}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=_TIMEOUT) as response:  # noqa: S310
+                body: bytes = response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in {403, 429, 503} or attempt == 2:
+                raise
+            time.sleep(15 * (attempt + 1))
+        else:
+            return body
+    msg = "unreachable"
+    raise OSError(msg)
 
 
 def load_epss(db: CveDb, *, force: bool = False) -> int:

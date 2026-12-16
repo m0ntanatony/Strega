@@ -249,11 +249,40 @@ class IntegrationSettings(BaseSettings):
         default=None,
         alias="PERPLEXITY_API_KEY",
         repr=False,
+        description=(
+            "Web search for the agents and for CVE write-ups (paid). "
+            "perplexity.ai > Settings > API > Generate. Exa or Perplexity, one is enough."
+        ),
     )
     exa_api_key: str | None = Field(
         default=None,
         alias="EXA_API_KEY",
         repr=False,
+        description=(
+            "Web search for the agents and for CVE write-ups (free monthly credits). "
+            "dashboard.exa.ai > API Keys > Create."
+        ),
+    )
+    github_token: str | None = Field(
+        default=None,
+        alias="STRIX_GITHUB_TOKEN",
+        repr=False,
+        description=(
+            "Exploit search on GitHub: 30 searches a minute instead of 10, and code search for "
+            "exploit files inside other repos. github.com > Settings > Developer settings > "
+            "Personal access tokens > Fine-grained > Generate; Public repositories, no "
+            "permissions. Free."
+        ),
+    )
+    nvd_api_key: str | None = Field(
+        default=None,
+        alias="NVD_API_KEY",
+        repr=False,
+        description=(
+            "Only used when NVD's bulk feeds stall and the CVE tracker catches up from NVD's "
+            "API: ten times faster with a key. nvd.nist.gov/developers/request-an-api-key, "
+            "then the link in the email. Free."
+        ),
     )
     web_search_provider: WebSearchProvider = Field(
         default="auto",

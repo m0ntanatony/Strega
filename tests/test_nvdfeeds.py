@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -170,3 +171,59 @@ def test_epss_is_read_from_the_daily_file(tmp_path: Path, monkeypatch: pytest.Mo
     assert "CVE-2026-0001" in db.epss_for(["CVE-2026-0001"])
     # The same day's file again is not re-applied.
     assert nvdfeeds.load_epss(db) == 0
+
+
+def _api(pages: list[list[dict[str, Any]]], total: int) -> tuple[list[str], Any]:
+    asked: list[str] = []
+
+    def get(url: str, headers: dict[str, str]) -> bytes:
+        asked.append(url)
+        page = pages[len(asked) - 1]
+        assert "apiKey" not in headers
+        return json.dumps(
+            {"totalResults": total, "vulnerabilities": page}
+        ).encode()
+
+    return asked, get
+
+
+def test_stalled_feeds_are_caught_up_from_the_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = CveDb(tmp_path)
+    db.store([cves._row(_cve(9)["cve"])])
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        nvdfeeds, "meta", lambda _name: {"lastModifiedDate": "2026-12-10T10:00:01-05:00"}
+    )
+    monkeypatch.delenv("NVD_API_KEY", raising=False)
+    rejected = _cve(9, vulnStatus="Rejected")
+    asked, get = _api([[_cve(1), _cve(2)], [_cve(3), rejected]], total=4)
+    pauses: list[float] = []
+
+    written = nvdfeeds.catch_up(db, to_row=cves._row, get=get, now=now, sleep=pauses.append)
+
+    assert written == 3
+    assert len(asked) == 2 and "startIndex=2" in asked[1]
+    assert "lastModStartDate=2026-12-10T14%3A00%3A01.000" in asked[0]
+    assert pauses == [6.5], "NVD's keyless limit is 5 requests per 30 seconds"
+    assert db.get("CVE-2026-0009") is None
+    assert db.marked("api_caught_up").startswith("2026-12-16T12:00")
+
+    # The next pass starts where this one ended, not at the stalled feed.
+    later = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+    asked, get = _api([[]], total=0)
+    nvdfeeds.catch_up(db, to_row=cves._row, get=get, now=later, sleep=pauses.append)
+    assert "lastModStartDate=2026-12-16T11%3A50%3A00.000" in asked[0]
+
+
+def test_fresh_feeds_need_no_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        nvdfeeds, "meta", lambda _name: {"lastModifiedDate": "2026-12-16T08:00:00-05:00"}
+    )
+
+    def never(_url: str, _headers: dict[str, str]) -> bytes:
+        raise AssertionError("asked the API while the feeds were current")
+
+    now = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
+    assert nvdfeeds.catch_up(CveDb(tmp_path), to_row=cves._row, get=never, now=now) == 0

@@ -429,6 +429,9 @@ class CveSync:
             state = dict(self._state)
         state["built"] = bool(self.db.marked("built_at"))
         state["synced_at"] = self.db.marked("synced_at") or None
+        # When NVD's feeds stall, the gap comes from its API; say so.
+        state["api_caught_up"] = self.db.marked("api_caught_up") or None
+        state["feeds_stale_since"] = self.db.marked("feeds_stale_since") or None
         if not enabled():
             state["state"] = "off"
         return state
@@ -489,6 +492,13 @@ class CveSync:
             except (OSError, ValueError) as exc:
                 logger.warning("Could not load NVD feed %s: %s", name, exc)
                 failures.append(f"{name}: {exc}")
+        if not self._stop.is_set():
+            self._set(current="NVD API (the feeds are behind)")
+            try:
+                written += nvdfeeds.catch_up(self.db, to_row=_row)
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not catch up from the NVD API: %s", exc)
+                failures.append(f"NVD API: {exc}")
         try:
             nvdfeeds.load_epss(self.db)
         except (OSError, ValueError) as exc:

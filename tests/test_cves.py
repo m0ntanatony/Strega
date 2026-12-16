@@ -503,6 +503,9 @@ def _sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feeds: _Feeds) -> cve
 
     monkeypatch.setattr(nvdfeeds, "load_feed", feeds.load_feed)
     monkeypatch.setattr(nvdfeeds, "load_epss", feeds.load_epss)
+    # Neither the API catch-up nor the exploit indexes go to the network here.
+    monkeypatch.setattr(nvdfeeds, "catch_up", lambda _db, **_: 0)
+    monkeypatch.setattr(cves.exploit_index, "load_all", lambda _db, **_: {})
     return cves.CveTracker(tmp_path).updater
 
 
