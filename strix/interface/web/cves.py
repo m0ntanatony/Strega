@@ -30,7 +30,7 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web import cvedb, exploit_index, nvdfeeds, vendors
+from strix.interface.web import cvedb, exploit_index, nvdfeeds, vendor_lookup, vendors
 from strix.interface.web.feeds import _get_json, enabled
 
 
@@ -523,6 +523,7 @@ class CveTracker:
     def __init__(self, data_dir: Path) -> None:
         self.db = cvedb.CveDb(data_dir)
         self.updater = CveSync(self.db)
+        self.vendors = vendor_lookup.VendorLookup(self.db)
 
     def start(self) -> None:
         self.updater.start()
@@ -619,6 +620,12 @@ class CveTracker:
         when = datetime.now(UTC).isoformat(timespec="seconds")
         self.db.store_pocs(cve, found, when=when)
         return {**_shown(found), "fetched": when, "asked": True}
+
+    def vendor(self, raw: Any) -> dict[str, Any]:
+        """Where to get the product a CVE is about, and the two versions to run."""
+        cve = clean_cve(raw)
+        detail = self.detail(cve)
+        return {"cve": cve, **self.vendors.for_cve(detail, exploits=self.db.exploits_for(cve))}
 
     def osv_fresh(self, raw: Any) -> bool:
         """Would :meth:`osv` answer from what is stored, without asking OSV?"""

@@ -843,7 +843,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path == "/api/runs":
                 self._send_json(HTTPStatus.OK, state.runs_payload())
             elif path in {"/api/cve", "/api/cve/search", "/api/cve/status", "/api/cve/osv",
-                          "/api/cve/exploits", "/api/cve/hunt", "/api/cve/hunts"}:  # fmt: skip
+                          "/api/cve/exploits", "/api/cve/hunt", "/api/cve/hunts",
+                          "/api/cve/vendor"}:  # fmt: skip
                 self._cve_get(path, query)
             elif path in {"/api/research/targets", "/api/research/files", "/api/research/file",
                           "/api/research/log", "/api/research/pocs"}:  # fmt: skip
@@ -1154,6 +1155,15 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 else:
                     self._send_json(HTTPStatus.OK, hunt)
+            elif path == "/api/cve/vendor/project":
+                try:
+                    made = cve_lab.vendor_project(state.lab, state.cves, body.get("cve"))
+                except cves.NotFoundError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                except (LabError, ValueError) as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                else:
+                    self._send_json(HTTPStatus.OK, made)
             elif path == "/api/overview/prefs":
                 self._overview_prefs(body)
             elif path in {"/api/notify/save", "/api/notify/delete", "/api/notify/test",
@@ -1569,6 +1579,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, state.cves.one_day(first("cve")))
                 elif path == "/api/cve/exploits":
                     self._send_json(HTTPStatus.OK, state.cves.exploits(first("cve")))
+                elif path == "/api/cve/vendor":
+                    self._send_json(HTTPStatus.OK, state.cves.vendor(first("cve")))
                 elif path == "/api/cve/hunt":
                     self._send_json(HTTPStatus.OK, {"hunt": state.hunts.get(first("cve"))})
                 elif path == "/api/cve/hunts":

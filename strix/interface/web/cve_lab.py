@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from strix.interface.web.cves import NotFoundError, clean_cve
-from strix.interface.web.lab_projects import LabError, same_repo
+from strix.interface.web.lab_projects import PRODUCT, LabError, normalize_image, same_repo
 from strix.interface.web.research import Store
 from strix.interface.web.research_cve import CveKnowledge
 
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
 
 def _deploy_slots() -> int:
     """How many hunts may have the setup agent building at the same time."""
@@ -141,6 +142,62 @@ def advisory_of(wanted: dict[str, Any]) -> dict[str, Any]:
         "summary": wanted["summary"],
         "details": wanted.get("details", ""),
     }
+
+
+def vendor_project(lab: Lab, tracker: CveTracker, raw: Any) -> dict[str, Any]:
+    """A vendor-build lab project for a closed-source CVE, set up from the lookup.
+
+    The image the lookup found (or the one the model named and Docker Hub
+    confirmed), and the CVE's two versions and links written into the
+    project's install notes, where the setup agent and the operator read them.
+    An existing project for the same image is reused, not duplicated.
+    """
+    info = tracker.vendor(raw)
+    if not info.get("product"):
+        raise NotFoundError("NVD names no affected product for this CVE.")
+    ai = info.get("ai") or {}
+    image = str((info.get("image") or {}).get("name") or ai.get("docker_image") or "")
+    wanted = normalize_image(image) if image else ""
+    project = next(
+        (
+            p
+            for p in lab.projects.all()
+            if wanted
+            and p.get("kind") == PRODUCT
+            and (p.get("deploy") or {}).get("image") == wanted
+        ),
+        None,
+    )
+    created = project is None
+    if project is None:
+        name = str(info["product"]).replace("_", " ").title()
+        body = {"kind": PRODUCT, "name": name[:80], **({"image": image} if image else {})}
+        project = lab.projects.create(body)
+    notes = str(project.get("install_notes") or "")
+    if info["cve"] not in notes:
+        lab.projects.set_notes(project["id"], (notes.rstrip() + "\n\n" + _notes(info)).strip())
+    return {"project": project["id"], "created": created}
+
+
+def _notes(info: dict[str, Any]) -> str:
+    ai = info.get("ai") or {}
+    lines = [f"## {info['cve']}"]
+    if info.get("vulnerable"):
+        lines.append(f"- Vulnerable version: {info['vulnerable']}")
+    if info.get("fixed"):
+        lines.append(f"- First fixed version: {info['fixed']}")
+    if info.get("bounds"):
+        lines.append(f"- NVD's affected ranges: {'; '.join(info['bounds'])}")
+    lines += [f"- {ref['tag']}: {ref['url']}" for ref in info.get("references") or []]
+    if (info.get("vulhub") or {}).get("url"):
+        lines.append(f"- Vulhub environment: {info['vulhub']['url']}")
+    for field, label in (("download_page", "Download page"), ("vendor_site", "Vendor site")):
+        if ai.get(field):
+            lines.append(f"- {label}: {ai[field]}")
+    for field, label in (("install", "Installing"), ("licence", "Licence"), ("notes", "Notes")):
+        if ai.get(field):
+            lines.append(f"- {label} (suggested by the model, check it): {ai[field]}")
+    return "\n".join(lines)
 
 
 class StoppedError(Exception):
@@ -547,4 +604,12 @@ class Hunts:
         return False
 
 
-__all__ = ["Hunts", "advisory_of", "ensure_project", "needs_deploy", "plan", "project_for"]
+__all__ = [
+    "Hunts",
+    "advisory_of",
+    "ensure_project",
+    "needs_deploy",
+    "plan",
+    "project_for",
+    "vendor_project",
+]

@@ -9,6 +9,7 @@ import {
   Flame,
   FlaskConical,
   Loader2,
+  Package,
   Search,
   SlidersHorizontal,
   Swords,
@@ -24,6 +25,8 @@ import {
   fetchCveHunts,
   fetchCveOneDay,
   fetchCveStatus,
+  fetchCveVendor,
+  createCveVendorProject,
   fetchFeed,
   searchCves,
   skipCveHuntDeploy,
@@ -37,11 +40,13 @@ import {
   type CveRow,
   type CveSyncStatus,
   type CuratedExploit,
+  type CveVendor,
   type FeedPayload,
 } from "@/data/serverSource";
 import { Globe } from "@/components/web/Globe";
 import { feedMarkers } from "@/components/web/ExploitFeed";
 import { cn } from "@/lib/utils";
+import { navigateTo } from "@/lib/urlState";
 
 /**
  * The CVE tracker: every published CVE, searched and filtered from this
@@ -1224,16 +1229,7 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
     );
   }
 
-  if (!plan) {
-    return (
-      <section className="rounded-xl border border-[#222] px-4 py-3">
-        <p className="text-xs text-[#888]">
-          No public fixing commit is known for this CVE, so there is no diff to hunt. That is
-          usual for closed-source products.
-        </p>
-      </section>
-    );
-  }
+  if (!plan) return <VendorPanel cve={cve.cve} />;
 
   const start = async () => {
     setBusy(true);
@@ -1606,6 +1602,225 @@ function ExploitRow({
       <span className="min-w-0 flex-1 truncate text-[11px]">{title}</span>
       <span className="shrink-0 text-[10px] text-[#666]">{note}</span>
     </a>
+  );
+}
+
+/**
+ * A closed-source product: no fixing commit, so no diff. What a 1-day needs
+ * instead is the software in two versions; this says where to get it and
+ * which two, and sets up a vendor-build lab project with one click.
+ */
+function VendorPanel({ cve }: { cve: string }) {
+  const [info, setInfo] = useState<CveVendor | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    let timer = 0;
+    setInfo(null);
+    setFailed(false);
+    const load = () => {
+      void fetchCveVendor(cve)
+        .then((data) => {
+          if (!live) return;
+          setInfo(data);
+          // The model is asked in the background; look again until it answers.
+          if (data.ai_state === "working") timer = window.setTimeout(load, 4000);
+        })
+        .catch(() => live && setFailed(true));
+    };
+    load();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [cve]);
+
+  const create = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const made = await createCveVendorProject(cve);
+      navigateTo({ view: "lab", project: made.project, cve: null, run: null, issue: null });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not create the project.");
+      setBusy(false);
+    }
+  };
+
+  if (failed || (info && !info.product && !info.references.length && !info.vulhub)) {
+    return (
+      <section className="rounded-xl border border-[#222] px-4 py-3">
+        <p className="text-xs text-[#888]">
+          No public fixing commit is known for this CVE, and NVD names no product to look up.
+        </p>
+      </section>
+    );
+  }
+  if (!info) {
+    return (
+      <section className="flex items-center gap-3 rounded-xl border border-[#222] px-4 py-3.5" aria-label="Looking up the product">
+        <Package className="h-4 w-4 shrink-0 text-[#555]" aria-hidden="true" />
+        <div className="flex-1 space-y-1.5">
+          <Bone className="h-3 w-52" />
+          <Bone className="h-2.5 w-80 max-w-full" />
+        </div>
+      </section>
+    );
+  }
+
+  const ai = info.ai ?? null;
+  const image = info.image ?? null;
+  const runnable = Boolean(image || ai?.docker_image);
+  const product = (info.product ?? "").replace(/_/g, " ");
+
+  return (
+    <section className="rounded-xl border border-[#262626] bg-[rgba(255,255,255,0.02)] px-4 py-3.5">
+      <div className="flex flex-wrap items-start gap-3">
+        <Package className="mt-0.5 h-4 w-4 shrink-0 text-[#888]" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-medium text-white">
+            Vendor product{product && <span className="font-normal text-[#999]"> · {info.vendor} {product}</span>}
+          </p>
+          <p className="mt-0.5 text-[11px] text-[#777]">
+            No fixing commit to diff, so a 1-day here runs the vulnerable and the fixed version side by side.
+          </p>
+        </div>
+        {info.product && (
+          <button
+            type="button"
+            onClick={() => void create()}
+            disabled={busy}
+            title="A vendor-build project in the research lab, with these versions and links in its notes"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
+          >
+            {busy && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+            Create lab project
+          </button>
+        )}
+      </div>
+
+      <dl className="mt-3 grid gap-x-6 gap-y-1.5 text-[11px] sm:grid-cols-[120px_1fr]">
+        {image ? (
+          <>
+            <dt className="text-[#666]">Docker image</dt>
+            <dd className="text-[#ccc]">
+              <a href={image.url} target="_blank" rel="noreferrer noopener" className="font-mono hover:underline">
+                {image.name}
+              </a>
+              <span className="text-[#666]"> · {image.official ? "official" : "the vendor's own"}</span>
+            </dd>
+            <dt className="text-[#666]">Versions</dt>
+            <dd className="text-[#ccc]">
+              {info.vulnerable ? (
+                <>
+                  vulnerable <span className="font-mono text-rose-300">{info.vulnerable}</span>
+                  {info.fixed ? (
+                    <>
+                      {" "}· fixed <span className="font-mono text-emerald-300">{info.fixed}</span>
+                    </>
+                  ) : (
+                    <span className="text-[#777]"> · no fixed version on Docker Hub yet</span>
+                  )}
+                </>
+              ) : (
+                <span className="text-[#777]">
+                  no tag on Docker Hub falls in the affected range ({(info.bounds ?? []).join("; ") || "unknown"})
+                </span>
+              )}
+            </dd>
+          </>
+        ) : (
+          info.product && (
+            <>
+              <dt className="text-[#666]">Docker image</dt>
+              <dd className="text-[#777]">
+                {ai?.docker_image ? (
+                  <span className="font-mono text-[#ccc]">{ai.docker_image}</span>
+                ) : (
+                  "none from the vendor on Docker Hub"
+                )}
+              </dd>
+            </>
+          )
+        )}
+        {info.vulhub && (
+          <>
+            <dt className="text-[#666]">Vulhub</dt>
+            <dd>
+              <a href={info.vulhub.url} target="_blank" rel="noreferrer noopener" className="text-sky-300 hover:underline">
+                {info.vulhub.ref}
+              </a>
+              <span className="text-[#666]"> · the vulnerable version as docker-compose</span>
+            </dd>
+          </>
+        )}
+        {info.references.length > 0 && (
+          <>
+            <dt className="text-[#666]">From the vendor</dt>
+            <dd className="min-w-0 space-y-0.5">
+              {info.references.slice(0, 4).map((ref) => (
+                <a
+                  key={ref.url}
+                  href={ref.url}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="flex min-w-0 items-baseline gap-2 text-sky-300/90 hover:text-sky-200"
+                >
+                  <span className="shrink-0 text-[10px] text-[#666]">{ref.tag}</span>
+                  <span className="truncate">{ref.url}</span>
+                </a>
+              ))}
+            </dd>
+          </>
+        )}
+        {ai?.download_page && (
+          <>
+            <dt className="text-[#666]">Download</dt>
+            <dd className="min-w-0 truncate">
+              <a href={ai.download_page} target="_blank" rel="noreferrer noopener" className="text-sky-300 hover:underline">
+                {ai.download_page}
+              </a>
+            </dd>
+          </>
+        )}
+        {ai?.install && (
+          <>
+            <dt className="text-[#666]">Installing</dt>
+            <dd className="text-[#aaa]">{ai.install}</dd>
+          </>
+        )}
+        {ai?.licence && (
+          <>
+            <dt className="text-[#666]">Licence</dt>
+            <dd className="text-[#aaa]">{ai.licence}</dd>
+          </>
+        )}
+      </dl>
+
+      {info.ai_state === "working" && (
+        <p className="mt-3 flex items-center gap-1.5 text-[11px] text-[#888]">
+          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+          Nothing on Docker Hub: asking the model where this product can be had…
+        </p>
+      )}
+      {ai && (ai.install || ai.licence || ai.download_page) && (
+        <p className="mt-2 text-[10px] text-[#666]">
+          Download page, install and licence notes were suggested by the model. Its links were checked; the rest was not.
+        </p>
+      )}
+      {info.ai_state?.startsWith("failed") && !runnable && (
+        <p className="mt-3 text-[11px] text-[#777]">The model could not help ({info.ai_state.slice(8)}). Upload the installer in the lab project instead.</p>
+      )}
+      {!runnable && !info.vulhub && info.ai_state !== "working" && info.product && (
+        <p className="mt-3 text-[11px] text-[#777]">
+          No image to pull: create the project, then upload the vendor&rsquo;s archive or copy it into the server&rsquo;s inbox.
+        </p>
+      )}
+      {error && <p className="mt-2 text-[11px] text-rose-300">{error}</p>}
+    </section>
   );
 }
 

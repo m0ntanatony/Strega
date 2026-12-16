@@ -141,6 +141,13 @@ CREATE TABLE IF NOT EXISTS exploits (
 ) WITHOUT ROWID;
 -- Every CVE with at least one proof-of-concept repository on GitHub.
 CREATE TABLE IF NOT EXISTS poc_index (cve TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Where a closed-source product can be had (see vendor_lookup), per product.
+CREATE TABLE IF NOT EXISTS product_info (
+    vendor  TEXT NOT NULL,
+    product TEXT NOT NULL,
+    found   TEXT,
+    PRIMARY KEY (vendor, product)
+) WITHOUT ROWID;
 """
 
 # Columns the list view needs, plus the three badges, in one query.
@@ -474,6 +481,28 @@ class CveDb:
         with self._reader() as db:
             found = db.execute("SELECT 1 FROM poc_index WHERE cve = ?", (cve,)).fetchone()
         return found is not None
+
+    def product_info(self, vendor: str, product: str) -> dict[str, Any] | None:
+        with self._reader() as db:
+            row = db.execute(
+                "SELECT found FROM product_info WHERE vendor = ? AND product = ?", (vendor, product)
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            found = json.loads(row[0] or "{}")
+        except ValueError:
+            return None
+        return found if isinstance(found, dict) else None
+
+    def store_product_info(self, vendor: str, product: str, found: dict[str, Any]) -> None:
+        self._wrote()
+        db = self._connect()
+        with self._lock, db:
+            db.execute(
+                "INSERT OR REPLACE INTO product_info (vendor, product, found) VALUES (?, ?, ?)",
+                (vendor, product, json.dumps(found)),
+            )
 
     def store_epss(self, scores: dict[str, dict[str, float]]) -> int:
         """Add or update a handful of scores."""

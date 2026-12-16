@@ -1089,6 +1089,41 @@ export interface CveExploits {
   references: { url: string; tags: string[] }[];
 }
 
+/** Where a closed-source product can be had, and the two versions a 1-day runs. */
+export interface CveVendor {
+  cve: string;
+  vendor?: string;
+  product: string | null;
+  bounds?: string[];
+  references: { url: string; tag: string }[];
+  vulhub: { url: string; ref: string } | null;
+  image?: { name: string; url: string; official: boolean; pulls: number } | null;
+  vulnerable?: string;
+  fixed?: string;
+  ai?: {
+    vendor_site?: string;
+    download_page?: string;
+    docker_image?: string;
+    install?: string;
+    licence?: string;
+    notes?: string;
+  } | null;
+  /** "", "working", "done", "failed: …" or "skipped: …". */
+  ai_state?: string;
+  checked?: string;
+}
+
+export async function fetchCveVendor(cve: string): Promise<CveVendor> {
+  return (await getJson("/api/cve/vendor?cve=" + encodeURIComponent(cve))) as CveVendor;
+}
+
+/** A vendor-build lab project for this CVE, set up from the lookup. */
+export async function createCveVendorProject(cve: string): Promise<{ project: string; created: boolean }> {
+  const reply = await postJson("/api/cve/vendor/project", { cve });
+  if (!reply.ok) throw new Error(String((reply.data as { error?: string }).error ?? "Could not create the project."));
+  return reply.data as { project: string; created: boolean };
+}
+
 /** What somebody has already written for this CVE: a template, PoCs, links. */
 export async function fetchCveExploits(cve: string): Promise<CveExploits> {
   return (await getJson("/api/cve/exploits?cve=" + encodeURIComponent(cve))) as CveExploits;
