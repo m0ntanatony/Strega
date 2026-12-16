@@ -125,11 +125,14 @@ def test_a_campaigns_runs_all_count(jobs: FakeJobs) -> None:
     assert Ledger(jobs).tally().total.cost == pytest.approx(12.0)
 
 
-def test_nothing_lab_started_runs_without_a_limit(tmp_path: Path, jobs: FakeJobs) -> None:
+def test_no_limit_written_means_no_limit(tmp_path: Path, jobs: FakeJobs) -> None:
+    """An instance on local models spends nothing; it should not sit idle."""
+    now = datetime.now(UTC)
+    add_run(jobs, "big", started=now, cost=10_000.0, lab={"kind": "zero_day"})
     limit = Limit(tmp_path)
 
     assert limit.get() is None
-    assert "No monthly limit is set" in limit.check(Ledger(jobs))
+    assert limit.check(Ledger(jobs)) == "", "nothing is refused when nobody set a ceiling"
 
 
 def test_the_limit_stops_work_once_it_is_reached(tmp_path: Path, jobs: FakeJobs) -> None:

@@ -311,11 +311,7 @@ class Overview:
             {
                 "kind": "limit",
                 "tone": "warn",
-                "title": (
-                    "No monthly limit is set"
-                    if "No monthly limit" in reason
-                    else "This month's limit is reached"
-                ),
+                "title": "This month's limit is reached",
                 "detail": reason,
                 "action": "settings",
             }

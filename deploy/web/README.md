@@ -209,11 +209,13 @@ limit, with what the month is on pace to reach.
 
 ### The monthly limit
 
-Set it on the cost card. Until you do, **the lab starts nothing by itself** --
-not a commit watch, not a scheduled campaign, not an approved reproduction.
-An instance that runs while nobody is watching should not be able to spend
-without being told how much. Active scans you start yourself are never refused
-by the limit, but they count towards it.
+Optional. **No limit written means no limit**: on local models a token costs
+nothing, and the lab should simply work. When there is money to protect, set
+one on the cost card (**Set a limit**); once the month reaches it, nothing the
+lab starts by itself -- a commit watch, a scheduled campaign, an approved
+reproduction -- begins until the month turns or the limit is raised. Active
+scans you start yourself are never refused by the limit, but they count
+towards it.
 
 Everything a run costs is read from its own record, so a scheduled campaign's
 map, area reviews and verify runs all count -- which they did not before.

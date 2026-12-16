@@ -240,17 +240,26 @@ function NeedsYouCard({
 }
 
 /** Spend for the chosen period, and the month against its limit. */
+type PrefChanges = {
+  unit?: string;
+  period?: string;
+  limit?: number | null;
+  limit_unit?: string;
+};
+
 function CostCard({
   payload,
   onPrefs,
 }: {
   payload: OverviewPayload;
-  onPrefs: (changes: { unit?: string; period?: string }) => void;
+  onPrefs: (changes: PrefChanges) => void;
 }) {
   const spend = payload.spend;
   const unit = spend.unit;
   const limit = spend.limit;
   const used = limit ? Math.min(100, (spend.month_total / limit.amount) * 100) : 0;
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
   return (
     <Card className="h-full px-4 py-4">
       <div className="mb-3.5 flex items-center justify-between">
@@ -300,14 +309,66 @@ function CostCard({
             style={{ width: used + "%" }}
           />
         </div>
-        <p className="text-[12px] text-[#777]">
-          {limit
-            ? "On pace for " +
-              amount(spend.projection, unit) +
-              " · nothing new starts past " +
-              amount(limit.amount, limit.unit)
-            : "No limit set — the lab starts nothing by itself until there is one."}
-        </p>
+        {editing ? (
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const value = Number(draft.replace(/[\s,$]/g, ""));
+              onPrefs({ limit: value > 0 ? value : null, limit_unit: unit });
+              setEditing(false);
+            }}
+          >
+            <input
+              autoFocus
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              inputMode="decimal"
+              placeholder={unit === "usd" ? "Monthly limit in USD" : "Monthly limit in tokens"}
+              className="min-w-0 flex-1 rounded-md border border-white/[0.1] bg-black px-2 py-1 text-[12px] text-[#ededed] tabular-nums outline-none focus:border-white/30"
+            />
+            <button type="submit" className="text-[12px] text-[#ededed] hover:text-white">
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="text-[12px] text-[#777] hover:text-[#aaa]"
+            >
+              Cancel
+            </button>
+          </form>
+        ) : (
+          <p className="flex flex-wrap items-baseline gap-x-2 text-[12px] text-[#777]">
+            <span>
+              {limit
+                ? "On pace for " +
+                  amount(spend.projection, unit) +
+                  " · nothing new starts past " +
+                  amount(limit.amount, limit.unit)
+                : "No limit — the lab runs as much as it needs."}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setDraft(limit && limit.unit === unit ? String(limit.amount) : "");
+                setEditing(true);
+              }}
+              className="text-[#aaa] underline-offset-2 hover:text-[#ededed] hover:underline"
+            >
+              {limit ? "Change" : "Set a limit"}
+            </button>
+            {limit && (
+              <button
+                type="button"
+                onClick={() => onPrefs({ limit: null })}
+                className="text-[#aaa] underline-offset-2 hover:text-[#ededed] hover:underline"
+              >
+                Remove
+              </button>
+            )}
+          </p>
+        )}
       </div>
     </Card>
   );
@@ -546,7 +607,7 @@ export function OverviewView({
   }, [load]);
 
   const onPrefs = useCallback(
-    async (changes: { unit?: string; period?: string }) => {
+    async (changes: PrefChanges) => {
       try {
         await saveOverviewPrefs(changes);
         await load();

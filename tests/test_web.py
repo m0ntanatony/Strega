@@ -1919,8 +1919,8 @@ def test_the_overview_is_served_and_the_cost_card_remembers_its_choices(
     assert status == 200, page
     assert page["prefs"] == {"unit": "usd", "period": "7d"}
     assert page["spend"]["limit"] is None
-    assert any(item["kind"] == "limit" for item in page["needs_you"]), (
-        "with no limit set, the first thing it says is that nothing will run"
+    assert not any(item["kind"] == "limit" for item in page["needs_you"]), (
+        "no limit is not a problem to report: it means no limit"
     )
 
     status, saved, _ = client.request(

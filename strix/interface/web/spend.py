@@ -274,13 +274,16 @@ class Limit:
 
         Active scans are the operator's own decision and are never refused
         here; everything the lab starts on its own goes through this.
+
+        No limit written means no limit. An instance on local models spends
+        nothing per token, and refusing to work until somebody types a dollar
+        figure made it sit idle from the day it was deployed -- the operator
+        had to discover, by its silence, a setting there was no field for.
+        A limit is something you add when there is money to protect.
         """
         status = self.status(ledger, now=now)
         if status["limit"] is None:
-            return (
-                "No monthly limit is set. Nothing the lab starts by itself will run until "
-                "one is, so an unattended instance cannot spend without being told how much."
-            )
+            return ""
         if status["reached"]:
             unit = status["limit"]["unit"]
             shown = (

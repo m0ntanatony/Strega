@@ -1737,10 +1737,10 @@ def test_the_clock_will_not_spend_past_the_months_limit(
     assert any("limit is reached" in str(entry.get("message")) for entry in history), history
 
 
-def test_without_a_limit_the_lab_starts_nothing_by_itself(
+def test_without_a_limit_the_lab_runs_on_its_own(
     lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
 ) -> None:
-    """The safe default for an instance that runs while nobody watches."""
+    """No limit written means no limit: local models cost nothing per token."""
     client, state, _ = lab_web
     project_id = _add_project(client, upstream)
     client.post(
@@ -1749,11 +1749,7 @@ def test_without_a_limit_the_lab_starts_nothing_by_itself(
     )
     state.limit.set(None)
 
-    state.watcher.tick()
-
-    assert state.campaigns.all() == []
-    history = (state.lab.projects.require(project_id).get("watch") or {}).get("history") or []
-    assert any("No monthly limit" in str(entry.get("message")) for entry in history), history
+    assert state.watcher._limit_blocked() == ""  # noqa: SLF001 - the gate is the subject
 
 
 def test_an_unset_policy_keeps_doing_what_it_did(
