@@ -680,6 +680,8 @@ class JobManager:
         logger.info("launched scan %s (pid %d)", name, proc.pid)
 
     def _reap(self, name: str, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            reaped = self._reaped.get(name)
         code = proc.wait()
         try:
             job = self.read_job(name) or {}
@@ -702,10 +704,13 @@ class JobManager:
         try:
             self._run_exit_hooks(name)
         finally:
+            # Only this scan's own signal: a hook (the goal keeper) may have
+            # resumed the run already, and the resumed scan has its own.
             with self._lock:
-                done = self._reaped.pop(name, None)
-            if done is not None:
-                done.set()
+                if reaped is not None and self._reaped.get(name) is reaped:
+                    self._reaped.pop(name, None)
+            if reaped is not None:
+                reaped.set()
 
     def _run_exit_hooks(self, name: str) -> None:
         for hook in list(self.exit_hooks):

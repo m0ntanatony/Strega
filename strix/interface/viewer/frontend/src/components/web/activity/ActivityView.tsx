@@ -136,9 +136,12 @@ export function ActivityView({
     return () => document.removeEventListener("keydown", onKey);
   }, [setLevel, fullscreen]);
 
-  // Fill the window below where the view starts.
+  // Fill the window below where the view starts. Measured again when the
+  // frame first appears: it is not there while the transcript loads (or
+  // before a live run's first agent), and a measure on mount finds nothing.
   const frame = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(640);
+  const framed = root != null;
   useLayoutEffect(() => {
     const measure = () => {
       const el = frame.current;
@@ -154,7 +157,7 @@ export function ActivityView({
       observer.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, []);
+  }, [framed]);
 
   const drag = useRef(0);
   const panelOpen = active != null && tabs.length > 0;
