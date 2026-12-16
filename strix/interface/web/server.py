@@ -63,6 +63,7 @@ from strix.interface.web import (
     scan_memory,
     settings_store,
     stops,
+    transcripts,
 )
 from strix.interface.web.attention import Attention
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
@@ -905,6 +906,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 status, payload = lab_routes.handle_get(state.lab, state.campaigns, path, query)
                 self._send_json(status, payload)
             elif path in {"/api/run", "/api/vulnerabilities", "/api/report", "/api/transcript",
+                          "/api/transcript/event", "/api/transcript/image",
                           "/api/approvals", "/api/agents", "/api/report/download",
                           "/api/traffic", "/api/traffic/item", "/api/traffic/raw",
                           "/api/evidence", "/api/files", "/api/files/content",
@@ -933,7 +935,10 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"markdown": state.report(run_dir)})
             elif path == "/api/transcript":
                 cursor = (query.get("cursor") or [""])[0] or None
-                self._send_json_body(HTTPStatus.OK, state.transcripts.body(run_dir, cursor))
+                body = state.transcripts.body(run_dir, cursor, light=True)
+                self._send_json_body(HTTPStatus.OK, body)
+            elif path in {"/api/transcript/event", "/api/transcript/image"}:
+                self._transcript_part(run_dir, path, query)
             elif path == "/api/approvals":
                 try:
                     payload = call_control(run_dir, "/approvals", timeout=6)
@@ -954,6 +959,32 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._evidence_file(run_dir, (query.get("file") or [""])[0])
             else:
                 self._download(run_dir, (query.get("format") or ["pdf"])[0])
+
+        def _transcript_part(self, run_dir: Path, path: str, query: dict[str, list[str]]) -> None:
+            """A tool result the transcript cut short, whole; or an image in one."""
+            event = (query.get("event") or [""])[0]
+            try:
+                result = state.transcripts.event_result(run_dir, event)
+            except KeyError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown event"})
+                return
+            if path == "/api/transcript/event":
+                self._send_json(HTTPStatus.OK, {"result": result})
+                return
+            image = transcripts.image_at(result, (query.get("path") or [""])[0])
+            if image is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no image there"})
+                return
+            kind, data = image
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            # A run's past output never changes, and it is private to this server.
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self._timing()
+            self.end_headers()
+            self.wfile.write(data)
 
         def _traffic(self, run_dir: Path, path: str, query: dict[str, list[str]]) -> None:
             def arg(name: str) -> str:

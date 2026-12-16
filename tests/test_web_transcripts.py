@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,11 @@ from strix.interface.web.transcripts import TranscriptCache
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from strix.interface.web.server import WebState
+    from tests.test_web import Client
+
+from tests.test_web import config_file, fake_scan, web  # noqa: F401 - fixtures
 
 
 ROOT, CHILD = "root0001", "child002"
@@ -205,3 +211,105 @@ def test_a_broken_engine_internal_falls_back_to_the_full_rebuild(
     assert _normalized(payload) == _normalized(build_run_state(run.dir))
     chat = [e["data"].get("content") for e in payload["events"] if e["type"] == "chat"]
     assert chat == ["Test the login form", "hello"]
+
+
+# -- what the browser gets: big results as previews --------------------------------------
+
+
+def test_a_big_result_travels_as_a_preview_and_comes_back_whole(tmp_path: Path) -> None:
+    run = Run(tmp_path / "run")
+    run.agent(ROOT, "Root", None)
+    output = "first line\n" + "x" * 50_000 + "\nProcess exited with code 0"
+    call = _call("c1", "terminal_execute", {"command": "ls"})
+    run.add(ROOT, _user("go"), call, _output("c1", output))
+    cache = TranscriptCache()
+
+    light = json.loads(cache.body(run.dir, light=True))
+    tool = next(e for e in light["events"] if e["type"] == "tool")
+    preview = tool["data"]["result"]
+    assert len(json.dumps(preview)) < 2_000
+    # The start and the end survive: that is where an exit code or an error is.
+    assert "first line" in str(preview) and "Process exited with code 0" in str(preview)
+    assert "characters not loaded" in str(preview)
+    assert tool["data"]["cut"] > 50_000
+    assert tool["data"]["full"] == f"/api/transcript/event?run=run&event={tool['id']}"
+
+    assert cache.event_result(run.dir, tool["id"]) == output
+    # Everything else still gets the whole thing.
+    whole = cache.payload(run.dir)
+    assert next(e for e in whole["events"] if e["type"] == "tool")["data"]["result"] == output
+
+
+def test_a_small_result_is_sent_as_it_is(tmp_path: Path) -> None:
+    run = Run(tmp_path / "run")
+    run.agent(ROOT, "Root", None)
+    call = _call("c1", "terminal_execute", {"command": "id"})
+    run.add(ROOT, _user("go"), call, _output("c1", "uid=0"))
+    light = json.loads(TranscriptCache().body(run.dir, light=True))
+    tool = next(e for e in light["events"] if e["type"] == "tool")
+    assert tool["data"]["result"] == "uid=0"
+    assert "cut" not in tool["data"] and "full" not in tool["data"]
+
+
+def test_an_image_in_a_result_becomes_a_link_to_it(tmp_path: Path) -> None:
+    run = Run(tmp_path / "run")
+    run.agent(ROOT, "Root", None)
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 6_000
+    shot = "data:image/png;base64," + base64.b64encode(png).decode()
+    run.add(
+        ROOT,
+        _user("go"),
+        _call("c1", "browser_action", {"action": "screenshot"}),
+        _output("c1", json.dumps({"screenshot": shot, "url": "http://app/"})),
+    )
+    cache = TranscriptCache()
+    tool = next(
+        e for e in json.loads(cache.body(run.dir, light=True))["events"] if e["type"] == "tool"
+    )
+    link = tool["data"]["result"]["screenshot"]
+    assert link.startswith("/api/transcript/image?") and link.endswith("&path=screenshot")
+    assert tool["data"]["result"]["url"] == "http://app/"
+
+    found = transcripts.image_at(cache.event_result(run.dir, tool["id"]), "screenshot")
+    assert found == ("image/png", png)
+    assert transcripts.image_at({"x": "not an image"}, "x") is None
+    assert transcripts.image_at({"x": "data:image/svg+xml;base64,PHN2Zz4="}, "x") is None
+
+
+def test_an_unknown_event_is_a_key_error(tmp_path: Path) -> None:
+    run = Run(tmp_path / "run")
+    run.agent(ROOT, "Root", None)
+    run.add(ROOT, _user("go"))
+    with pytest.raises(KeyError):
+        TranscriptCache().event_result(run.dir, "tool_999")
+
+
+def test_the_routes_serve_a_cut_result_and_its_image(
+    web: tuple[Client, WebState],  # noqa: F811 - the fixture
+) -> None:
+    client, state = web
+    run = Run(state.data_dir / "strix_runs" / "shots")
+    run.agent(ROOT, "Root", None)
+    png = b"\x89PNG\r\n\x1a\n" + b"\x01" * 4_000
+    shot = "data:image/png;base64," + base64.b64encode(png).decode()
+    body = json.dumps({"screenshot": shot, "html": "<p>" * 3_000})
+    call = _call("c1", "browser_action", {"action": "goto"})
+    run.add(ROOT, _user("go"), call, _output("c1", body))
+    # Signed out, none of it is served.
+    assert client.request("/api/transcript/event?run=shots&event=tool_1")[0] == 401
+    client.login()
+
+    status, transcript = client.get("/api/transcript?run=shots")
+    assert status == 200
+    tool = next(e for e in transcript["events"] if e["type"] == "tool")
+    assert "data:image" not in json.dumps(tool)
+
+    status, full = client.get(tool["data"]["full"])
+    assert status == 200
+    assert full["result"]["screenshot"] == shot
+    status, raw, headers = client.request(tool["data"]["result"]["screenshot"])
+    assert status == 200
+    assert raw == png and headers["Content-Type"] == "image/png"
+    assert client.get("/api/transcript/event?run=shots&event=tool_999")[0] == 404
+    not_an_image = f"/api/transcript/image?run=shots&event={tool['id']}&path=html"
+    assert client.request(not_an_image)[0] == 404

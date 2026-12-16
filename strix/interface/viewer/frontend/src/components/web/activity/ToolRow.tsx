@@ -5,6 +5,7 @@ import type { ToolRendererProps } from "@/types/events";
 import { asOptionalString, asRecord, coerce, SafeToolRenderer } from "@/components/live/AgentTranscript";
 import { getToolIcon } from "@/components/live/tool-renderers";
 import { cn } from "@/lib/utils";
+import { useFullResult } from "@/lib/useFullResult";
 import { summarizeTool } from "./toolSummary";
 
 export function toolStatus(event: TranscriptEvent): "running" | "failed" | "error" | "completed" {
@@ -23,18 +24,31 @@ export function clock(ts: string | undefined): string {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-/** The full renderer of a tool call, as the agent transcript shows it. */
+/**
+ * The full renderer of a tool call, as the agent transcript shows it. A big
+ * result came with the transcript as a preview; the whole one is fetched now,
+ * when somebody actually opened the row.
+ */
 export function ToolDetail({ event }: { event: TranscriptEvent }) {
   const status = String(event.data?.status ?? "completed");
+  const { result, loading, error } = useFullResult(event);
   return (
-    <SafeToolRenderer
-      toolName={String(event.data?.tool_name ?? "tool")}
-      mcpConnection={asOptionalString(event.data?.mcp_connection)}
-      mcpTool={asOptionalString(event.data?.mcp_tool)}
-      args={asRecord(event.data?.args)}
-      result={coerce(event.data?.result) ?? null}
-      status={status as ToolRendererProps["status"]}
-    />
+    <>
+      <SafeToolRenderer
+        toolName={String(event.data?.tool_name ?? "tool")}
+        mcpConnection={asOptionalString(event.data?.mcp_connection)}
+        mcpTool={asOptionalString(event.data?.mcp_tool)}
+        args={asRecord(event.data?.args)}
+        result={coerce(result) ?? null}
+        status={status as ToolRendererProps["status"]}
+      />
+      {loading && (
+        <p className="mt-1 flex items-center gap-1.5 text-[11px] text-[#666]">
+          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> Loading the full output…
+        </p>
+      )}
+      {error && <p className="mt-1 text-[11px] text-rose-300/80">Showing a preview: {error}</p>}
+    </>
   );
 }
 

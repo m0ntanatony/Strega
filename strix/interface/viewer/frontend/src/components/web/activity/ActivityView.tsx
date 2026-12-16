@@ -161,6 +161,13 @@ export function ActivityView({
   const showGraph = index.byId.size > 1;
   const running = [...index.byId.values()].filter((a) => isLive(a.status)).length;
 
+  if (!root && run.transcriptPending) {
+    return (
+      <p className="flex items-center justify-center gap-2 rounded-xl border border-[#222] p-8 text-sm text-[#888]">
+        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Loading the agents&rsquo; activity…
+      </p>
+    );
+  }
   if (!root) {
     return (
       <p className="rounded-xl border border-[#222] p-8 text-center text-sm text-[#888]">

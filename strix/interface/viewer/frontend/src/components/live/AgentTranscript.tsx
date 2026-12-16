@@ -1,9 +1,10 @@
-import { Component, useMemo, type ReactNode } from "react";
+import { Component, useMemo, useState, type ReactNode } from "react";
 import { Brain, Bot } from "lucide-react";
 import { getToolRenderer, getToolIcon } from "./tool-renderers";
 import ChatBubble from "./tool-renderers/ChatBubble";
 import type { ToolRendererProps, AgentNode as GraphAgentNode } from "@/types/events";
 import type { TranscriptAgent, TranscriptEvent } from "@/data/serverSource";
+import { useFullResult } from "@/lib/useFullResult";
 
 /* ---------- Error boundary so one bad event never blanks the transcript ---------- */
 class RendererErrorBoundary extends Component<
@@ -278,15 +279,12 @@ export function AgentTranscript({
                 </div>
                 <div className="flex-1 min-w-0 pt-[5px] pb-6">
                   {isTool ? (
-                    <SafeToolRenderer
+                    <TranscriptTool
+                      event={event}
                       toolName={toolName}
                       mcpConnection={mcpConnection}
                       mcpTool={mcpTool}
-                      args={asRecord(event.data?.args)}
-                      result={coerce(event.data?.result) ?? null}
-                      status={
-                        status as ToolRendererProps["status"]
-                      }
+                      status={status as ToolRendererProps["status"]}
                     />
                   ) : (
                     <ChatBubble
@@ -301,5 +299,51 @@ export function AgentTranscript({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * A tool call in the full transcript. Every card here is drawn open, so a big
+ * result stays the preview the transcript carried until somebody asks for the
+ * rest: fetching hundreds of them unasked is what made a long run slow.
+ */
+function TranscriptTool({
+  event,
+  toolName,
+  mcpConnection,
+  mcpTool,
+  status,
+}: {
+  event: TranscriptEvent;
+  toolName: string;
+  mcpConnection: string | null | undefined;
+  mcpTool: string | null | undefined;
+  status: ToolRendererProps["status"];
+}) {
+  const [wanted, setWanted] = useState(false);
+  const { result, loading, error } = useFullResult(event, wanted);
+  const cut = typeof event.data?.cut === "number" ? event.data.cut : 0;
+  return (
+    <>
+      <SafeToolRenderer
+        toolName={toolName}
+        mcpConnection={mcpConnection ?? undefined}
+        mcpTool={mcpTool ?? undefined}
+        args={asRecord(event.data?.args)}
+        result={coerce(result) ?? null}
+        status={status}
+      />
+      {cut > 0 && !wanted && (
+        <button
+          type="button"
+          onClick={() => setWanted(true)}
+          className="mt-1 text-[11px] text-[#777] underline-offset-2 hover:text-[#bbb] hover:underline"
+        >
+          Full output ({Math.max(1, Math.round(cut / 1024))} KB)
+        </button>
+      )}
+      {loading && <p className="mt-1 text-[11px] text-[#666]">Loading the full output…</p>}
+      {error && <p className="mt-1 text-[11px] text-rose-300/80">Showing a preview: {error}</p>}
+    </>
   );
 }

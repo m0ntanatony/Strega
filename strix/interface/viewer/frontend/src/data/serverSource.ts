@@ -117,6 +117,8 @@ export interface LoadedRun {
   vulnerabilities: Vulnerability[];
   reportMarkdown: string | null;
   transcript: Transcript;
+  /** The transcript is still on its way: the rest of the run is already shown. */
+  transcriptPending?: boolean;
 }
 
 // The run the UI is looking at, for calls (like steering) made deep inside
@@ -196,6 +198,35 @@ export async function fetchTranscript(runName?: string | null, cursor?: string |
 }
 
 /**
+ * A tool result the transcript sent only as a preview, whole. The server cuts
+ * results over a size limit (a deep scan's would be tens of MB) and names in
+ * ``data.full`` where the rest is; a row fetches it when it is opened. Kept by
+ * URL and version, so opening the same row again costs nothing.
+ */
+const fullResults = new Map<string, unknown>();
+
+export function fullResultKey(event: TranscriptEvent): string | null {
+  const full = event.data?.full;
+  return typeof full === "string" && full.startsWith("/api/transcript/event?") ? `${full}#${event.version}` : null;
+}
+
+export function heldFullResult(event: TranscriptEvent): { found: boolean; result?: unknown } {
+  const key = fullResultKey(event);
+  return key && fullResults.has(key) ? { found: true, result: fullResults.get(key) } : { found: false };
+}
+
+export async function fetchFullResult(event: TranscriptEvent): Promise<unknown> {
+  const key = fullResultKey(event);
+  if (!key) return event.data?.result;
+  if (fullResults.has(key)) return fullResults.get(key);
+  const data = (await getJson(String(event.data?.full))) as { result?: unknown };
+  fullResults.set(key, data.result);
+  // A long session opens hundreds of rows; keep the most recent ones.
+  if (fullResults.size > 300) fullResults.delete(fullResults.keys().next().value as string);
+  return data.result;
+}
+
+/**
  * Apply an answer to the transcript held so far. A delta replaces the events it
  * names and appends new ones; when nothing changed the old object is kept, so
  * views built from it are not recomputed on every poll.
@@ -222,6 +253,28 @@ export function mergeTranscript(prev: Transcript | null | undefined, next: Trans
     events,
     approval_history: historySame ? prev.approval_history : next.approval_history,
     cursor: next.cursor,
+  };
+}
+
+/**
+ * Everything about a run except its transcript, which on a long scan is by
+ * far the biggest answer: the summary, findings and report are shown while it
+ * is still coming.
+ */
+export async function fetchRunCore(runName?: string | null): Promise<LoadedRun> {
+  const { summary, raw, finished } = await fetchRunSummary(runName);
+  const [vulnerabilities, reportMarkdown] = await Promise.all([
+    fetchVulnerabilities(summary.runId, runName).catch(() => [] as Vulnerability[]),
+    fetchReportMarkdown(runName).catch(() => null),
+  ]);
+  return {
+    summary,
+    raw,
+    finished,
+    vulnerabilities,
+    reportMarkdown,
+    transcript: { agents: [], events: [] },
+    transcriptPending: true,
   };
 }
 

@@ -30,7 +30,7 @@ import { ScanPromptComposer } from "@/components/live/ScanPromptComposer";
 import { readParam, writeParams } from "@/lib/urlState";
 import { severityCounts, type ParsedRunSummary } from "@/lib/local-run-parser";
 import {
-  fetchAll,
+  fetchRunCore,
   fetchAuthStatus,
   fetchCapabilities,
   fetchRunSummary,
@@ -239,8 +239,21 @@ export default function App() {
         if (cancelled) return;
         if (settled(raw, finished) && !finishedRef.current) {
           finishedRef.current = true;
-          const full = await fetchAll(activeRun);
-          if (!cancelled) setRun(full);
+          // The last word on everything, but the transcript only from where
+          // this page is up to: asking for all of it again re-sends the run.
+          const [core, transcript] = await Promise.all([
+            fetchRunCore(activeRun),
+            fetchTranscript(activeRun, cursorRef.current).catch(() => null),
+          ]);
+          if (!cancelled) {
+            setRun((prev) => ({
+              ...core,
+              transcriptPending: false,
+              transcript: transcript
+                ? mergeTranscript(prev?.transcript, transcript)
+                : (prev?.transcript ?? { agents: [], events: [] }),
+            }));
+          }
           return; // stop polling
         }
         const [transcript, vulnerabilities] = await Promise.all([
@@ -271,11 +284,18 @@ export default function App() {
 
     (async () => {
       try {
-        const full = await fetchAll(activeRun);
+        // The run shows as soon as its small parts are in; the transcript,
+        // the one big answer, fills the activity tab when it arrives.
+        const core = await fetchRunCore(activeRun);
         if (cancelled) return;
-        setRun(full);
-        cursorRef.current = full.transcript.cursor ?? null;
-        if (settled(full.raw, full.finished)) {
+        setRun(core);
+        const transcript = await fetchTranscript(activeRun).catch(() => null);
+        if (cancelled) return;
+        setRun((prev) =>
+          prev ? { ...prev, transcript: transcript ?? prev.transcript, transcriptPending: false } : prev
+        );
+        cursorRef.current = transcript?.cursor ?? null;
+        if (settled(core.raw, core.finished)) {
           finishedRef.current = true;
         } else {
           schedule();

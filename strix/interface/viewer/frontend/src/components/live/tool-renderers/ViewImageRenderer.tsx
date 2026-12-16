@@ -15,6 +15,8 @@ function extractImageDataUri(res: unknown): string | null {
     else if (typeof o.url === "string") s = o.url;
   }
   if (!s) return null;
+  // A screenshot in a big result arrives as a link to the image, not the image.
+  if (s.startsWith("/api/transcript/image?")) return s;
   const m = IMAGE_DATA_URI_RE.exec(s);
   if (!m || m[2].length < 100 || m[2].length % 4 !== 0) return null;
   return `data:image/${m[1]};base64,${m[2]}`;
@@ -43,6 +45,7 @@ export default function ViewImageRenderer({ args, result }: ToolRendererProps) {
       {imgSrc && (
         <img
           src={imgSrc}
+          loading="lazy"
           alt={path || "Tool image output"}
           className="mt-1.5 max-w-full max-h-96 rounded-lg border border-white/[0.06] object-contain"
         />

@@ -20,6 +20,7 @@ correct.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -27,6 +28,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -49,6 +51,16 @@ logger = logging.getLogger(__name__)
 _BOOT = secrets.token_hex(4)
 _MIN_REBUILD_SECONDS = 1.0
 _MAX_RUNS = 8
+# What one tool result may weigh in the transcript the browser loads. A deep
+# scan's results run to tens of MB (page bodies, command output, screenshots),
+# and the activity feed shows a result only when its row is opened. Past this
+# a result travels as a preview -- the start and the end of each long string,
+# which is where an exit code or an error sits -- and the row fetches the
+# whole thing when it is opened (``event_result``).
+RESULT_LIMIT = 1_500
+_KEEP_HEAD = 400
+_KEEP_TAIL = 300
+_KEEP_ITEMS = 200
 
 Signature = tuple[tuple[str, int, int], ...]
 # session -> (first row id, last row id, row count)
@@ -152,6 +164,7 @@ class _Run:
     changed: dict[str, tuple[Any, int]] = field(default_factory=dict)
     approvals: list[Any] = field(default_factory=list)
     full_body: tuple[int, int, bytes] | None = None
+    light_body: tuple[int, int, bytes] | None = None
 
 
 class TranscriptCache:
@@ -223,6 +236,7 @@ class TranscriptCache:
         run.changed = {str(e["id"]): (None, run.generation) for e in view.events}
         run.state = {}
         run.full_body = None
+        run.light_body = None
 
     def _advance(self, run_dir: Path, run: _Run) -> None:
         """Feed the view only what was added since the last read."""
@@ -241,6 +255,7 @@ class TranscriptCache:
             for event_id in changed:
                 run.changed[event_id] = (None, run.generation)
             run.full_body = None
+            run.light_body = None
 
     @staticmethod
     def _sync_agents(run_dir: Path, run: _Run) -> bool:
@@ -358,6 +373,7 @@ class TranscriptCache:
         if any_change or len(changed) != len(run.changed) or not run.state:
             run.generation = generation
             run.full_body = None
+            run.light_body = None
         if not run.state:
             run.epoch += 1
         run.state = state
@@ -371,8 +387,11 @@ class TranscriptCache:
             return list(run.view.agents.values()), run.view.events
         return list(run.state.get("agents") or []), list(run.state.get("events") or [])
 
-    def body(self, run_dir: Path, cursor: str | None = None) -> bytes:
+    def body(self, run_dir: Path, cursor: str | None = None, *, light: bool = False) -> bytes:
         """The transcript as JSON, or only what changed since ``cursor`` when still valid.
+
+        ``light`` is what the browser gets: tool results over ``RESULT_LIMIT``
+        cut down, and images replaced by a link (see :func:`lighten`).
 
         Serialized under the run's lock: the live view changes its events in place.
         """
@@ -382,12 +401,15 @@ class TranscriptCache:
             self._refresh(run_dir, run)
             since = self._since(cursor, key, run)
             new_cursor = f"{_BOOT}.{_run_tag(key)}.{run.epoch}.{run.generation}"
-            if since is None and run.full_body and run.full_body[:2] == (run.epoch, run.generation):
-                return run.full_body[2]
+            held = run.light_body if light else run.full_body
+            if since is None and held and held[:2] == (run.epoch, run.generation):
+                return held[2]
             agents, events = self._snapshot(run)
             if since is not None:
                 marks = run.changed
                 events = [e for e in events if marks.get(str(e.get("id")), (None, 0))[1] > since]
+            if light:
+                events = [lighten(e, run_dir.name) for e in events]
             body = json.dumps(
                 {
                     "agents": agents,
@@ -399,8 +421,23 @@ class TranscriptCache:
                 default=str,
             ).encode("utf-8")
             if since is None:
-                run.full_body = (run.epoch, run.generation, body)
+                if light:
+                    run.light_body = (run.epoch, run.generation, body)
+                else:
+                    run.full_body = (run.epoch, run.generation, body)
             return body
+
+    def event_result(self, run_dir: Path, event_id: str) -> Any:
+        """One tool event's whole result, for the card the operator expanded."""
+        key = str(run_dir.resolve())
+        run = self._run(key)
+        with run.lock:
+            self._refresh(run_dir, run)
+            for event in self._snapshot(run)[1]:
+                if str(event.get("id")) == event_id:
+                    result = (event.get("data") or {}).get("result")
+                    return json.loads(json.dumps(result, default=str))
+        raise KeyError(event_id)
 
     def payload(self, run_dir: Path, cursor: str | None = None) -> dict[str, Any]:
         result: dict[str, Any] = json.loads(self.body(run_dir, cursor))
@@ -427,6 +464,79 @@ class TranscriptCache:
         if epoch != run.epoch or not 0 <= since <= run.generation:
             return None
         return since
+
+
+def lighten(event: dict[str, Any], run_name: str) -> dict[str, Any]:
+    """The event as the browser gets it: a big tool result cut down.
+
+    Long strings keep their beginning and say how much was left out; long
+    lists keep their first items; an image (a ``data:`` URL, often hundreds of
+    KB) becomes a link the browser loads only when it shows it. ``data.cut``
+    is the full result's size and ``data.full`` where to fetch it. The event
+    itself is never changed: the live view still holds it.
+    """
+    data = event.get("data")
+    if event.get("type") != "tool" or not isinstance(data, dict) or data.get("result") is None:
+        return event
+    result = data["result"]
+    size = len(json.dumps(result, default=str))
+    if size <= RESULT_LIMIT:
+        return event
+    query = urllib.parse.urlencode({"run": run_name, "event": str(event.get("id") or "")})
+    image = f"/api/transcript/image?{query}"
+    return {
+        **event,
+        "data": {
+            **data,
+            "result": _cut(result, image, ""),
+            "cut": size,
+            "full": f"/api/transcript/event?{query}",
+        },
+    }
+
+
+def _cut(value: Any, image: str, path: str) -> Any:
+    if isinstance(value, str):
+        if value.startswith("data:image/"):
+            return f"{image}&path={urllib.parse.quote(path)}"
+        if len(value) > _KEEP_HEAD + _KEEP_TAIL + 200:
+            left = len(value) - _KEEP_HEAD - _KEEP_TAIL
+            head, tail = value[:_KEEP_HEAD], value[-_KEEP_TAIL:]
+            return f"{head}\n… [{left:,} characters not loaded] …\n{tail}"
+        return value
+    if isinstance(value, dict):
+        return {k: _cut(v, image, f"{path}.{k}" if path else str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        kept = [
+            _cut(v, image, f"{path}.{i}" if path else str(i))
+            for i, v in enumerate(value[:_KEEP_ITEMS])
+        ]
+        if len(value) > _KEEP_ITEMS:
+            kept.append(f"… [{len(value) - _KEEP_ITEMS:,} more items: open the full output]")
+        return kept
+    return value
+
+
+def image_at(result: Any, path: str) -> tuple[str, bytes] | None:
+    """The image a lightened result links to: its type and bytes."""
+    node = result
+    for part in [p for p in path.split(".") if p] if path else []:
+        if isinstance(node, dict):
+            node = node.get(part)
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    if not isinstance(node, str) or not node.startswith("data:image/") or ";base64," not in node:
+        return None
+    head, _, payload = node.partition(";base64,")
+    kind = head.removeprefix("data:")
+    if kind not in {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"}:
+        return None
+    try:
+        return kind, base64.b64decode(payload, validate=False)
+    except ValueError:
+        return None
 
 
 def _run_tag(key: str) -> str:
