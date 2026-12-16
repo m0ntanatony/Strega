@@ -754,7 +754,7 @@ export function OverviewView({
     // On a wide screen the page is exactly one viewport tall: the top rows
     // keep their size and the findings take what is left, scrolling inside
     // their own card. Narrower screens read it top to bottom as before.
-    <div className="mx-auto flex max-w-[2200px] flex-col px-6 py-6 xl:h-screen xl:overflow-y-auto xl:px-8 xl:py-5">
+    <div className="flex w-full flex-col px-6 py-6 xl:h-screen xl:overflow-y-auto xl:px-8 xl:py-5">
       <header className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[22px] font-semibold tracking-[-0.01em] text-[#ededed]">Overview</h1>
