@@ -251,10 +251,16 @@ class Scout:
                     "cve": cve,
                     "classes": classes,
                     "title": _summary(row),
-                    "repo": str(vendor.get("image") or plan.get("repo") or ""),
+                    "repo": str(
+                        vendor.get("image") or vendor.get("download") or plan.get("repo") or ""
+                    ),
                     "fix": str(vendor.get("fixed") if vendor else plan.get("fix") or ""),
                     **(
-                        {"vendor": True, "vulnerable": str(vendor.get("vulnerable") or "")}
+                        {
+                            "vendor": True,
+                            "vulnerable": str(vendor.get("vulnerable") or ""),
+                            "download": bool(vendor.get("download")),
+                        }
                         if vendor
                         else {}
                     ),
@@ -283,9 +289,22 @@ class Scout:
             logger.info("scout: no vendor lookup for %s", cve, exc_info=True)
             return {}
         image = str((info.get("image") or {}).get("name") or "")
-        if not image or not info.get("vulnerable"):
-            return {}
-        return {"image": image, "vulnerable": info["vulnerable"], "fixed": info.get("fixed") or ""}
+        if image and info.get("vulnerable"):
+            return {
+                "image": image,
+                "vulnerable": info["vulnerable"],
+                "fixed": info.get("fixed") or "",
+            }
+        downloads = info.get("downloads") or {}
+        if (downloads.get("vulnerable") or {}).get("url"):
+            # No image, but the vendor's own archives of a vulnerable version.
+            return {
+                "image": "",
+                "download": str(downloads.get("page") or downloads["vulnerable"]["url"]),
+                "vulnerable": str(downloads["vulnerable"]["version"]),
+                "fixed": str((downloads.get("fixed") or {}).get("version") or ""),
+            }
+        return {}
 
     def _recent_rows(self) -> list[dict[str, Any]]:
         """Recent CVEs worth looking at, severe ones and exploited ones first."""
@@ -436,7 +455,12 @@ def _one_day_reasons(
 ) -> tuple[float, list[str]]:
     """The score, and why: what kind of bug, and how the lab can build it."""
     score, reasons = _one_day_score(row)
-    if vendor:
+    if vendor.get("download"):
+        reasons[-1] = (
+            f"No fix commit, but the vendor publishes the vulnerable version "
+            f"({vendor['vulnerable']}) for download, so the lab can install and run it."
+        )
+    elif vendor:
         reasons[-1] = (
             f"Closed source, but {vendor['image']} is on Docker Hub in a vulnerable "
             f"version ({vendor['vulnerable']}), so the lab can run it."
@@ -482,9 +506,13 @@ def _one_day_testing(candidate: dict[str, Any]) -> dict[str, Any]:
             "mode": "once",
             "priority": "when there is time",
             "why": (
-                f"Closed source, but the vendor publishes {candidate.get('repo')}: run "
-                f"{candidate.get('vulnerable')}"
-                + (f" beside {fixed}" if fixed else " (no fixed image yet)")
+                (
+                    "No fix commit, but the vendor's downloads have it: install "
+                    if candidate.get("download")
+                    else f"Closed source, but the vendor publishes {candidate.get('repo')}: run "
+                )
+                + f"{candidate.get('vulnerable')}"
+                + (f" beside {fixed}" if fixed else " (no fixed version yet)")
                 + " and reproduce it black-box."
             ),
         }

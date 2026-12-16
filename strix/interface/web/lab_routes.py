@@ -170,6 +170,8 @@ def _host_post(lab: Lab, path: str, body: dict[str, Any]) -> Response:
     lab.hosts.require(name)
     if path == "/api/lab/hosts/trust":
         return HTTPStatus.OK, {"ok": True, "host": lab.hosts.trust(name)}
+    if path == "/api/lab/hosts/set-up":
+        return HTTPStatus.OK, {"ok": True, "host": lab.hosts.set_up(name, body)}
     if path == "/api/lab/hosts/check":
         return HTTPStatus.OK, {"ok": True, "host": lab.hosts.check(name)}
     if path == "/api/lab/hosts/remove":

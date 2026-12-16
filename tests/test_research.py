@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from strix.interface.web import research_scout
 from strix.interface.web import research_sources as sources
 from strix.interface.web.lab_projects import git
 from strix.interface.web.research import Store, slug
@@ -1048,6 +1049,38 @@ def test_a_closed_source_cve_with_a_vendor_image_is_suggested_too(
     assert "diff" not in found["testing"]["why"]
     # An image is not a codebase: it never becomes a 0-day suggestion.
     assert all(c["repo"] != "atlassian/confluence" for c in state["zero_day"])
+
+
+def test_a_product_the_vendor_offers_for_download_is_suggested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    tracker = _StubTracker()
+    url = "https://archive.apache.org/dist/ofbiz/apache-ofbiz-8.5.3.zip"
+    tracker.vendors = {
+        "CVE-2026-4444": {
+            "product": "ofbiz",
+            "image": None,
+            "downloads": {
+                "page": "https://archive.apache.org/dist/ofbiz/",
+                "vulnerable": {"version": "8.5.3", "url": url, "size": 1},
+                "fixed": None,
+            },
+        }
+    }
+    state = Scout(tmp_path, tracker, Store(tmp_path)).refresh()
+
+    found = next(c for c in state["one_day"] if c["cve"] == "CVE-2026-4444")
+    assert found["vendor"] is True and found["download"] is True
+    assert found["repo"] == "https://archive.apache.org/dist/ofbiz/"
+    assert found["vulnerable"] == "8.5.3" and found["fix"] == ""
+    assert any("for download" in r for r in found["reasons"])
+    assert "diff" not in found["testing"]["why"]
+    assert all(c["repo"] != found["repo"] for c in state["zero_day"])
+    # Not exploited in the wild: how it would be tested says where it comes from.
+    plan = research_scout._one_day_testing({**found, "kev": False, "epss": 0})
+    assert "the vendor's downloads have it" in plan["why"]
+    assert "no fixed version yet" in plan["why"]
 
 
 def test_vendor_lookups_are_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

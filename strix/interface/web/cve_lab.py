@@ -24,15 +24,19 @@ and with neither the answer is that there is no 1-day to build.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from strix.interface.web import dist_uploads, lab_docs, vendor_downloads
 from strix.interface.web.cves import NotFoundError, clean_cve
 from strix.interface.web.lab_projects import PRODUCT, LabError, normalize_image, same_repo
 from strix.interface.web.research import Store
@@ -116,26 +120,39 @@ def vendor_plan(tracker: CveTracker, cve: str) -> dict[str, Any]:
     info = tracker.vendor(cve)
     image = str((info.get("image") or {}).get("name") or "")
     vulnerable = str(info.get("vulnerable") or "")
-    if not image or not vulnerable:
+    downloads = info.get("downloads") or {}
+    fixed = str(info.get("fixed") or "")
+    if not (image and vulnerable) and (downloads.get("vulnerable") or {}).get("url"):
+        # No image to pull, but the vendor's own archives: downloaded, then
+        # installed by the setup agent.
+        image = ""
+        vulnerable = str(downloads["vulnerable"]["version"])
+        fixed = str((downloads.get("fixed") or {}).get("version") or "")
+    elif not image or not vulnerable:
         why = (
             "no image of it on Docker Hub"
             if not image
             else "no tag of its image falls in the affected range"
         )
         msg = (
-            f"{info.get('cve') or cve} has no public fixing commit, and {why}. Create the lab "
-            "project from the vendor panel and add the two versions by hand (an image tag or "
-            "the vendor's download)."
+            f"{info.get('cve') or cve} has no public fixing commit, {why}, and no download of "
+            "it the lab knows how to find. Create the lab project from the vendor panel and "
+            "add the two versions by hand (an image tag or the vendor's download)."
         )
         raise NotFoundError(msg)
+    else:
+        downloads = {}
     detail = tracker.detail(cve)
     return {
         "kind": "vendor",
         "cve": info.get("cve") or cve,
         "image": image,
-        "repo": image,
+        "repo": image or str(downloads.get("page") or info.get("product") or ""),
+        "downloads": downloads or None,
+        "product": str(info.get("product") or ""),
+        "vendor": str(info.get("vendor") or ""),
         "vulnerable": vulnerable,
-        "fix": str(info.get("fixed") or ""),
+        "fix": fixed,
         "advisory": info.get("cve") or cve,
         "aliases": [],
         "cwes": list(detail.get("weaknesses") or []),
@@ -208,14 +225,21 @@ def vendor_project(lab: Lab, tracker: CveTracker, raw: Any) -> dict[str, Any]:
         raise NotFoundError("NVD names no affected product for this CVE.")
     ai = info.get("ai") or {}
     image = str((info.get("image") or {}).get("name") or ai.get("docker_image") or "")
+    if not (image and info.get("vulnerable")) and (info.get("downloads") or {}).get("vulnerable"):
+        image = ""  # the vendor's downloads, not an image
     wanted = normalize_image(image) if image else ""
+    # A product run from the vendor's archives is known by what it is, as
+    # there is no image to know it by.
+    origin = "" if image else f"{info.get('vendor')}/{info['product']}"
     project = next(
         (
             p
             for p in lab.projects.all()
-            if wanted
-            and p.get("kind") == PRODUCT
-            and (p.get("deploy") or {}).get("image") == wanted
+            if p.get("kind") == PRODUCT
+            and (
+                (wanted and (p.get("deploy") or {}).get("image") == wanted)
+                or (origin and p.get("vendor_product") == origin)
+            )
         ),
         None,
     )
@@ -224,6 +248,8 @@ def vendor_project(lab: Lab, tracker: CveTracker, raw: Any) -> dict[str, Any]:
         name = str(info["product"]).replace("_", " ").title()
         body = {"kind": PRODUCT, "name": name[:80], **({"image": image} if image else {})}
         project = lab.projects.create(body)
+        if origin:
+            lab.projects.update(project["id"], lambda p: p.update(vendor_product=origin))
     notes = str(project.get("install_notes") or "")
     if info["cve"] not in notes:
         lab.projects.set_notes(project["id"], (notes.rstrip() + "\n\n" + _notes(info)).strip())
@@ -242,6 +268,13 @@ def _notes(info: dict[str, Any]) -> str:
     lines += [f"- {ref['tag']}: {ref['url']}" for ref in info.get("references") or []]
     if (info.get("vulhub") or {}).get("url"):
         lines.append(f"- Vulhub environment: {info['vulhub']['url']}")
+    downloads = info.get("downloads") or {}
+    for which in ("vulnerable", "fixed"):
+        item = downloads.get(which) or {}
+        if item.get("url"):
+            lines.append(f"- Vendor download, {which} {item['version']}: {item['url']}")
+    if downloads.get("notes"):
+        lines.append(f"- Installing: {downloads['notes']}")
     for field, label in (("download_page", "Download page"), ("vendor_site", "Vendor site")):
         if ai.get(field):
             lines.append(f"- {label}: {ai[field]}")
@@ -374,6 +407,8 @@ class Hunts:
                 {
                     "cve": cve,
                     "kind": wanted.get("kind") or "source",
+                    # A vendor build from the vendor's own archives, not an image.
+                    "downloads": bool(wanted.get("downloads")),
                     "state": "working",
                     "stage": "queued",
                     "repo": wanted["repo"],
@@ -431,7 +466,9 @@ class Hunts:
         except (NotFoundError, LabError, OSError):
             return {
                 "kind": "vendor" if vendor else "source",
-                "image": str(hunt.get("repo") or ""),
+                "image": "" if str(hunt.get("repo") or "").startswith("http") else str(
+                    hunt.get("repo") or ""
+                ),
                 "vulnerable": str(hunt.get("vulnerable") or ""),
                 "cve": cve,
                 "repo": str(hunt.get("repo") or ""),
@@ -586,6 +623,9 @@ class Hunts:
         made = vendor_project(self.lab, self.tracker, wanted["cve"])
         pid = str(made["project"])
         project = self.lab.projects.require(pid)
+        if wanted.get("downloads"):
+            self._download_pipeline(hunt, wanted, pid, created=bool(made["created"]))
+            return
         self._save(hunt, stage="deploying", project_id=pid, project_name=project.get("name"))
         verb = "Created" if made["created"] else "Using"
         fixed = f", fixed {wanted['fix']}" if wanted["fix"] else ", and no fixed image published"
@@ -608,6 +648,88 @@ class Hunts:
         )
         self._note(hunt, f"Agents started: {run}. The run pulls both versions first.")
         self._save(hunt, stage="running", state="running", run=run)
+
+    def _download_pipeline(
+        self, hunt: dict[str, Any], wanted: dict[str, Any], pid: str, *, created: bool
+    ) -> None:
+        """A vendor build from the vendor's own archives: fetch, install, hunt.
+
+        Both versions are downloaded onto the server (checked against the
+        checksum the vendor publishes beside them, when it does), the setup
+        agent works out how to run the vulnerable one -- the same agent that
+        installs an archive uploaded by hand -- and the 1-day runs on both.
+        """
+        project = self.lab.projects.require(pid)
+        self._save(hunt, stage="downloading", project_id=pid, project_name=project.get("name"))
+        verb = "Created" if created else "Using"
+        self._note(hunt, f"{verb} the lab project for {project.get('name')}.")
+        names: dict[str, str] = {}
+        for which in ("vulnerable", "fixed"):
+            item = (wanted["downloads"] or {}).get(which)
+            if item and item.get("url"):
+                self._check_stop(hunt)
+                names[which] = self._fetch_version(hunt, pid, which, item)
+        if "fixed" not in names:
+            self._note(hunt, "The vendor publishes no fixed version yet: reproducing only.")
+
+        self._check_stop(hunt)
+        self._save(hunt, stage="deploying")
+        project = self.lab.projects.require(pid)
+        vulnerable = self.lab.projects.resolve(pid, names["vulnerable"])
+        if not self._deploy(hunt, project, vulnerable):
+            raise LabError(
+                "The setup agent could not get the vulnerable version running, and a vendor "
+                "build has no source to hunt in. Its attempts are in the project's Setup; "
+                "add installation notes there and start the hunt again."
+            )
+        self._check_stop(hunt)
+        self._save(hunt, stage="launching", deployed=True)
+        run = self.lab.launch_one_day(
+            pid,
+            {
+                "vulnerable": names["vulnerable"],
+                "fix": names.get("fixed", ""),
+                "advisory": advisory_of(wanted),
+                "reproduce": True,
+                "instruction": self._what_is_known(hunt, wanted),
+            },
+        )
+        self._note(hunt, f"Agents started: {run}.")
+        self._save(hunt, stage="running", state="running", run=run)
+
+    def _fetch_version(
+        self, hunt: dict[str, Any], pid: str, which: str, item: dict[str, Any]
+    ) -> str:
+        """One version's archive, as a distribution of the project; its name."""
+        url, version = str(item["url"]), str(item["version"])
+        base = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+        # jenkins.war is jenkins.war in every version: the name must tell them apart.
+        name = base if version in base else f"{version}-{base}"
+        held = (self.lab.projects.require(pid).get("dists") or {}).values()
+        if any(d.get("name") == name for d in held):
+            self._note(hunt, f"The {which} version {version} is already downloaded.")
+            return name
+        size = int(item.get("size") or 0)
+        self.lab.projects.check_dist(pid, name, size or None)
+        host = urllib.parse.urlsplit(url).hostname
+        shown = f" ({size / 1024**2:,.0f} MB)" if size else ""
+        self._note(hunt, f"Downloading the {which} version {version} from {host}{shown} ...")
+        incoming = self.lab.projects.dists_dir(pid) / f".incoming-{uuid.uuid4().hex[:12]}"
+        try:
+            lab_docs.download(url, incoming, max_bytes=dist_uploads.max_bytes())
+        except (lab_docs.DocError, OSError) as exc:
+            incoming.unlink(missing_ok=True)
+            raise LabError(f"Could not download the {which} version from {host}: {exc}") from exc
+        expected = vendor_downloads.expected_digest(url, _small_get)
+        if expected is not None:
+            algorithm, value = expected
+            if _file_digest(incoming, algorithm) != value:
+                incoming.unlink(missing_ok=True)
+                msg = f"The {which} download does not match the vendor's {algorithm} checksum."
+                raise LabError(msg)
+            self._note(hunt, f"Checked against the vendor's {algorithm} checksum.")
+        record = self.lab.projects.adopt_dist(pid, name, incoming)
+        return str(record["name"])
 
     def _what_is_known(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> str:
         """The instruction, with whatever the world already published about this CVE.
@@ -694,8 +816,30 @@ class Hunts:
         # A half-made recipe would make launch_one_day refuse; clear it so the
         # hunt goes on against the source alone.
         self.lab.projects.set_config(pid, {"deploy": {"mode": "none"}})
-        self._note(hunt, f"Could not deploy ({why[:300]}). Hunting from the source instead.")
+        if self.lab.projects.require(pid).get("kind") == PRODUCT:
+            # A vendor build has no source to fall back on; the caller says so.
+            self._note(hunt, f"Could not deploy ({why[:300]}).")
+        else:
+            self._note(hunt, f"Could not deploy ({why[:300]}). Hunting from the source instead.")
         return False
+
+
+def _small_get(url: str) -> bytes:
+    """A checksum file next to a download: a few hundred bytes, https only."""
+    if not url.startswith("https://"):
+        raise ValueError("https only")
+    request = urllib.request.Request(url, headers={"User-Agent": "strix-lab"})  # noqa: S310
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+        body: bytes = response.read(64 * 1024)
+    return body
+
+
+def _file_digest(path: Path, algorithm: str) -> str:
+    digest = hashlib.new(algorithm)
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 __all__ = [

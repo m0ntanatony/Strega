@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -633,6 +634,30 @@ class _Projects:
     def set_notes(self, pid: str, notes: str) -> None:
         self.items[pid]["install_notes"] = notes
 
+    # -- a vendor build's downloaded versions --------------------------------
+
+    dists_root: Path | None = None
+
+    def update(self, pid: str, change: Any) -> None:
+        change(self.items[pid])
+
+    def dists_dir(self, pid: str) -> Path:
+        assert self.dists_root is not None
+        folder = self.dists_root / pid
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def check_dist(self, _pid: str, name: str, _size: int | None = None) -> str:
+        return name
+
+    def adopt_dist(self, pid: str, name: str, incoming: Path) -> dict[str, Any]:
+        kept = incoming.with_name(name)
+        incoming.replace(kept)
+        record = {"id": f"dist-{name}", "name": name, "file": kept.name}
+        self.items[pid].setdefault("dists", {})[record["id"]] = record
+        self.known.add(name)
+        return record
+
     def set_config(self, pid: str, body: dict[str, Any]) -> dict[str, Any]:
         self.configs.append(body)
         self.items[pid].setdefault("deploy", {}).update(body.get("deploy") or {})
@@ -768,6 +793,124 @@ def test_a_vendor_cve_with_no_image_says_what_to_do_instead(tmp_path: Path) -> N
     with pytest.raises(cves.NotFoundError, match="no image of it on Docker Hub"):
         hunts.start("CVE-2026-0002")
     assert hunts.get("CVE-2026-0002") is None
+
+
+_OFBIZ_URL = "https://archive.apache.org/dist/ofbiz/apache-ofbiz-{}.zip"
+_OFBIZ = {
+    "vendor": "apache",
+    "product": "ofbiz",
+    "bounds": ["< 18.12.15"],
+    "references": [],
+    "vulhub": None,
+    "image": None,
+    "vulnerable": "",
+    "fixed": "",
+    "ai": None,
+    "downloads": {
+        "source": "ofbiz",
+        "page": "https://archive.apache.org/dist/ofbiz/",
+        "notes": "OFBiz builds with its Gradle wrapper.",
+        "listed": 69,
+        "vulnerable": {"version": "18.12.14", "url": _OFBIZ_URL.format("18.12.14"), "size": 9},
+        "fixed": {"version": "18.12.15", "url": _OFBIZ_URL.format("18.12.15"), "size": 9},
+    },
+}
+
+
+def _vendor_web(monkeypatch: pytest.MonkeyPatch, *, bad_sum: bool = False) -> list[str]:
+    """The vendor's site: each archive's bytes, and a .sha512 beside the first."""
+    fetched: list[str] = []
+
+    def download(url: str, into: Path, *, max_bytes: int) -> str:
+        assert max_bytes > 0
+        fetched.append(url)
+        into.write_bytes(url.encode())
+        return url.rsplit("/", 1)[-1]
+
+    def small_get(url: str) -> bytes:
+        if url == _OFBIZ_URL.format("18.12.14") + ".sha512":
+            body = b"other" if bad_sum else url[: -len(".sha512")].encode()
+            return f"{hashlib.sha512(body).hexdigest()}  apache-ofbiz-18.12.14.zip".encode()
+        raise OSError("404")
+
+    monkeypatch.setattr(cve_lab.lab_docs, "download", download)
+    monkeypatch.setattr(cve_lab, "_small_get", small_get)
+    return fetched
+
+
+def test_a_product_with_no_image_is_downloaded_installed_and_hunted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No fix commit and no image, but the vendor's archives: still one click."""
+    fetched = _vendor_web(monkeypatch)
+    projects = _Projects()
+    projects.dists_root = tmp_path / "dists"
+    lab = _Lab(projects)
+    detail = {"cve": "CVE-2024-38856", "one_day": None, "severity": "critical"}
+    hunts = _hunts(tmp_path, lab, detail, _OFBIZ)
+    started = hunts.start("CVE-2024-38856")
+    assert started["kind"] == "vendor" and started["downloads"] is True
+    hunt = _finish(hunts, "CVE-2024-38856")
+
+    assert hunt["state"] == "running", hunt
+    # A product known by what it is, as it has no image.
+    assert projects.created == [{"kind": "product", "name": "Ofbiz"}]
+    project = projects.items["p1"]
+    assert project["vendor_product"] == "apache/ofbiz"
+    assert fetched == [_OFBIZ_URL.format("18.12.14"), _OFBIZ_URL.format("18.12.15")]
+    assert sorted(d["name"] for d in project["dists"].values()) == [
+        "apache-ofbiz-18.12.14.zip",
+        "apache-ofbiz-18.12.15.zip",
+    ]
+    # The setup agent installs the vulnerable one; the run gets both.
+    assert lab.setup.started == [("p1", {"ref": "apache-ofbiz-18.12.14.zip"})]
+    _, body = lab.launched[0]
+    assert body["vulnerable"] == "apache-ofbiz-18.12.14.zip"
+    assert body["fix"] == "apache-ofbiz-18.12.15.zip"
+    assert "Gradle wrapper" in project["install_notes"]
+    texts = " ".join(n["text"] for n in hunt["notes"])
+    assert "from archive.apache.org" in texts and "sha512 checksum" in texts
+
+    # Hunted again, nothing is downloaded twice.
+    fetched.clear()
+    hunts.start("CVE-2024-38856")
+    assert _finish(hunts, "CVE-2024-38856")["state"] == "running"
+    assert fetched == []
+    assert projects.created == [{"kind": "product", "name": "Ofbiz"}]
+
+
+def test_a_download_that_fails_its_checksum_is_not_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _vendor_web(monkeypatch, bad_sum=True)
+    projects = _Projects()
+    projects.dists_root = tmp_path / "dists"
+    lab = _Lab(projects)
+    hunts = _hunts(tmp_path, lab, {"cve": "CVE-2024-38856", "one_day": None}, _OFBIZ)
+    hunts.start("CVE-2024-38856")
+    hunt = _finish(hunts, "CVE-2024-38856")
+    assert hunt["state"] == "failed"
+    assert "does not match the vendor's sha512 checksum" in hunt["error"]
+    assert not list((tmp_path / "dists").rglob("*.zip")) and not list(
+        (tmp_path / "dists").rglob(".incoming-*")
+    )
+    assert lab.launched == []
+
+
+def test_a_downloaded_product_the_setup_agent_cannot_run_is_not_hunted_blind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _vendor_web(monkeypatch)
+    projects = _Projects()
+    projects.dists_root = tmp_path / "dists"
+    lab = _Lab(projects, _Setup("failed"))
+    hunts = _hunts(tmp_path, lab, {"cve": "CVE-2024-38856", "one_day": None}, _OFBIZ)
+    hunts.start("CVE-2024-38856")
+    hunt = _finish(hunts, "CVE-2024-38856")
+    assert hunt["state"] == "failed"
+    assert "no source to hunt in" in hunt["error"]
+    assert not any("from the source" in n["text"] for n in hunt["notes"])
+    assert lab.launched == []
 
 
 def _finish(hunts: cve_lab.Hunts, cve: str = "CVE-2021-44228") -> dict[str, Any]:

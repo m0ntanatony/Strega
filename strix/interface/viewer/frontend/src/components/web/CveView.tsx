@@ -1162,6 +1162,18 @@ const VENDOR_STAGES: { key: CveHunt["stage"]; label: string }[] = [
   { key: "running", label: "Both versions up, agents building the PoC" },
 ];
 
+/** A vendor build from the vendor's own archives: fetched, then installed by the setup agent. */
+const DOWNLOAD_STAGES: { key: CveHunt["stage"]; label: string }[] = [
+  { key: "downloading", label: "Download both versions" },
+  { key: "deploying", label: "Setup agent installs it" },
+  { key: "launching", label: "Start agents" },
+  { key: "running", label: "Agents building the PoC" },
+];
+
+function megabytes(bytes: number): string {
+  return bytes ? ` · ${Math.max(1, Math.round(bytes / 1024 ** 2)).toLocaleString()} MB` : "";
+}
+
 /** Following one CVE's hunt: start it, poll it while it works, stop or skip. */
 interface FollowedHunt {
   hunt: CveHunt | null;
@@ -1739,8 +1751,11 @@ function VendorPanel({
   const ai = info.ai ?? null;
   const image = info.image ?? null;
   const runnable = Boolean(image || ai?.docker_image);
-  // Something to pull in a version inside the affected range: one click will do.
-  const huntable = Boolean(image && info.vulnerable);
+  const downloads = info.downloads ?? null;
+  const fromDownloads = !(image && info.vulnerable) && Boolean(downloads?.vulnerable);
+  // Something to pull (or download) in a version inside the affected range:
+  // one click will do.
+  const huntable = Boolean(image && info.vulnerable) || fromDownloads;
   const hunt = followed.hunt;
   const product = (info.product ?? "").replace(/_/g, " ");
 
@@ -1820,6 +1835,54 @@ function VendorPanel({
             </>
           )
         )}
+        {downloads && (
+          <>
+            <dt className="text-[#666]">Vendor download</dt>
+            <dd className="min-w-0 space-y-0.5 text-[#ccc]">
+              {downloads.vulnerable ? (
+                (["vulnerable", "fixed"] as const).map((which) => {
+                  const item = downloads[which];
+                  if (!item) {
+                    return (
+                      <p key={which} className="text-[#777]">
+                        no fixed version published yet
+                      </p>
+                    );
+                  }
+                  return (
+                    <p key={which} className="flex min-w-0 items-baseline gap-2">
+                      <span className="w-16 shrink-0 text-[10px] text-[#666]">{which}</span>
+                      <span className={cn("font-mono", which === "vulnerable" ? "text-rose-300" : "text-emerald-300")}>
+                        {item.version}
+                      </span>
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        className="truncate text-sky-300/80 hover:text-sky-200"
+                        title={item.url}
+                      >
+                        {new URL(item.url).hostname}
+                      </a>
+                      <span className="shrink-0 text-[#666]">{megabytes(item.size).slice(3)}</span>
+                    </p>
+                  );
+                })
+              ) : (
+                <span className="text-[#777]">
+                  the vendor publishes it, but no version in the affected range was found (
+                  {(info.bounds ?? []).join("; ") || "unknown"})
+                </span>
+              )}
+              {downloads.page && (
+                <a href={downloads.page} target="_blank" rel="noreferrer noopener" className="block text-[10px] text-[#666] hover:text-[#aaa]">
+                  {downloads.listed ? `${downloads.listed} versions listed by the vendor` : "versions found from NVD's ranges"}
+                  {downloads.source === "vendor-site" ? " · link pattern suggested by the model, file checked" : ""}
+                </a>
+              )}
+            </dd>
+          </>
+        )}
         {info.vulhub && (
           <>
             <dt className="text-[#666]">Vulhub</dt>
@@ -1875,7 +1938,26 @@ function VendorPanel({
       </dl>
 
       {hunt ? (
-        <HuntProgress followed={followed} stages={hunt.kind === "vendor" ? VENDOR_STAGES : STAGES} />
+        <HuntProgress
+          followed={followed}
+          stages={hunt.kind !== "vendor" ? STAGES : hunt.downloads ? DOWNLOAD_STAGES : VENDOR_STAGES}
+        />
+      ) : fromDownloads && downloads?.vulnerable ? (
+        <p className="mt-3 text-[11px] leading-relaxed text-[#777]">
+          One click: the lab downloads <span className="font-mono text-[#aaa]">{downloads.vulnerable.version}</span>
+          {downloads.fixed ? (
+            <>
+              {" "}and <span className="font-mono text-[#aaa]">{downloads.fixed.version}</span>
+            </>
+          ) : null}{" "}
+          from the vendor
+          {downloads.vulnerable.size + (downloads.fixed?.size ?? 0) > 0
+            ? ` (${Math.round((downloads.vulnerable.size + (downloads.fixed?.size ?? 0)) / 1024 ** 2).toLocaleString()} MB)`
+            : ""}
+          , checks the published checksum when there is one, and the setup agent works out how to run it. Then agents
+          reproduce the bug black-box and write a runnable exploit
+          {downloads.fixed ? " and check it against the fix." : ". With no fixed version, the fix is not tested."}
+        </p>
       ) : (
         huntable && (
           <p className="mt-3 text-[11px] leading-relaxed text-[#777]">
@@ -1909,7 +1991,7 @@ function VendorPanel({
       {info.ai_state?.startsWith("failed") && !runnable && (
         <p className="mt-3 text-[11px] text-[#777]">The model could not help ({info.ai_state.slice(8)}). Upload the installer in the lab project instead.</p>
       )}
-      {!runnable && !info.vulhub && info.ai_state !== "working" && info.product && (
+      {!runnable && !fromDownloads && !info.vulhub && info.ai_state !== "working" && info.product && (
         <p className="mt-3 text-[11px] text-[#777]">
           No image to pull: create the project, then upload the vendor&rsquo;s archive or copy it into the server&rsquo;s inbox.
         </p>

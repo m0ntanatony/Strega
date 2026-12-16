@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy, Cpu, Loader2, Plus, RefreshCw, Server, ShieldCheck, Trash2 } from "lucide-react";
-import { addLabHost, fetchLabHosts, labHostAction, type LabHost } from "@/data/serverSource";
+import { addLabHost, fetchLabHosts, labHostAction, setUpLabHost, type HostSetup, type LabHost } from "@/data/serverSource";
 import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
 import { Badge, formatBytes } from "./LabView";
@@ -18,6 +18,9 @@ export default function LabHostsPanel() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState(false);
+  // An admin password typed in "Add a host", waiting for the operator to
+  // confirm the host key. Held in this page only, and dropped once used.
+  const [pending, setPending] = useState<Record<string, HostSetup>>({});
 
   const load = useCallback(async () => {
     try {
@@ -61,11 +64,26 @@ export default function LabHostsPanel() {
       {loadError && <p className="text-[13px] text-red-400">{loadError}</p>}
 
       {open && (hosts ?? []).map((h) => (
-        <HostRow key={h.name} host={h} users={users[h.name] ?? []} reload={load} />
+        <HostRow
+          key={h.name}
+          host={h}
+          users={users[h.name] ?? []}
+          reload={load}
+          setup={pending[h.name]}
+          onSetupUsed={() => setPending(({ [h.name]: _used, ...rest }) => rest)}
+        />
       ))}
 
       {!open ? null : adding || (hosts && hosts.length === 0) ? (
-        <AddHost keys={keys} onDone={() => { setAdding(false); void load(); }} onCancel={hosts?.length ? () => setAdding(false) : undefined} />
+        <AddHost
+          keys={keys}
+          onDone={(name, setup) => {
+            if (setup) setPending((p) => ({ ...p, [name]: setup }));
+            setAdding(false);
+            void load();
+          }}
+          onCancel={hosts?.length ? () => setAdding(false) : undefined}
+        />
       ) : (
         <SmallButton icon={Plus} onClick={() => setAdding(true)}>
           Add a host
@@ -97,13 +115,17 @@ function AddHost({
   onCancel,
 }: {
   keys: { main: string; relay: string };
-  onDone: () => void;
+  onDone: (name: string, setup: HostSetup | null) => void;
   onCancel?: () => void;
 }) {
   const [name, setName] = useState("");
   const [user, setUser] = useState("strixlab");
   const [address, setAddress] = useState("");
   const [port, setPort] = useState("22");
+  const [byPassword, setByPassword] = useState(true);
+  const [login, setLogin] = useState("root");
+  const [password, setPassword] = useState("");
+  const [installDocker, setInstallDocker] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -113,14 +135,76 @@ function AddHost({
     e.preventDefault();
     setBusy(true);
     setError(null);
-    const res = await addLabHost({ name: name.trim(), user: user.trim(), host: address.trim(), port: Number(port) || 22 });
+    const clean = name.trim();
+    const res = await addLabHost({ name: clean, user: user.trim(), host: address.trim(), port: Number(port) || 22 });
     setBusy(false);
     if (!res.ok) setError(res.error);
-    else onDone();
+    else onDone(clean, byPassword ? { login: login.trim() || "root", password, install_docker: installDocker } : null);
   };
 
   return (
     <form onSubmit={submit} className="space-y-3 rounded-lg border border-white/[0.08] p-3">
+      <div className="flex flex-wrap gap-1.5 text-[12px]">
+        {[
+          { on: true, label: "Set it up for me" },
+          { on: false, label: "I'll run the commands" },
+        ].map((o) => (
+          <button
+            key={o.label}
+            type="button"
+            onClick={() => setByPassword(o.on)}
+            className={cn(
+              "rounded-md border px-2.5 py-1",
+              byPassword === o.on ? "border-white/30 bg-white/[0.06] text-white" : "border-white/[0.08] text-[#888] hover:text-white"
+            )}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+      <div className="text-[12px] font-medium text-[#aaa]">{byPassword ? "The machine" : "Then add it (after step 1 below)"}</div>
+      <div className="grid gap-2 sm:grid-cols-[1fr_1fr_2fr_90px]">
+        <Field label="Name">
+          <input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} className={inputClass} placeholder="vps" />
+        </Field>
+        <Field label="Lab user">
+          <input value={user} onChange={(e) => setUser(e.target.value)} className={inputClass} />
+        </Field>
+        <Field label="Address">
+          <input value={address} onChange={(e) => setAddress(e.target.value)} className={inputClass} placeholder="203.0.113.7" />
+        </Field>
+        <Field label="SSH port">
+          <input value={port} onChange={(e) => setPort(e.target.value)} className={inputClass} />
+        </Field>
+      </div>
+      {byPassword ? (
+        <div className="space-y-2">
+          <p className="max-w-3xl text-[12px] text-[#888]">
+            The lab logs in once with the machine&apos;s admin password, after you confirm its host key. It creates
+            the lab user above, adds it to the docker group, installs Docker if it is missing (Debian/Ubuntu), and
+            installs its own keys. The password is used for that one login and stored nowhere; every login after
+            that uses the lab&apos;s key. Docker access is root-equivalent: use a machine meant for this.
+          </p>
+          <div className="grid gap-2 sm:grid-cols-[1fr_2fr]">
+            <Field label="Admin login (root or a sudo user)">
+              <input value={login} onChange={(e) => setLogin(e.target.value)} className={inputClass} autoComplete="off" />
+            </Field>
+            <Field label="Its password">
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className={inputClass}
+                autoComplete="new-password"
+              />
+            </Field>
+          </div>
+          <label className="flex items-center gap-2 text-[12px] text-[#aaa]">
+            <input type="checkbox" checked={installDocker} onChange={(e) => setInstallDocker(e.target.checked)} />
+            Install Docker and compose if they are missing
+          </label>
+        </div>
+      ) : (
       <div className="space-y-1">
         <div className="flex items-center gap-2 text-[12px] font-medium text-[#aaa]">
           1. Let the lab log in
@@ -141,25 +225,11 @@ function AddHost({
           {commands}
         </pre>
       </div>
-      <div className="text-[12px] font-medium text-[#aaa]">2. Add it</div>
-      <div className="grid gap-2 sm:grid-cols-[1fr_1fr_2fr_90px]">
-        <Field label="Name">
-          <input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} className={inputClass} placeholder="vps" />
-        </Field>
-        <Field label="User">
-          <input value={user} onChange={(e) => setUser(e.target.value)} className={inputClass} />
-        </Field>
-        <Field label="Address">
-          <input value={address} onChange={(e) => setAddress(e.target.value)} className={inputClass} placeholder="203.0.113.7" />
-        </Field>
-        <Field label="SSH port">
-          <input value={port} onChange={(e) => setPort(e.target.value)} className={inputClass} />
-        </Field>
-      </div>
+      )}
       <div className="flex items-center gap-2">
         <button
           type="submit"
-          disabled={busy || !name.trim() || !address.trim()}
+          disabled={busy || !name.trim() || !address.trim() || (byPassword && !password)}
           className="inline-flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-sm font-medium text-black hover:opacity-90 disabled:opacity-40"
         >
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} Add and read its keys
@@ -175,15 +245,35 @@ function AddHost({
   );
 }
 
-function HostRow({ host, users, reload }: { host: LabHost; users: string[]; reload: () => Promise<void> }) {
+function HostRow({
+  host,
+  users,
+  reload,
+  setup,
+  onSetupUsed,
+}: {
+  host: LabHost;
+  users: string[];
+  reload: () => Promise<void>;
+  setup?: HostSetup;
+  onSetupUsed: () => void;
+}) {
   const [busy, setBusy] = useState<"trust" | "check" | "remove" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [did, setDid] = useState<string[]>([]);
   const caps = host.caps;
 
   const act = async (action: "trust" | "check" | "remove") => {
     if (action === "remove" && !window.confirm(`Remove the lab host ${host.name}?`)) return;
     setBusy(action);
-    const res = await labHostAction(action, host.name);
+    let res = await labHostAction(action, host.name);
+    if (res.ok && action === "trust" && setup) {
+      // The key is pinned now, so the password goes only to this machine.
+      res = await setUpLabHost(host.name, setup);
+      onSetupUsed();
+      const done = (res.ok ? (res.data as { host?: LabHost }).host?.setup : null) ?? [];
+      setDid(done);
+    }
     setBusy(null);
     setError(res.ok ? null : res.error);
     await reload();
@@ -235,7 +325,7 @@ function HostRow({ host, users, reload }: { host: LabHost; users: string[]; relo
             ))}
           </ul>
           <SmallButton icon={ShieldCheck} busy={busy === "trust"} disabled={busy !== null} onClick={() => void act("trust")}>
-            They match: trust and connect
+            {setup ? `They match: trust and set it up as ${setup.login}` : "They match: trust and connect"}
           </SmallButton>
         </div>
       )}
@@ -257,9 +347,78 @@ function HostRow({ host, users, reload }: { host: LabHost; users: string[]; relo
           {host.checked_at && <span className="self-center text-[#666]">checked {new Date(host.checked_at).toLocaleString()}</span>}
         </div>
       )}
+      {did.length > 0 && <p className="text-[12px] text-emerald-300/80">Set up: {did.join("; ")}.</p>}
       {host.error && <p className="text-[12px] text-red-400">{host.error}</p>}
+      {host.trusted && (host.error || !caps) && (
+        <PasswordSetup
+          host={host}
+          onDone={async (done) => {
+            setDid(done);
+            await reload();
+          }}
+        />
+      )}
       {users.length > 0 && <p className={cn("text-[12px] text-[#888]")}>Used by {users.join(", ")}</p>}
       {error && <p className="text-[12px] text-red-400">{error}</p>}
     </div>
+  );
+}
+
+/** Set a confirmed host up (again) with its admin password: for a first try that failed. */
+function PasswordSetup({ host, onDone }: { host: LabHost; onDone: (done: string[]) => Promise<void> }) {
+  const [open, setOpen] = useState(false);
+  const [login, setLogin] = useState("root");
+  const [password, setPassword] = useState("");
+  const [installDocker, setInstallDocker] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)} className="text-[12px] text-[#888] underline-offset-2 hover:text-white hover:underline">
+        Set it up with the admin password
+      </button>
+    );
+  }
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    const res = await setUpLabHost(host.name, { login: login.trim() || "root", password, install_docker: installDocker });
+    setBusy(false);
+    setPassword("");
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setError(null);
+    setOpen(false);
+    await onDone((res.data as { host?: LabHost }).host?.setup ?? []);
+  };
+  return (
+    <form onSubmit={submit} className="flex flex-wrap items-end gap-2 text-[12px]">
+      <Field label="Admin login">
+        <input value={login} onChange={(e) => setLogin(e.target.value)} className={cn(inputClass, "w-32")} autoComplete="off" />
+      </Field>
+      <Field label="Password (used once, not kept)">
+        <input
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          className={cn(inputClass, "w-56")}
+          autoComplete="new-password"
+        />
+      </Field>
+      <label className="mb-2 flex items-center gap-1.5 text-[#aaa]">
+        <input type="checkbox" checked={installDocker} onChange={(e) => setInstallDocker(e.target.checked)} /> install Docker
+      </label>
+      <button
+        type="submit"
+        disabled={busy || !password}
+        className="mb-1 inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] px-2.5 py-1 text-[12px] text-white disabled:opacity-40"
+      >
+        {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3" />} Set up
+      </button>
+      {error && <span className="mb-2 text-red-400">{error}</span>}
+    </form>
   );
 }

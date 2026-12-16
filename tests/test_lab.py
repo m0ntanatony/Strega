@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -741,6 +742,56 @@ def test_apps_run_on_a_lab_host_behind_a_relay(  # noqa: PLR0915 - one end-to-en
     # A host in use cannot be removed.
     status, payload = client.post("/api/lab/hosts/remove", {"name": "vps"})
     assert status == 409 and "still use" in payload["error"]
+
+
+def test_a_host_is_set_up_with_a_password_that_is_kept_nowhere(
+    lab_web: tuple[Client, WebState, FakeDocker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, _ = lab_web
+    secret = "correct horse battery staple"  # noqa: S105 - a test value
+    sessions: list[tuple[list[str], str]] = []
+    said = "STRIXLAB: created the user strixlab\nSTRIXLAB: forwarding=yes\nSTRIXLAB: done\n"
+
+    def fake_session(_self: LabHosts, argv: list[str], password: str) -> tuple[int, str]:
+        sessions.append((argv, password))
+        return 0, said
+
+    monkeypatch.setattr(LabHosts, "password_session", fake_session)
+    client.post("/api/lab/hosts/add", {"name": "vps", "user": "strixlab", "host": "203.0.113.7"})
+    body = {"name": "vps", "login": "root", "password": secret, "install_docker": True}
+    # Not before the operator confirmed the host key: the password would go to
+    # whoever answers at that address.
+    status, payload = client.post("/api/lab/hosts/set-up", body)
+    assert status == 400 and "Confirm the host key" in payload["error"]
+    assert not sessions
+    client.post("/api/lab/hosts/trust", {"name": "vps"})
+
+    status, payload = client.post("/api/lab/hosts/set-up", body)
+    assert status == 200, payload
+    assert payload["host"]["error"] is None
+    assert payload["host"]["setup"] == ["created the user strixlab"]
+    ((argv, password),) = sessions
+    assert password == secret
+    assert secret not in " ".join(argv)
+    # The pinned key, and the admin login rather than the lab's user.
+    assert "StrictHostKeyChecking=yes" in argv and "HostKeyAlias=strixlab-vps" in argv
+    assert argv[argv.index("-l") + 1] == "root"
+    script = base64.b64decode(argv[-1].split("printf %s ", 1)[1].split(" ", 1)[0]).decode()
+    keys = client.get("/api/lab/hosts")[1]
+    assert keys["public_key"] in script
+    assert f'command="/bin/false",restrict,port-forwarding {keys['relay_public_key']}' in script
+    assert "U=strixlab" in script and "[ yes = yes ]" in script
+    # Nothing the server keeps holds the password.
+    for path in state.data_dir.rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes(), path
+
+    said = "Permission denied, please try again.\n"
+    status, payload = client.post("/api/lab/hosts/set-up", body)
+    assert status == 400 and "refused root" in payload["error"]
+    said = "STRIXLAB: forwarding=no\nSTRIXLAB: done\n"
+    status, payload = client.post("/api/lab/hosts/set-up", body)
+    assert status == 200 and "AllowTcpForwarding no" in payload["host"]["error"]
 
 
 def test_watch_reviews_new_commits_and_chases_silent_fixes(

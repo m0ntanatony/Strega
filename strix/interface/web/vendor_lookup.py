@@ -14,6 +14,9 @@ without a model:
   fixed tag out of that list;
 * **Vulhub**, when it has an environment for the CVE.
 
+* **The vendor's own downloads** (:mod:`vendor_downloads`), for products with
+  no image: where the vendor keeps every release, and which ones exist.
+
 Only when none of that finds a way to run the product is the local model
 asked, once per product, for the vendor's download page and what installing
 it involves. Every link it gives is checked before it is shown, and an image
@@ -36,11 +39,13 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web import cvedb, feeds
+from strix.interface.web import cvedb, feeds, vendor_downloads
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from strix.interface.web.vendor_downloads import Source
 
 
 logger = logging.getLogger(__name__)
@@ -65,9 +70,13 @@ SYSTEM = (
     "You help an operator install a specific version of a commercial software product in "
     "their own private lab, to reproduce a published CVE. Answer with one JSON object and "
     "nothing else:\n"
-    '{"vendor_site": "", "download_page": "", "docker_image": "", "install": "", '
-    '"licence": "", "notes": ""}\n'
+    '{"vendor_site": "", "download_page": "", "download_url": "", "download_version": "", '
+    '"docker_image": "", "install": "", "licence": "", "notes": ""}\n'
     "- download_page: the vendor's page where old versions can be downloaded, if any.\n"
+    "- download_url: a direct link to one specific version's Linux archive (.zip, .tar.gz, "
+    ".war ...) on the vendor's own site, the kind whose address differs between versions only "
+    "by the version; download_version: the version in that link. Empty if downloads need a "
+    "login or there is no such archive.\n"
     "- docker_image: an image on Docker Hub (namespace/name) that ships this product, if any.\n"
     "- install: two to five sentences on how it is installed (installer, archive, appliance "
     "image, OS requirements, database it needs).\n"
@@ -214,9 +223,11 @@ class VendorLookup:
         *,
         get: Callable[[str], bytes] | None = None,
         ask: Callable[[str, str], str] | None = None,
+        size: Callable[[str], int | None] | None = None,
     ) -> None:
         self.db = db
         self._get = get or _get
+        self._size = size or vendor_downloads.size_of
         self._ask = ask
         self._lock = threading.Lock()
         self._asking: set[str] = set()
@@ -245,7 +256,10 @@ class VendorLookup:
             "ai": known.get("ai"),
             "ai_state": known.get("ai_state") or "",
             "checked": known.get("fetched") or "",
+            "downloads": None,
         }
+        if not (answer["image"] and vulnerable):
+            answer["downloads"] = self.downloads(what, detail, known)
         if ask_ai and self._wants_ai(answer, detail, known):
             answer["ai_state"] = self._ask_later(what, detail, refs)
         return answer
@@ -254,6 +268,8 @@ class VendorLookup:
         self, answer: dict[str, Any], detail: dict[str, Any], known: dict[str, Any]
     ) -> bool:
         if answer["image"] or answer["vulhub"] or known.get("ai") or known.get("ai_state"):
+            return False
+        if (answer.get("downloads") or {}).get("vulnerable"):
             return False
         return str(detail.get("severity") or "").lower() in AI_SEVERITIES
 
@@ -310,6 +326,77 @@ class VendorLookup:
                 )
         return sorted(set(tags), key=_key)[-MAX_TAGS:]
 
+    # -- the vendor's own downloads -------------------------------------------------
+
+    def downloads(
+        self, what: dict[str, Any], detail: dict[str, Any], known: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """The vulnerable and the fixed version's archives, where the vendor keeps them."""
+        source = vendor_downloads.source_for(
+            what["vendor"], what["product"], detail, known.get("ai")
+        )
+        if source is None:
+            return None
+        bounds = list(what["bounds"])
+        versions = self._versions(what, source, bounds)
+        vulnerable, fixed = vendor_downloads.candidates(bounds)
+        if versions:
+            # The vendor's own list beats guessing: the newest version it
+            # published inside the range, and the first one after it.
+            picked, after = pair(versions, bounds)
+            vulnerable = [picked] if picked else vulnerable
+            fixed = [after] if after else []
+        return {
+            "source": source.name,
+            "page": source.page,
+            "notes": source.notes,
+            "listed": len(versions),
+            "vulnerable": self._first_there(source, vulnerable),
+            "fixed": self._first_there(source, fixed),
+        }
+
+    def _versions(self, what: dict[str, Any], source: Source, bounds: list[str]) -> list[str]:
+        key = f"dl-versions:{source.name}:{what['vendor']}/{what['product']}"
+        held = _loads(self.db.marked(key))
+        if (held and not _stale(held.get("at"))) or not feeds.enabled():
+            return list((held or {}).get("versions") or [])
+        versions: list[str] = []
+        for url in vendor_downloads.listing_urls(source, bounds):
+            try:
+                versions += vendor_downloads.parse_versions(source, self._get(url))
+            except (OSError, ValueError) as exc:
+                logger.info("vendor downloads: cannot list %s: %s", url, exc)
+        if versions or not held:
+            ordered = sorted(set(versions), key=_key)
+            stamp = datetime.now(UTC).isoformat(timespec="seconds")
+            self.db.mark(key, json.dumps({"at": stamp, "versions": ordered}))
+            return ordered
+        return list(held.get("versions") or [])
+
+    def _first_there(self, source: Source, versions: list[str]) -> dict[str, Any] | None:
+        """The first of ``versions`` the vendor actually has an archive for."""
+        for version in versions[: vendor_downloads.MAX_PROBES]:
+            for template in source.templates:
+                url = vendor_downloads.fill(template, version)
+                size = self._there(url)
+                if size is not None:
+                    return {"version": version, "url": url, "size": size}
+        return None
+
+    def _there(self, url: str) -> int | None:
+        """Is the file there? Remembered: a published release does not move."""
+        key = f"dl:{url}"
+        held = self.db.marked(key)
+        if held.isdigit():
+            return int(held)
+        # A version not out yet may be out tomorrow: a miss is asked again daily.
+        if (held.startswith("missing:") and not _stale(held[8:], days=1)) or not feeds.enabled():
+            return None
+        size = self._size(url)
+        stamp = datetime.now(UTC).isoformat(timespec="seconds")
+        self.db.mark(key, str(size) if size is not None else f"missing:{stamp}")
+        return size
+
     # -- the model, as a last resort ---------------------------------------------
 
     def _ask_later(
@@ -346,7 +433,7 @@ class VendorLookup:
                     "References: " + ", ".join(r["url"] for r in refs) if refs else "",
                 ]
             )
-            answer = self.checked(self.ask(SYSTEM, prompt))
+            answer = self.checked(self.ask(SYSTEM, prompt), detail)
         except Exception as exc:  # noqa: BLE001 - no model, or a broken answer: say so
             logger.info("vendor lookup: the model could not help with %s: %s", key, exc)
             state = f"failed: {str(exc)[:160]}"
@@ -368,13 +455,27 @@ class VendorLookup:
 
         return json_object(reply)
 
-    def checked(self, answer: dict[str, Any]) -> dict[str, Any]:
+    def checked(
+        self, answer: dict[str, Any], detail: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """The model's answer with every link and image it could not back up removed."""
         out: dict[str, Any] = {}
         for field in ("vendor_site", "download_page"):
             url = str(answer.get(field) or "").strip()
             if url.startswith("https://") and self._reachable(url):
                 out[field] = url
+        # A download link becomes a pattern for every version -- only when it
+        # is on the vendor's own site, names an archive, and the file is there.
+        link = str(answer.get("download_url") or "").strip()
+        version = str(answer.get("download_version") or "").strip()
+        template = vendor_downloads.template_from(link, version)
+        if (
+            template
+            and vendor_downloads.allowed(link, detail or {})
+            and vendor_downloads.is_archive(link)
+            and self._size(link) is not None
+        ):
+            out["download_template"] = template
         image = str(answer.get("docker_image") or "").strip().lower()
         if re.fullmatch(r"[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)?", image):
             full = image if "/" in image else f"library/{image}"
@@ -403,12 +504,20 @@ def _vulhub(entry: dict[str, Any] | None) -> dict[str, str] | None:
     return {"url": str(entry.get("url") or ""), "ref": str(entry.get("ref") or "")}
 
 
-def _stale(stamp: Any) -> bool:
+def _loads(text: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(text) if text else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _stale(stamp: Any, days: int = KEEP_DAYS) -> bool:
     try:
         when = datetime.fromisoformat(str(stamp))
     except ValueError:
         return True
-    return datetime.now(UTC) - when > timedelta(days=KEEP_DAYS)
+    return datetime.now(UTC) - when > timedelta(days=days)
 
 
 def _get(url: str) -> bytes:

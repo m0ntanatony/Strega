@@ -1004,7 +1004,9 @@ export interface CveHunt {
   /** "vendor": a closed-source product run from its image; ``repo`` is then the image. */
   kind?: "source" | "vendor";
   state: "working" | "running" | "failed" | "stopped";
-  stage: "queued" | "cloning" | "deploying" | "launching" | "running";
+  stage: "queued" | "cloning" | "downloading" | "deploying" | "launching" | "running";
+  /** A vendor build fetched from the vendor's own downloads rather than pulled as an image. */
+  downloads?: boolean;
   repo: string;
   fix: string;
   advisory: string;
@@ -1166,6 +1168,26 @@ export interface CveVendor {
   /** "", "working", "done", "failed: …" or "skipped: …". */
   ai_state?: string;
   checked?: string;
+  /** No image: the vendor's own archives of the two versions, when the lab found them. */
+  downloads?: CveDownloads | null;
+}
+
+export interface CveDownload {
+  version: string;
+  url: string;
+  /** Bytes; 0 when the vendor's server did not say. */
+  size: number;
+}
+
+export interface CveDownloads {
+  /** "ofbiz", "wordpress-plugin", "vendor-site" (from the model's link) … */
+  source: string;
+  page: string;
+  notes: string;
+  /** How many versions the vendor lists; 0 when they were guessed from NVD's ranges. */
+  listed: number;
+  vulnerable: CveDownload | null;
+  fixed: CveDownload | null;
 }
 
 export async function fetchCveVendor(cve: string): Promise<CveVendor> {
@@ -2403,6 +2425,8 @@ export interface LabHost {
   created: string;
   checked_at: string | null;
   error: string | null;
+  /** What the password set-up did, right after it ran. */
+  setup?: string[];
   caps: {
     home: string | null;
     arch: string | null;
@@ -2431,6 +2455,17 @@ export async function fetchLabHosts(): Promise<LabHostsPayload> {
 
 export async function addLabHost(body: { name: string; user: string; host: string; port: number }): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/hosts/add", body), "add_failed");
+}
+
+/** The host's admin login, used once to prepare it; the server keeps none of it. */
+export interface HostSetup {
+  login: string;
+  password: string;
+  install_docker: boolean;
+}
+
+export async function setUpLabHost(name: string, setup: HostSetup): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/hosts/set-up", { name, ...setup }), "setup_failed");
 }
 
 export async function labHostAction(action: "trust" | "check" | "remove", name: string): Promise<ActionResult> {
@@ -2532,6 +2567,8 @@ export type TargetCandidate = {
   fix?: string;
   /** Closed source, run from the vendor's image. */
   vendor?: boolean;
+  /** Run from the vendor's own downloads; ``repo`` is then their downloads page. */
+  download?: boolean;
   vulnerable?: string;
   severity?: string;
   cvss?: number | null;

@@ -17,10 +17,12 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import shlex
 import subprocess
 import tarfile
+import tempfile
 import threading
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
@@ -57,6 +59,51 @@ command -v tar >/dev/null 2>&1 && echo tar=yes || echo tar=no
 mkdir -p "$HOME/strix-lab" && echo "free_kb=$(df -Pk "$HOME/strix-lab" | awk 'NR==2{print $4}')"
 """
 _VERSION = re.compile(r"\d+\.\d+[\w.+-]*")
+_SETUP_TIMEOUT = 1200
+# Prints the password ssh asks for; the password itself is only ever in the
+# environment of that one ssh process, never on disk.
+_ASKPASS = '#!/bin/sh\nprintf \'%s\\n\' "$STRIX_LAB_SETUP_PASSWORD"\n'
+# Run as root on a new host: what the manual instructions say, done for you.
+_SETUP_SCRIPT = r"""
+set -e
+exec </dev/null
+U=__USER__
+say() { echo "STRIXLAB: $*"; }
+id -u "$U" >/dev/null 2>&1 || { useradd -m -s /bin/bash "$U"; say "created the user $U"; }
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+  if [ __INSTALL__ = yes ] && command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    say "installing Docker from the distribution's packages"
+    apt-get update -q >/dev/null
+    command -v docker >/dev/null 2>&1 || apt-get install -y -q docker.io >/dev/null
+    for P in docker-compose-v2 docker-compose-plugin docker-compose; do
+      docker compose version >/dev/null 2>&1 && break
+      apt-get install -y -q "$P" >/dev/null 2>&1 || true
+    done
+    command -v systemctl >/dev/null 2>&1 && systemctl enable --now docker >/dev/null 2>&1 || true
+  elif [ __INSTALL__ = yes ]; then
+    say "ERROR: no apt-get here; install Docker and its compose plugin by hand, then check again"
+    exit 3
+  fi
+fi
+getent group docker >/dev/null 2>&1 || groupadd docker
+usermod -aG docker "$U"
+if getent group kvm >/dev/null 2>&1; then usermod -aG kvm "$U"; fi
+H=$(getent passwd "$U" | cut -d: -f6)
+G=$(id -gn "$U")
+install -d -m 700 -o "$U" -g "$G" "$H/.ssh"
+touch "$H/.ssh/authorized_keys"
+K="$H/.ssh/authorized_keys"
+add() { grep -qxF "$1" "$K" || printf '%s\n' "$1" >> "$K"; }
+add '__MAIN__'
+add 'command="/bin/false",restrict,port-forwarding __RELAY__'
+chown "$U:$G" "$H/.ssh/authorized_keys"
+chmod 600 "$H/.ssh/authorized_keys"
+say "installed the lab's keys for $U"
+F=$(sshd -T 2>/dev/null | awk 'tolower($1)=="allowtcpforwarding"{print $2}')
+say "forwarding=${F:-unknown}"
+say done
+"""
 
 
 def valid_host_name(name: str) -> bool:
@@ -241,6 +288,95 @@ class LabHosts:
         self._save(host)
         self._write_known_hosts()
         return self.check(name)
+
+    def set_up(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Prepare a new host with an admin password, the way the manual steps do.
+
+        Logs in once as ``login`` (root, or a user with sudo) with the password
+        the operator typed, against the host key they already confirmed, and
+        creates the lab's user, puts it in the docker group, installs Docker
+        when asked and missing, and installs both lab keys. The password is
+        used for that one login and kept nowhere: not in the host record, not
+        in a file, not in a log. Every login after this is the lab's key.
+        """
+        host = self.require_trusted(name)
+        login = str(body.get("login") or "root").strip()
+        password = str(body.get("password") or "")
+        if not _USER.fullmatch(login):
+            raise LabError("Invalid admin user name.")
+        if not password:
+            raise LabError("Give the admin password; it is used once and not kept.")
+        if "\n" in password or "\r" in password:
+            raise LabError("The password cannot contain a line break.")
+        script = (
+            _SETUP_SCRIPT.replace("__USER__", host["user"])
+            .replace("__INSTALL__", "yes" if body.get("install_docker", True) else "no")
+            .replace("__MAIN__", self.public_key())
+            .replace("__RELAY__", self.relay_public_key())
+        )
+        encoded = base64.b64encode(script.encode()).decode()
+        # The script goes in the command line (it holds public keys only); the
+        # password goes on stdin, read by sudo when there is one to read it.
+        remote = (
+            f'F=$(mktemp) && printf %s {encoded} | base64 -d > "$F" && '
+            'if [ "$(id -u)" = 0 ]; then sh "$F"; else sudo -S -p "" sh "$F"; fi; '
+            'R=$?; rm -f "$F"; exit $R'
+        )
+        argv = [
+            "ssh", "-F", "/dev/null",
+            "-o", f"UserKnownHostsFile={self.known_hosts_path}",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", f"HostKeyAlias={self.alias(name)}", "-o", "StrictHostKeyChecking=yes",
+            "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1",
+            "-o", "PreferredAuthentications=password,keyboard-interactive",
+            "-o", "ConnectTimeout=15",
+            "-p", str(host["port"]), "-l", login, "--", host["host"], remote,
+        ]  # fmt: skip
+        code, output = self.password_session(argv, password)
+        output = output.replace(password, "***")
+        said = [line[10:] for line in output.splitlines() if line.startswith("STRIXLAB: ")]
+        if code != 0 or "done" not in said:
+            failure = next((line for line in said if line.startswith("ERROR: ")), "")
+            if failure:
+                raise LabError(failure[7:])
+            if "Permission denied" in output or "incorrect password" in output.lower():
+                raise LabError(f"The host refused {login} with that password (or sudo did).")
+            raise LabError(f"Setting up {name} failed: {_ssh_error(output)}")
+        forwarding = next((x.split("=", 1)[1] for x in said if x.startswith("forwarding=")), "")
+        host = self.check(name)
+        if forwarding in {"no", "remote"} and not host.get("error"):
+            host["error"] = (
+                f"sshd on {name} has AllowTcpForwarding {forwarding}: apps there would be "
+                "unreachable. Set it to yes (or local) and check again."
+            )
+            self._save(host)
+        host["setup"] = [x for x in said if not x.startswith("forwarding=") and x != "done"]
+        return host
+
+    def password_session(self, argv: list[str], password: str) -> tuple[int, str]:
+        """Run ssh logging in with ``password``, which also goes to its stdin."""
+        with tempfile.TemporaryDirectory(prefix="strixlab-") as folder:
+            askpass = Path(folder) / "askpass"
+            askpass.write_text(_ASKPASS, encoding="utf-8")
+            askpass.chmod(0o700)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": os.environ.get("HOME", "/tmp"),  # noqa: S108
+                "SSH_ASKPASS": str(askpass),
+                "SSH_ASKPASS_REQUIRE": "force",
+                "DISPLAY": "strixlab:0",
+                "STRIX_LAB_SETUP_PASSWORD": password,
+            }
+            try:
+                result = subprocess.run(  # noqa: S603 - fixed binary, no shell
+                    argv, input=password + "\n", capture_output=True, text=True, env=env,
+                    timeout=_SETUP_TIMEOUT, check=False, start_new_session=True,
+                )  # fmt: skip
+            except subprocess.TimeoutExpired:
+                return 124, "timed out"
+            except FileNotFoundError:
+                return 127, "ssh is not installed"
+        return result.returncode, (result.stdout or "") + (result.stderr or "")
 
     def remove(self, name: str) -> None:
         self._path(name).unlink(missing_ok=True)
