@@ -78,6 +78,9 @@ def lab_goals(lab: dict[str, Any], focus: str = "") -> list[str]:
         ]
         if "vulnerable" not in (lab.get("slots") or {}):
             goals = goals[1:]
+        elif "patched" not in (lab.get("slots") or {}):
+            # A vendor that publishes no fixed build: there is nothing to replay against.
+            goals = goals[:1]
         return goals
     if kind == "zero_day" and phase not in {"map", "verify"}:
         where = f"the area named in the task ({focus.strip()[:200]})" if focus.strip() else (
@@ -251,6 +254,8 @@ class Lab:
     def launch_one_day(self, project_id: str, body: dict[str, Any]) -> str:
         project = self._ready(project_id)
         advisory = body.get("advisory") if isinstance(body.get("advisory"), dict) else None
+        if project.get("kind") == PRODUCT:
+            return self._launch_vendor_one_day(project, body, advisory)
         # Not simply the named commit and its parent: advisories often name a
         # release, whose parent already carries the fix.
         refs = self.projects.one_day_refs(
@@ -283,6 +288,47 @@ class Lab:
             caveat=caveat,
         )  # fmt: skip
         title = f"1-day · {project['name']} · {lab['advisory_id'] or fix[:10]}"
+        return self._launch(project, lab, instruction, body, ONE_DAY_SKILLS, title, "standard")
+
+    def _launch_vendor_one_day(
+        self, project: dict[str, Any], body: dict[str, Any], advisory: dict[str, Any] | None
+    ) -> str:
+        """A 1-day on a vendor build: two versions by tag, and no diff between them.
+
+        ``vulnerable`` and ``fix`` name the vendor's versions (image tags or
+        uploaded distributions). Either may be missing -- a vendor that ships
+        no fixed image still leaves a vulnerable one to reproduce on -- but
+        not both.
+        """
+        pid = str(project["id"])
+        vulnerable_ref = str(body.get("vulnerable") or "").strip()
+        fixed_ref = str(body.get("fix") or "").strip()
+        patched_ref = str(body.get("patched_ref") or "").strip() or fixed_ref
+        reproduce = body.get("reproduce", True) is not False
+        slots: dict[str, str] = {}
+        if vulnerable_ref and (reproduce or not patched_ref):
+            slots["vulnerable"] = self.projects.resolve(pid, vulnerable_ref)
+        if patched_ref:
+            slots["patched"] = self.projects.resolve(pid, patched_ref)
+        if not slots:
+            raise LabError("Name the vulnerable version, the fixed one, or both.")
+        project = self.projects.require(pid)
+        deployed = self._deploys(project)
+        if not deployed:
+            raise LabError(
+                "A vendor build has no source to read, so a 1-day needs it running: "
+                "set how it is deployed in Setup first."
+            )
+        lab = self._lab_meta(project, "one_day", slots, deployed)
+        lab["fix"] = slots.get("patched", "")
+        lab["advisory_id"] = (advisory or {}).get("id")
+        lab["vulnerable_note"] = ""
+        instruction = self.vendor_one_day_instruction(
+            project, lab, advisory, str(body.get("instruction") or "")
+        )
+        tags = project.get("tags") or {}
+        shown = " → ".join(str(tags.get(sha) or sha[:10]) for sha in slots.values())
+        title = f"1-day · {project['name']} · {lab['advisory_id'] or shown}"
         return self._launch(project, lab, instruction, body, ONE_DAY_SKILLS, title, "standard")
 
     def launch_zero_day(self, project_id: str, body: dict[str, Any]) -> str:
@@ -895,6 +941,65 @@ class Lab:
         if extra.strip():
             lines += ["", "Operator notes:", _clip(extra, 3000)]
         lines += ["", _RULES, "", _DELIVERABLE, "", "The fix:", "```diff", patch, "```"]
+        return "\n".join(lines)
+
+    def vendor_one_day_instruction(
+        self,
+        project: dict[str, Any],
+        lab: dict[str, Any],
+        advisory: dict[str, Any] | None,
+        extra: str,
+    ) -> str:
+        """The 1-day brief for software whose source nobody gave us."""
+        labels = {"vulnerable": "VULNERABLE (before the fix)", "patched": "PATCHED"}
+        image = str((project.get("deploy") or {}).get("image") or "")
+        lines = [f"LAB 1-DAY RESEARCH (vendor build): {project['name']} ({image or 'no image'})"]
+        if advisory:
+            ident = " / ".join(
+                x for x in [advisory.get("id"), *advisory.get("aliases", [])[:3]] if x
+            )
+            lines.append(f"Advisory: {ident}")
+            if advisory.get("cwes"):
+                lines.append(f"CWE: {', '.join(advisory['cwes'])}")
+            if advisory.get("summary"):
+                lines.append(f"Summary: {_clip(advisory['summary'], 600)}")
+            if advisory.get("details"):
+                lines.append(f"Details: {_clip(advisory['details'], 2500)}")
+        notes = str(project.get("install_notes") or "").strip()
+        if notes:
+            lines += [
+                "",
+                "What the lab knows about this product and its versions:",
+                _clip(notes, 4000),
+            ]
+        lines += ["", self._where(project, lab, labels), ""]
+        if "patched" not in lab["slots"]:
+            lines.append(
+                "No fixed version runs here (the vendor publishes no image of it): reproduce the "
+                "bug on VULNERABLE and say plainly that the fix was not tested."
+            )
+        if "vulnerable" not in lab["slots"]:
+            lines.append(
+                "Only the patched version runs here: work out the original bug from the "
+                "advisory, then go straight to bypasses of the fix."
+            )
+        lines += [
+            "Work in this order (the research/one_day skill has the details):",
+            "1. From the advisory and the vendor's own notes, name the component, the entry "
+            "point and the condition the bug needs. If they disagree with what the running "
+            "instance shows, the instance wins -- say so.",
+            "2. Reproduce the bug on VULNERABLE and keep the working PoC.",
+            "3. Replay it against PATCHED; where the two versions answer differently is where "
+            "the fix is.",
+            "4. Attack the fix: other encodings and parsers, sibling endpoints and methods, the "
+            "same request through another front-end path.",
+            "Every report must set works_on_patched: true when your PoC still works against "
+            "PATCHED (a new vulnerability, filed under a name of its own), false when it works "
+            "only on VULNERABLE (the known bug, reproduced).",
+        ]
+        if extra.strip():
+            lines += ["", "Operator notes:", _clip(extra, 3000)]
+        lines += ["", _RULES, "", _DELIVERABLE]
         return "\n".join(lines)
 
     def zero_day_instruction(

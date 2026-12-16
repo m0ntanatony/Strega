@@ -631,11 +631,16 @@ class CveTracker:
         self.db.store_pocs(cve, found, when=when)
         return {**_shown(found), "fetched": when, "asked": True}
 
-    def vendor(self, raw: Any) -> dict[str, Any]:
-        """Where to get the product a CVE is about, and the two versions to run."""
+    def vendor(self, raw: Any, *, ask_ai: bool = True) -> dict[str, Any]:
+        """Where to get the product a CVE is about, and the two versions to run.
+
+        ``ask_ai=False`` for background callers (the scout): the model is asked
+        only when somebody opens the CVE.
+        """
         cve = clean_cve(raw)
         detail = self.detail(cve)
-        return {"cve": cve, **self.vendors.for_cve(detail, exploits=self.db.exploits_for(cve))}
+        found = self.vendors.for_cve(detail, exploits=self.db.exploits_for(cve), ask_ai=ask_ai)
+        return {"cve": cve, **found}
 
     def osv_fresh(self, raw: Any) -> bool:
         """Would :meth:`osv` answer from what is stored, without asking OSV?"""

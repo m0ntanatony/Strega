@@ -1155,6 +1155,227 @@ const STAGES: { key: CveHunt["stage"]; label: string }[] = [
   { key: "running", label: "Agents building the PoC" },
 ];
 
+/** A vendor build: no clone and no setup agent, the image is pulled by the run. */
+const VENDOR_STAGES: { key: CveHunt["stage"]; label: string }[] = [
+  { key: "deploying", label: "Lab project" },
+  { key: "launching", label: "Start agents" },
+  { key: "running", label: "Both versions up, agents building the PoC" },
+];
+
+/** Following one CVE's hunt: start it, poll it while it works, stop or skip. */
+interface FollowedHunt {
+  hunt: CveHunt | null;
+  busy: boolean;
+  acting: boolean;
+  error: string | null;
+  start: () => Promise<void>;
+  act: (call: (cve: string) => Promise<CveHunt>) => Promise<void>;
+}
+
+function useHunt(cve: string, onOpenRun: (run: string) => void): FollowedHunt {
+  const [hunt, setHunt] = useState<CveHunt | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [acting, setActing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Only a hunt started from this page jumps to its run; opening a CVE whose
+  // hunt is already running should not whisk you away.
+  const clicked = useRef(false);
+
+  // Pick up a hunt already under way, then follow it until the agents start.
+  useEffect(() => {
+    let live = true;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const next = await fetchCveHunt(cve);
+        if (!live) return;
+        setHunt(next);
+        if (next?.state === "working") timer = window.setTimeout(() => void poll(), 2000);
+      } catch {
+        if (live) timer = window.setTimeout(() => void poll(), 5000);
+      }
+    };
+    void poll();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [cve, busy]);
+
+  useEffect(() => {
+    if (clicked.current && hunt?.state === "running" && hunt.run) {
+      clicked.current = false;
+      onOpenRun(hunt.run);
+    }
+  }, [hunt, onOpenRun]);
+
+  const start = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    clicked.current = true;
+    try {
+      setHunt(await startCveHunt(cve));
+    } catch (e) {
+      clicked.current = false;
+      setError(e instanceof Error ? e.message : "Could not start the hunt.");
+    } finally {
+      setBusy(false);
+    }
+  }, [cve]);
+
+  const act = useCallback(
+    async (call: (cve: string) => Promise<CveHunt>) => {
+      setActing(true);
+      setError(null);
+      try {
+        setHunt(await call(cve));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "That did not work.");
+      } finally {
+        setActing(false);
+      }
+    },
+    [cve]
+  );
+
+  return { hunt, busy, acting, error, start, act };
+}
+
+function HuntButton({
+  followed,
+  onOpenRun,
+  disabled = false,
+}: {
+  followed: FollowedHunt;
+  onOpenRun: (run: string) => void;
+  disabled?: boolean;
+}) {
+  const { hunt, busy, start } = followed;
+  const working = hunt?.state === "working";
+  if (hunt?.state === "running" && hunt.run) {
+    return (
+      <button
+        type="button"
+        onClick={() => onOpenRun(hunt.run!)}
+        className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90"
+      >
+        Open the run
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => void start()}
+      disabled={disabled || busy || working}
+      className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
+    >
+      {(busy || working) && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+      {working
+        ? "Working…"
+        : hunt?.state === "failed" || hunt?.state === "stopped"
+          ? "Try again"
+          : "Build the PoC"}
+    </button>
+  );
+}
+
+function HuntProgress({
+  followed,
+  stages,
+}: {
+  followed: FollowedHunt;
+  stages: { key: CveHunt["stage"]; label: string }[];
+}) {
+  const { hunt, acting, act } = followed;
+  if (!hunt) return null;
+  const vendor = hunt.kind === "vendor";
+  const working = hunt.state === "working";
+  const reached = stages.findIndex((s) => s.key === hunt.stage);
+  const lastNote = hunt.notes?.[hunt.notes.length - 1]?.text;
+  return (
+      <>
+        <ol className={cn("mt-3 grid gap-1.5", stages.length === 3 ? "sm:grid-cols-3" : "sm:grid-cols-4")}>
+          {stages.map((stage, i) => {
+            const done = hunt.state === "running" ? true : i < reached;
+            const now = working && i === reached;
+            const failed = hunt.state === "failed" && i === Math.max(reached, 0);
+            return (
+              <li
+                key={stage.key}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-[11px]",
+                  failed
+                    ? "border-rose-500/30 text-rose-300"
+                    : done
+                      ? "border-emerald-500/25 text-emerald-300"
+                      : now
+                        ? "border-sky-500/30 text-sky-200"
+                        : "border-[#222] text-[#666]"
+                )}
+              >
+                {failed ? (
+                  <X className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : done ? (
+                  <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : now ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <span className="h-3 w-3 shrink-0 rounded-full border border-current opacity-50" />
+                )}
+                <span className="truncate">{stage.label}</span>
+              </li>
+            );
+          })}
+        </ol>
+        {hunt.state === "failed" ? (
+          <p className="mt-2 text-[11px] text-rose-300">{hunt.error}</p>
+        ) : lastNote ? (
+          <p className="mt-2 text-[11px] text-[#888]">{lastNote}</p>
+        ) : null}
+        {!vendor && hunt.deployed === false && hunt.state !== "failed" && (
+          <p className="mt-1 text-[11px] text-amber-400/90">
+            The app could not be deployed, so the agents work from the source: a harness that
+            triggers the bug at the vulnerable commit and not at the fix.
+          </p>
+        )}
+        {hunt.setup?.log ? <SetupLog setup={hunt.setup} /> : null}
+        {working && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <span className="text-[10px] text-[#666]">
+              This runs on the server: you can close the tab, it carries on.
+              {stageFor(hunt) ? ` ${stageFor(hunt)} for ${since(hunt.stage_at)}.` : ""}
+            </span>
+            <span className="flex-1" />
+            {!vendor && hunt.stage === "deploying" && (
+              <button
+                type="button"
+                onClick={() => void act(skipCveHuntDeploy)}
+                disabled={acting}
+                className="rounded border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] hover:border-[#3a3a3a] hover:text-white disabled:opacity-40"
+              >
+                Carry on without deploying
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void act(stopCveHunt)}
+              disabled={acting}
+              className="rounded border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40"
+            >
+              Stop
+            </button>
+          </div>
+        )}
+        {hunt.state === "stopped" && (
+          <p className="mt-2 text-[11px] text-[#888]">
+            Stopped. What it had already built is kept: starting again picks up from there.
+          </p>
+        )}
+      </>
+  );
+}
+
 /**
  * One button: the server clones the repository, has the setup agent deploy
  * the vulnerable commit, and starts agents writing the proof-of-concept.
@@ -1163,12 +1384,8 @@ const STAGES: { key: CveHunt["stage"]; label: string }[] = [
 function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) => void }) {
   const [plan, setPlan] = useState<CveOneDay | null>(cve.one_day);
   const [checked, setChecked] = useState(cve.osv_checked);
-  const [hunt, setHunt] = useState<CveHunt | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Only a hunt started from this page jumps to its run; opening a CVE whose
-  // hunt is already running should not whisk you away.
-  const clicked = useRef(false);
+  const followed = useHunt(cve.cve, onOpenRun);
+  const { hunt, error } = followed;
 
   // OSV is asked the first time anyone opens the CVE, after the page shows.
   useEffect(() => {
@@ -1188,34 +1405,6 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
     };
   }, [cve]);
 
-  // Pick up a hunt already under way, then follow it until the agents start.
-  useEffect(() => {
-    let live = true;
-    let timer = 0;
-    const poll = async () => {
-      try {
-        const next = await fetchCveHunt(cve.cve);
-        if (!live) return;
-        setHunt(next);
-        if (next?.state === "working") timer = window.setTimeout(() => void poll(), 2000);
-      } catch {
-        if (live) timer = window.setTimeout(() => void poll(), 5000);
-      }
-    };
-    void poll();
-    return () => {
-      live = false;
-      window.clearTimeout(timer);
-    };
-  }, [cve.cve, busy]);
-
-  useEffect(() => {
-    if (clicked.current && hunt?.state === "running" && hunt.run) {
-      clicked.current = false;
-      onOpenRun(hunt.run);
-    }
-  }, [hunt, onOpenRun]);
-
   if (!checked) {
     return (
       <section className="flex items-center gap-3 rounded-xl border border-[#222] px-4 py-3.5" aria-label="Looking for a fixing commit">
@@ -1229,41 +1418,7 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
     );
   }
 
-  if (!plan) return <VendorPanel cve={cve.cve} />;
-
-  const start = async () => {
-    setBusy(true);
-    setError(null);
-    clicked.current = true;
-    try {
-      setHunt(await startCveHunt(cve.cve));
-    } catch (e) {
-      clicked.current = false;
-      setError(e instanceof Error ? e.message : "Could not start the hunt.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const [acting, setActing] = useState(false);
-  const act = useCallback(
-    async (call: (cve: string) => Promise<CveHunt>) => {
-      setActing(true);
-      setError(null);
-      try {
-        setHunt(await call(cve.cve));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "That did not work.");
-      } finally {
-        setActing(false);
-      }
-    },
-    [cve.cve]
-  );
-
-  const working = hunt?.state === "working";
-  const reached = hunt ? STAGES.findIndex((s) => s.key === hunt.stage) : -1;
-  const lastNote = hunt?.notes?.[hunt.notes.length - 1]?.text;
+  if (!plan) return <VendorPanel cve={cve.cve} followed={followed} onOpenRun={onOpenRun} />;
 
   return (
     <section className="rounded-xl border border-[#262626] bg-[rgba(255,255,255,0.02)] px-4 py-3.5">
@@ -1275,111 +1430,11 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
             {plan.repo} @ {plan.fix.slice(0, 12)}
           </p>
         </div>
-        {hunt?.state === "running" && hunt.run ? (
-          <button
-            type="button"
-            onClick={() => onOpenRun(hunt.run!)}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90"
-          >
-            Open the run
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => void start()}
-            disabled={busy || working}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
-          >
-            {(busy || working) && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
-            {working
-              ? "Working…"
-              : hunt?.state === "failed" || hunt?.state === "stopped"
-                ? "Try again"
-                : "Build the PoC"}
-          </button>
-        )}
+        <HuntButton followed={followed} onOpenRun={onOpenRun} />
       </div>
 
       {hunt ? (
-        <>
-          <ol className="mt-3 grid gap-1.5 sm:grid-cols-4">
-            {STAGES.map((stage, i) => {
-              const done = hunt.state === "running" ? true : i < reached;
-              const now = working && i === reached;
-              const failed = hunt.state === "failed" && i === Math.max(reached, 0);
-              return (
-                <li
-                  key={stage.key}
-                  className={cn(
-                    "flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-[11px]",
-                    failed
-                      ? "border-rose-500/30 text-rose-300"
-                      : done
-                        ? "border-emerald-500/25 text-emerald-300"
-                        : now
-                          ? "border-sky-500/30 text-sky-200"
-                          : "border-[#222] text-[#666]"
-                  )}
-                >
-                  {failed ? (
-                    <X className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  ) : done ? (
-                    <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  ) : now ? (
-                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <span className="h-3 w-3 shrink-0 rounded-full border border-current opacity-50" />
-                  )}
-                  <span className="truncate">{stage.label}</span>
-                </li>
-              );
-            })}
-          </ol>
-          {hunt.state === "failed" ? (
-            <p className="mt-2 text-[11px] text-rose-300">{hunt.error}</p>
-          ) : lastNote ? (
-            <p className="mt-2 text-[11px] text-[#888]">{lastNote}</p>
-          ) : null}
-          {hunt.deployed === false && hunt.state !== "failed" && (
-            <p className="mt-1 text-[11px] text-amber-400/90">
-              The app could not be deployed, so the agents work from the source: a harness that
-              triggers the bug at the vulnerable commit and not at the fix.
-            </p>
-          )}
-          {hunt.setup?.log ? <SetupLog setup={hunt.setup} /> : null}
-          {working && (
-            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
-              <span className="text-[10px] text-[#666]">
-                This runs on the server: you can close the tab, it carries on.
-                {stageFor(hunt) ? ` ${stageFor(hunt)} for ${since(hunt.stage_at)}.` : ""}
-              </span>
-              <span className="flex-1" />
-              {hunt.stage === "deploying" && (
-                <button
-                  type="button"
-                  onClick={() => void act(skipCveHuntDeploy)}
-                  disabled={acting}
-                  className="rounded border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] hover:border-[#3a3a3a] hover:text-white disabled:opacity-40"
-                >
-                  Carry on without deploying
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => void act(stopCveHunt)}
-                disabled={acting}
-                className="rounded border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40"
-              >
-                Stop
-              </button>
-            </div>
-          )}
-          {hunt.state === "stopped" && (
-            <p className="mt-2 text-[11px] text-[#888]">
-              Stopped. What it had already built is kept: starting again picks up from there.
-            </p>
-          )}
-        </>
+        <HuntProgress followed={followed} stages={STAGES} />
       ) : (
         <p className="mt-2.5 text-[11px] leading-relaxed text-[#777]">
           One click, no further questions: the lab clones the repository, an agent works out how to
@@ -1608,9 +1663,19 @@ function ExploitRow({
 /**
  * A closed-source product: no fixing commit, so no diff. What a 1-day needs
  * instead is the software in two versions; this says where to get it and
- * which two, and sets up a vendor-build lab project with one click.
+ * which two. When the vendor publishes an image with a vulnerable tag, the
+ * same one-click hunt runs on it; otherwise it sets up a vendor-build lab
+ * project for the operator to give versions to.
  */
-function VendorPanel({ cve }: { cve: string }) {
+function VendorPanel({
+  cve,
+  followed,
+  onOpenRun,
+}: {
+  cve: string;
+  followed: FollowedHunt;
+  onOpenRun: (run: string) => void;
+}) {
   const [info, setInfo] = useState<CveVendor | null>(null);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1674,6 +1739,9 @@ function VendorPanel({ cve }: { cve: string }) {
   const ai = info.ai ?? null;
   const image = info.image ?? null;
   const runnable = Boolean(image || ai?.docker_image);
+  // Something to pull in a version inside the affected range: one click will do.
+  const huntable = Boolean(image && info.vulnerable);
+  const hunt = followed.hunt;
   const product = (info.product ?? "").replace(/_/g, " ");
 
   return (
@@ -1694,12 +1762,18 @@ function VendorPanel({ cve }: { cve: string }) {
             onClick={() => void create()}
             disabled={busy}
             title="A vendor-build project in the research lab, with these versions and links in its notes"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-white px-3 py-1.5 text-xs font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-opacity disabled:opacity-40",
+              huntable || hunt
+                ? "border border-[#2a2a2a] text-[#ccc] hover:border-[#3a3a3a] hover:text-white"
+                : "bg-white text-black hover:opacity-90"
+            )}
           >
             {busy && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
-            Create lab project
+            {huntable || hunt ? "Open in the lab" : "Create lab project"}
           </button>
         )}
+        {(huntable || hunt) && <HuntButton followed={followed} onOpenRun={onOpenRun} disabled={!huntable} />}
       </div>
 
       <dl className="mt-3 grid gap-x-6 gap-y-1.5 text-[11px] sm:grid-cols-[120px_1fr]">
@@ -1799,6 +1873,27 @@ function VendorPanel({ cve }: { cve: string }) {
           </>
         )}
       </dl>
+
+      {hunt ? (
+        <HuntProgress followed={followed} stages={hunt.kind === "vendor" ? VENDOR_STAGES : STAGES} />
+      ) : (
+        huntable && (
+          <p className="mt-3 text-[11px] leading-relaxed text-[#777]">
+            One click: the lab makes a vendor-build project, pulls{" "}
+            <span className="font-mono text-[#aaa]">{info.vulnerable}</span>
+            {info.fixed ? (
+              <>
+                {" "}and <span className="font-mono text-[#aaa]">{info.fixed}</span>, waits until both answer
+              </>
+            ) : (
+              ", waits until it answers"
+            )}
+            , then agents reproduce the bug black-box and write a runnable exploit
+            {info.fixed ? " and check it against the fix." : ". With no fixed image, the fix is not tested."}
+          </p>
+        )
+      )}
+      {followed.error && <p className="mt-2 text-[11px] text-rose-300">{followed.error}</p>}
 
       {info.ai_state === "working" && (
         <p className="mt-3 flex items-center gap-1.5 text-[11px] text-[#888]">

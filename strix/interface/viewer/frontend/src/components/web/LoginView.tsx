@@ -37,7 +37,7 @@ export default function LoginView({ onLoggedIn }: { onLoggedIn: (username: strin
         <div className="flex items-center gap-2.5">
           <img src="./logo.png" alt="" className="w-10 h-8 object-cover" />
           <div>
-            <h1 className="text-lg font-semibold">Strix</h1>
+            <h1 className="text-lg font-semibold">Strega</h1>
             <p className="text-xs text-[#666]">Sign in to the web console</p>
           </div>
         </div>

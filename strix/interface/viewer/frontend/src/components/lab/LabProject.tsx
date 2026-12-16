@@ -253,7 +253,11 @@ export default function LabProjectView({
       ) : tab === "setup" ? (
         <SetupTab project={project} refs={refs} reload={load} />
       ) : tab === "one_day" ? (
-        <OneDayTab project={project} refs={refs} onLaunched={onLaunched} />
+        project.kind === "product" ? (
+          <VendorOneDayTab project={project} refs={refs} onLaunched={onLaunched} />
+        ) : (
+          <OneDayTab project={project} refs={refs} onLaunched={onLaunched} />
+        )
       ) : tab === "zero_day" ? (
         <ZeroDayTab project={project} refs={refs} onLaunched={onLaunched} />
       ) : tab === "watch" ? (
@@ -1481,6 +1485,98 @@ function OneDayTab({
         <ScanOptions mode={mode} setMode={setMode} budget={budget} setBudget={setBudget} />
         {launchError && <ErrorBox>{launchError}</ErrorBox>}
         <LaunchButton onClick={() => void launch()} disabled={!fix.trim() || launching} busy={launching}>
+          Start 1-day hunt
+        </LaunchButton>
+      </Card>
+    </div>
+  );
+}
+
+/**
+ * A 1-day on a vendor build: no fix commit and no diff, so the two versions
+ * are named by the vendor's tags (or uploaded distributions) and the agents
+ * work black-box between them. The CVE tracker fills this in by itself for
+ * a CVE whose product is on Docker Hub; this is the same thing by hand.
+ */
+function VendorOneDayTab({
+  project,
+  refs,
+  onLaunched,
+}: {
+  project: LabProject;
+  refs: Refs | null;
+  onLaunched: (run: string) => void;
+}) {
+  const [advisoryId, setAdvisoryId] = useState("");
+  const [vulnerable, setVulnerable] = useState("");
+  const [fixed, setFixed] = useState("");
+  const [notes, setNotes] = useState("");
+  const [mode, setMode] = useState<"quick" | "standard" | "deep">("standard");
+  const [budget, setBudget] = useState("10");
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+
+  const launch = async () => {
+    setLaunching(true);
+    setLaunchError(null);
+    const id = advisoryId.trim();
+    const res = await launchLab({
+      id: project.id,
+      kind: "one_day",
+      vulnerable: vulnerable.trim(),
+      fix: fixed.trim(),
+      reproduce: true,
+      advisory: id ? { id, aliases: [], cwes: [], summary: "" } : null,
+      instruction: notes,
+      scan_mode: mode,
+      max_budget_usd: budget ? Number(budget) : null,
+    });
+    setLaunching(false);
+    if (!res.ok) setLaunchError(res.error);
+    else onLaunched(String(res.data.run));
+  };
+
+  return (
+    <div className="space-y-5">
+      <Card title="Reproduce a known vulnerability" icon={Bug}>
+        <p className="text-[13px] text-[#888]">
+          A vendor build has no source and no fix commit. Name the version that is vulnerable and the first one that is
+          fixed: the lab runs both side by side, the agents reproduce the bug on the first and check whether it still
+          works on the second. Leave the fixed version empty if the vendor publishes none. What the project&rsquo;s
+          install notes say about the CVE is handed to the agents too.
+        </p>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="Advisory (optional)" hint="CVE or vendor advisory id.">
+            <input
+              value={advisoryId}
+              onChange={(e) => setAdvisoryId(e.target.value)}
+              className={cn(inputClass, "font-mono")}
+              placeholder="CVE-2023-22527"
+            />
+          </Field>
+          <Field label="Vulnerable version">
+            <RefPicker refs={refs} value={vulnerable} onChange={setVulnerable} />
+          </Field>
+          <Field label="Fixed version" hint="Optional.">
+            <RefPicker refs={refs} value={fixed} onChange={setFixed} emptyLabel="None" />
+          </Field>
+        </div>
+        <Field label="Notes for the agents (optional)">
+          <textarea
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            rows={3}
+            className={inputClass}
+            placeholder="The setup wizard needs a licence: use the trial key in the install notes."
+          />
+        </Field>
+        <ScanOptions mode={mode} setMode={setMode} budget={budget} setBudget={setBudget} />
+        {launchError && <ErrorBox>{launchError}</ErrorBox>}
+        <LaunchButton
+          onClick={() => void launch()}
+          disabled={!(vulnerable.trim() || fixed.trim()) || launching}
+          busy={launching}
+        >
           Start 1-day hunt
         </LaunchButton>
       </Card>

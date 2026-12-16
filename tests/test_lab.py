@@ -2266,3 +2266,64 @@ def test_a_vendor_build_with_no_version_picked_is_not_deployed_as_head(lab_web: 
     incoming.write_bytes(_tarball())
     record = lab.projects.adopt_dist(project["id"], "confluence-9.2.1.tar.gz", incoming)
     assert lab.projects.resolve(project["id"], "HEAD") == record["id"]
+
+
+# -- a 1-day on a vendor build -------------------------------------------------------
+
+
+def test_a_vendor_one_day_runs_both_tags_and_hands_over_no_diff(lab_web: _LabWeb) -> None:
+    """No source, no fix commit: the vulnerable and fixed images, side by side."""
+    client, state, docker = lab_web
+    project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    state.lab.projects.set_config(project["id"], {"deploy": {"port": 8090}})
+    state.lab.projects.set_notes(project["id"], "## CVE-2023-22527\n- Vulnerable version: 8.5.3")
+    status, payload = client.post(
+        "/api/lab/launch",
+        {"id": project["id"], "kind": "one_day", "vulnerable": "8.5.3", "fix": "8.5.4",
+         "advisory": {"id": "CVE-2023-22527", "summary": "Template injection"}},
+    )  # fmt: skip
+    assert status == 200, payload
+    scan = _wait(lambda: _scans(state))[0]
+    argv = scan["argv"]
+    assert f"--target=http://vulnerable.{project['id']}.lab:8090" in argv
+    assert f"--target=http://patched.{project['id']}.lab:8090" in argv
+    instruction = next(a for a in argv if a.startswith("--instruction="))
+    assert "vendor build" in instruction
+    assert "version 8.5.3" in instruction and "version 8.5.4" in instruction
+    assert "Vulnerable version: 8.5.3" in instruction  # the lab's notes travel with it
+    assert "```diff" not in instruction
+    deploy_dir = state.data_dir / ".web/lab/deploy"
+    for slot, tag in (("vulnerable", "8.5.3"), ("patched", "8.5.4")):
+        compose = json.loads((deploy_dir / f"{project['id']}-{slot}.compose.json").read_text())
+        assert compose["services"]["app"]["image"] == f"atlassian/confluence:{tag}"
+    assert len([c for c in docker.calls if "up" in c]) == 2
+    job = state.jobs.read_job(payload["run"])
+    lab = job["request"]["lab"]
+    assert set(lab["slots"]) == {"vulnerable", "patched"}
+    assert len(job["request"]["goals"]) == 2
+
+
+def test_a_vendor_one_day_without_a_fixed_image_reproduces_only(lab_web: _LabWeb) -> None:
+    client, state, _ = lab_web
+    project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    state.lab.projects.set_config(project["id"], {"deploy": {"port": 8090}})
+    status, payload = client.post(
+        "/api/lab/launch",
+        {"id": project["id"], "kind": "one_day", "vulnerable": "8.5.3", "fix": ""},
+    )
+    assert status == 200, payload
+    job = state.jobs.read_job(payload["run"])
+    assert set(job["request"]["lab"]["slots"]) == {"vulnerable"}
+    # Nothing to replay against, so no goal asks for it.
+    assert len(job["request"]["goals"]) == 1
+    assert "patched" not in job["request"]["goals"][0].lower()
+
+
+def test_a_vendor_one_day_needs_a_version(lab_web: _LabWeb) -> None:
+    client, state, _ = lab_web
+    project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    status, payload = client.post(
+        "/api/lab/launch", {"id": project["id"], "kind": "one_day", "fix": ""}
+    )
+    assert status in {400, 409}
+    assert "vulnerable version" in payload["error"]

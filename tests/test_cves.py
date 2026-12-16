@@ -630,6 +630,9 @@ class _Projects:
                     "note": "only changes release metadata"}  # fmt: skip
         return {"fix": fix, "vulnerable": "parent0", "kind": "patch", "note": ""}
 
+    def set_notes(self, pid: str, notes: str) -> None:
+        self.items[pid]["install_notes"] = notes
+
     def set_config(self, pid: str, body: dict[str, Any]) -> dict[str, Any]:
         self.configs.append(body)
         self.items[pid].setdefault("deploy", {}).update(body.get("deploy") or {})
@@ -678,11 +681,15 @@ class _Lab:
 
 
 class _Tracker:
-    def __init__(self, detail: dict[str, Any]) -> None:
+    def __init__(self, detail: dict[str, Any], vendor: dict[str, Any] | None = None) -> None:
         self._detail = detail
+        self._vendor = vendor or {"product": None, "references": [], "vulhub": None}
 
     def detail(self, _cve: Any, **_k: Any) -> dict[str, Any]:
         return self._detail
+
+    def vendor(self, cve: Any, **_k: Any) -> dict[str, Any]:
+        return {"cve": str(cve), **self._vendor}
 
 
 _READY = {
@@ -700,10 +707,67 @@ _READY = {
 }
 
 
-def _hunts(tmp_path: Path, lab: _Lab, detail: dict[str, Any] | None = None) -> cve_lab.Hunts:
+def _hunts(
+    tmp_path: Path,
+    lab: _Lab,
+    detail: dict[str, Any] | None = None,
+    vendor: dict[str, Any] | None = None,
+) -> cve_lab.Hunts:
     return cve_lab.Hunts(
-        tmp_path, lab, _Tracker(detail or _READY), sleep=lambda _s: None  # type: ignore[arg-type]
+        tmp_path,
+        lab,  # type: ignore[arg-type]
+        _Tracker(detail or _READY, vendor),  # type: ignore[arg-type]
+        sleep=lambda _s: None,
     )
+
+
+_CONFLUENCE = {
+    "vendor": "atlassian",
+    "product": "confluence_data_center",
+    "bounds": ["8.0.0 <= v < 8.5.4"],
+    "references": [],
+    "vulhub": None,
+    "image": {"name": "atlassian/confluence", "official": False},
+    "vulnerable": "8.5.3",
+    "fixed": "8.5.4",
+    "ai": None,
+}
+
+
+def test_a_vendor_cve_hunts_the_vendor_image_in_two_versions(tmp_path: Path) -> None:
+    """No fixing commit, but the vendor publishes an image: still one click."""
+    projects = _Projects()
+    lab = _Lab(projects)
+    detail = {"cve": "CVE-2023-22527", "one_day": None, "description": "OGNL injection",
+              "severity": "critical", "weaknesses": ["CWE-74"]}  # fmt: skip
+    hunts = _hunts(tmp_path, lab, detail, _CONFLUENCE)
+    started = hunts.start("CVE-2023-22527")
+    assert started["kind"] == "vendor"
+    assert started["repo"] == "atlassian/confluence"
+    hunt = _finish(hunts, "CVE-2023-22527")
+
+    assert hunt["state"] == "running", hunt
+    assert projects.created == [
+        {"kind": "product", "name": "Confluence Data Center", "image": "atlassian/confluence"}
+    ]
+    # The image is known: no clone, and no setup agent working out a deployment.
+    assert lab.setup.started == []
+    pid, body = lab.launched[0]
+    assert body["vulnerable"] == "8.5.3"
+    assert body["fix"] == "8.5.4"
+    assert body["advisory"]["id"] == "CVE-2023-22527"
+    assert body["advisory"]["cwes"] == ["CWE-74"]
+    assert "8.5.3" in projects.items[pid]["install_notes"]
+    assert any("vulnerable 8.5.3, fixed 8.5.4" in n["text"] for n in hunt["notes"])
+
+
+def test_a_vendor_cve_with_no_image_says_what_to_do_instead(tmp_path: Path) -> None:
+    lab = _Lab(_Projects())
+    vendor = {**_CONFLUENCE, "image": None, "vulnerable": None, "fixed": None}
+    hunts = _hunts(tmp_path, lab, {"cve": "CVE-2026-0002", "one_day": None}, vendor)
+    with pytest.raises(cves.NotFoundError, match="no image of it on Docker Hub"):
+        hunts.start("CVE-2026-0002")
+    assert hunts.get("CVE-2026-0002") is None
 
 
 def _finish(hunts: cve_lab.Hunts, cve: str = "CVE-2021-44228") -> dict[str, Any]:

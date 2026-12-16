@@ -418,6 +418,15 @@ class _StubTracker:
     def osv_fresh(self, cve: str) -> bool:
         return cve in self.fresh
 
+    #: Vendor answers for CVEs with no fix commit (closed-source products).
+    vendors: dict[str, dict[str, Any]] = {}  # noqa: RUF012 - replaced per test, never mutated
+    vendor_asks: int = 0
+
+    def vendor(self, cve: str, *, ask_ai: bool = True) -> dict[str, Any]:
+        assert ask_ai is False, "the scout never spends a model call"
+        self.vendor_asks += 1
+        return {"cve": cve, **self.vendors.get(cve, {"product": None})}
+
 
 def _scout(tmp_path: Path, **kwargs: Any) -> Scout:
     return Scout(tmp_path, _StubTracker(), Store(tmp_path), **kwargs)
@@ -1014,3 +1023,39 @@ def test_a_findings_screenshots_are_copied_into_its_folder(tmp_path: Path) -> No
     evidence = (folder / "evidence.md").read_text()
     assert "![passwd rendered via the LFI](evidence/vuln-0001-1.png)" in evidence
     assert "{'file'" not in evidence
+
+
+def test_a_closed_source_cve_with_a_vendor_image_is_suggested_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    tracker = _StubTracker()
+    tracker.vendors = {
+        "CVE-2026-4444": {
+            "product": "confluence",
+            "image": {"name": "atlassian/confluence"},
+            "vulnerable": "8.5.3",
+            "fixed": "",
+        }
+    }
+    state = Scout(tmp_path, tracker, Store(tmp_path)).refresh()
+
+    found = next(c for c in state["one_day"] if c["cve"] == "CVE-2026-4444")
+    assert found["vendor"] is True
+    assert found["repo"] == "atlassian/confluence" and found["vulnerable"] == "8.5.3"
+    assert any("Docker Hub" in r for r in found["reasons"])
+    assert not any("fix commit is known" in r for r in found["reasons"])
+    assert "diff" not in found["testing"]["why"]
+    # An image is not a codebase: it never becomes a 0-day suggestion.
+    assert all(c["repo"] != "atlassian/confluence" for c in state["zero_day"])
+
+
+def test_vendor_lookups_are_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    monkeypatch.setattr("strix.interface.web.research_scout.MAX_VENDOR_LOOKUPS", 0)
+    tracker = _StubTracker()
+    tracker.vendors = {"CVE-2026-4444": {"image": {"name": "x/y"}, "vulnerable": "1.0"}}
+    state = Scout(tmp_path, tracker, Store(tmp_path)).refresh()
+
+    assert tracker.vendor_asks == 0
+    assert all(c["cve"] != "CVE-2026-4444" for c in state["one_day"])

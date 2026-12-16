@@ -948,6 +948,8 @@ export interface CveSyncStatus {
 /** A one-click 1-day: where it has got to. */
 export interface CveHunt {
   cve: string;
+  /** "vendor": a closed-source product run from its image; ``repo`` is then the image. */
+  kind?: "source" | "vendor";
   state: "working" | "running" | "failed" | "stopped";
   stage: "queued" | "cloning" | "deploying" | "launching" | "running";
   repo: string;
@@ -2389,10 +2391,13 @@ export async function resolveLabAdvisory(query: string): Promise<ActionResult> {
 export interface LabLaunchParams {
   id: string;
   kind: "one_day" | "zero_day";
+  /** A commit for a repository; for a vendor build, the fixed version's tag. */
   fix?: string;
+  /** Vendor builds only: the vulnerable version's tag. */
+  vulnerable?: string;
   patched_ref?: string;
   reproduce?: boolean;
-  advisory?: LabAdvisory | null;
+  advisory?: LabAdvisory | { id: string; aliases: string[]; cwes: string[]; summary: string } | null;
   ref?: string;
   focus?: string;
   instruction?: string;
@@ -2468,8 +2473,13 @@ export type TargetCandidate = {
   // 1-day
   cve?: string;
   title?: string;
+  /** A repository URL; for a vendor candidate, the Docker Hub image. */
   repo?: string;
+  /** The fix commit; for a vendor candidate, the fixed version's tag (may be empty). */
   fix?: string;
+  /** Closed source, run from the vendor's image. */
+  vendor?: boolean;
+  vulnerable?: string;
   severity?: string;
   cvss?: number | null;
   epss?: number | null;

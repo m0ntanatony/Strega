@@ -16,7 +16,9 @@ Each hunt's progress is written to ``<data>/.web/cves/hunts/<CVE>.json``, so
 the page can follow it and a second click finds the one already running.
 
 Nothing here invents a target. A CVE with no known fixing commit has nothing
-for the lab to diff, and the answer is that there is no 1-day to build.
+for the lab to diff; if it is a vendor product published as an image, the
+1-day runs the vulnerable and fixed tags side by side instead (black-box),
+and with neither the answer is that there is no 1-day to build.
 """
 
 from __future__ import annotations
@@ -101,6 +103,55 @@ def plan(tracker: CveTracker, cve: str) -> dict[str, Any]:
         "severity": str(detail.get("severity") or "unknown"),
         "alternatives": one_day["alternatives"],
     }
+
+
+def vendor_plan(tracker: CveTracker, cve: str) -> dict[str, Any]:
+    """A 1-day on a closed-source product: the vendor's image in two versions.
+
+    Only when there is something to run -- an image on Docker Hub from the
+    vendor (or an official one) and a published tag inside the affected
+    range. The fixed tag is optional: some vendors stop publishing images,
+    and reproducing on the vulnerable version is still worth having.
+    """
+    info = tracker.vendor(cve)
+    image = str((info.get("image") or {}).get("name") or "")
+    vulnerable = str(info.get("vulnerable") or "")
+    if not image or not vulnerable:
+        why = (
+            "no image of it on Docker Hub"
+            if not image
+            else "no tag of its image falls in the affected range"
+        )
+        msg = (
+            f"{info.get('cve') or cve} has no public fixing commit, and {why}. Create the lab "
+            "project from the vendor panel and add the two versions by hand (an image tag or "
+            "the vendor's download)."
+        )
+        raise NotFoundError(msg)
+    detail = tracker.detail(cve)
+    return {
+        "kind": "vendor",
+        "cve": info.get("cve") or cve,
+        "image": image,
+        "repo": image,
+        "vulnerable": vulnerable,
+        "fix": str(info.get("fixed") or ""),
+        "advisory": info.get("cve") or cve,
+        "aliases": [],
+        "cwes": list(detail.get("weaknesses") or []),
+        "summary": str(detail.get("description") or "")[:600],
+        "details": "",
+        "severity": str(detail.get("severity") or "unknown"),
+        "alternatives": [],
+    }
+
+
+def any_plan(tracker: CveTracker, cve: str) -> dict[str, Any]:
+    """The source 1-day when there is a fixing commit, else the vendor one."""
+    try:
+        return plan(tracker, cve)
+    except NotFoundError:
+        return vendor_plan(tracker, cve)
 
 
 def project_for(lab: Lab, repo_url: str) -> dict[str, Any] | None:
@@ -262,7 +313,7 @@ class Hunts:
         exactly like a hunt that has died.
         """
         pid = hunt.get("project_id")
-        if hunt.get("stage") != "deploying" or not pid:
+        if hunt.get("stage") != "deploying" or not pid or hunt.get("kind") == "vendor":
             return hunt
         try:
             status = self.lab.setup.status(str(pid))
@@ -317,14 +368,17 @@ class Hunts:
             existing = self.get(cve)
             if existing and existing.get("state") == "working":
                 return existing
-            wanted = plan(self.tracker, cve)  # raises NotFoundError: no fix commit
+            # NotFoundError: no fixing commit, and no vendor image to run either.
+            wanted = any_plan(self.tracker, cve)
             hunt = self._save(
                 {
                     "cve": cve,
+                    "kind": wanted.get("kind") or "source",
                     "state": "working",
                     "stage": "queued",
                     "repo": wanted["repo"],
                     "fix": wanted["fix"],
+                    "vulnerable": wanted.get("vulnerable"),
                     "advisory": wanted["advisory"],
                     "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
                     "run": None,
@@ -371,10 +425,14 @@ class Hunts:
     def _wanted(self, hunt: dict[str, Any]) -> dict[str, Any]:
         """What the hunt was started with, asked for again or read back off disk."""
         cve = str(hunt.get("cve") or "")
+        vendor = hunt.get("kind") == "vendor"
         try:
-            return plan(self.tracker, cve)
+            return vendor_plan(self.tracker, cve) if vendor else plan(self.tracker, cve)
         except (NotFoundError, LabError, OSError):
             return {
+                "kind": "vendor" if vendor else "source",
+                "image": str(hunt.get("repo") or ""),
+                "vulnerable": str(hunt.get("vulnerable") or ""),
                 "cve": cve,
                 "repo": str(hunt.get("repo") or ""),
                 "fix": str(hunt.get("fix") or ""),
@@ -470,6 +528,9 @@ class Hunts:
 
     def _pipeline(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> None:
         self._check_stop(hunt)
+        if wanted.get("kind") == "vendor":
+            self._vendor_pipeline(hunt, wanted)
+            return
         project, created = ensure_project(self.lab, wanted["repo"])
         pid = project["id"]
         self._save(hunt, stage="cloning", project_id=pid, project_name=project.get("name"))
@@ -513,6 +574,39 @@ class Hunts:
             },
         )
         self._note(hunt, f"Agents started: {run}")
+        self._save(hunt, stage="running", state="running", run=run)
+
+    def _vendor_pipeline(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> None:
+        """A vendor build: no clone and no setup agent, the image is known.
+
+        The run itself pulls both tags and waits until each answers before
+        the agents start (see Lab.prepare), so all this has to do is make the
+        project and hand it the two versions.
+        """
+        made = vendor_project(self.lab, self.tracker, wanted["cve"])
+        pid = str(made["project"])
+        project = self.lab.projects.require(pid)
+        self._save(hunt, stage="deploying", project_id=pid, project_name=project.get("name"))
+        verb = "Created" if made["created"] else "Using"
+        fixed = f", fixed {wanted['fix']}" if wanted["fix"] else ", and no fixed image published"
+        self._note(
+            hunt,
+            f"{verb} the lab project for {wanted['image']}: vulnerable {wanted['vulnerable']}"
+            f"{fixed}.",
+        )
+        self._check_stop(hunt)
+        self._save(hunt, stage="launching", deployed=True)
+        run = self.lab.launch_one_day(
+            pid,
+            {
+                "vulnerable": wanted["vulnerable"],
+                "fix": wanted["fix"],
+                "advisory": advisory_of(wanted),
+                "reproduce": True,
+                "instruction": self._what_is_known(hunt, wanted),
+            },
+        )
+        self._note(hunt, f"Agents started: {run}. The run pulls both versions first.")
         self._save(hunt, stage="running", state="running", run=run)
 
     def _what_is_known(self, hunt: dict[str, Any], wanted: dict[str, Any]) -> str:
@@ -607,9 +701,11 @@ class Hunts:
 __all__ = [
     "Hunts",
     "advisory_of",
+    "any_plan",
     "ensure_project",
     "needs_deploy",
     "plan",
     "project_for",
+    "vendor_plan",
     "vendor_project",
 ]

@@ -123,7 +123,7 @@ export default function VersionSettings() {
           {running.source === "checkout" && <span className="text-xs text-[#777]">Running from a checkout</span>}
         </div>
         <div className="divide-y divide-[#1c1c1c]">
-          <Row label="strix web">
+          <Row label="Strega (web)">
             {commitUrl(running.repo ?? config.repo, running.commit) ? (
               <a
                 href={commitUrl(running.repo ?? config.repo, running.commit)!}
@@ -176,7 +176,7 @@ export default function VersionSettings() {
         {/* strix web: the repository this server updates from. */}
         <div className="space-y-2">
           <div className="flex items-center gap-2 text-sm">
-            <span className="font-medium text-white">strix web</span>
+            <span className="font-medium text-white">Strega</span>
             {repoLabel && <span className="font-mono text-xs text-[#777]">{repoLabel}@{config.branch}</span>}
           </div>
           {web.head == null ? (
@@ -393,7 +393,7 @@ function UpdateSettings({
         </div>
       </Field>
       <div className="grid gap-4 sm:grid-cols-[1fr_10rem]">
-        <Field label="Repository" hint="The strix web repository this server updates from (https URL or owner/name).">
+        <Field label="Repository" hint="The Strega repository this server updates from (https URL or owner/name).">
           <input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/strix-web" className={inputClass} />
         </Field>
         <Field label="Branch">

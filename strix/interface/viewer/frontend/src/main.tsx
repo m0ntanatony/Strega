@@ -47,7 +47,7 @@ function Root() {
   useEffect(() => {
     if (session?.web) {
       setTrackingEnabled(false);
-      document.title = "Strix";
+      document.title = "Strega";
     }
   }, [session?.web]);
 

@@ -223,7 +223,9 @@ class VendorLookup:
 
     # -- the answer for one CVE -----------------------------------------------------
 
-    def for_cve(self, detail: dict[str, Any], *, exploits: list[dict[str, Any]]) -> dict[str, Any]:
+    def for_cve(
+        self, detail: dict[str, Any], *, exploits: list[dict[str, Any]], ask_ai: bool = True
+    ) -> dict[str, Any]:
         what = subject(detail)
         refs = references(detail)
         vulhub = next((e for e in exploits if e.get("source") == "vulhub"), None)
@@ -244,7 +246,7 @@ class VendorLookup:
             "ai_state": known.get("ai_state") or "",
             "checked": known.get("fetched") or "",
         }
-        if self._wants_ai(answer, detail, known):
+        if ask_ai and self._wants_ai(answer, detail, known):
             answer["ai_state"] = self._ask_later(what, detail, refs)
         return answer
 

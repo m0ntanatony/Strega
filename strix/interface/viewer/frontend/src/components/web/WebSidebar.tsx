@@ -224,8 +224,8 @@ export default function WebSidebar({
     <aside className="sticky top-0 hidden h-screen w-[280px] flex-shrink-0 flex-col border-r border-white/[0.08] bg-[#050505] lg:flex">
       <div className="flex items-center gap-2 px-4 pt-4 pb-3">
         <img src="./logo.png" alt="" className="h-7 w-9 object-cover" />
-        <span className="text-[15px] font-semibold text-white">Strix</span>
-        <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-[#888]">Web</span>
+        <span className="text-[15px] font-semibold text-white">Strega</span>
+        <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-[#888]" title="A home-lab fork of Strix">Strix</span>
       </div>
 
       <div className="px-3">
@@ -317,7 +317,7 @@ export default function WebSidebar({
         >
           <Settings className="h-4 w-4" /> Settings
           {runs?.update_available && (
-            <span className="ml-auto flex items-center gap-1.5 text-[11px] text-sky-300" title="A newer strix web version is available (Settings → Version)">
+            <span className="ml-auto flex items-center gap-1.5 text-[11px] text-sky-300" title="A newer Strega version is available (Settings → Version)">
               <span className="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden="true" />
               Update
             </span>

@@ -55,6 +55,8 @@ RECENT_DAYS = 60
 #: Caps, so a refresh is bounded in time and in outbound calls.
 MAX_SCANNED = 120
 MAX_OSV_LOOKUPS = 40
+# Docker Hub questions per refresh, for CVEs in products with no public source.
+MAX_VENDOR_LOOKUPS = 12
 MAX_ONE_DAY = 25
 MAX_ZERO_DAY = 15
 MAX_SECURITY_CHECKS = 8
@@ -209,6 +211,7 @@ class Scout:
     def _one_day_candidates(self, dismissed: set[str], done: set[str]) -> list[dict[str, Any]]:
         rows = self._recent_rows()
         looked_up = 0
+        vendor_budget = [MAX_VENDOR_LOOKUPS]
         found: list[dict[str, Any]] = []
         for row in rows:
             cve = str(row.get("cve") or "")
@@ -229,22 +232,18 @@ class Scout:
             except Exception:  # noqa: BLE001 - one CVE's lookup failing is not fatal
                 logger.info("scout: no plan for %s", cve, exc_info=True)
                 continue
-            # A hunt needs a repository and the commit that fixed it; without
-            # both there is nothing to diff and nothing to deploy.
-            if not (plan.get("repo") and plan.get("fix")):
-                continue
             classes, verdict = _worth_hunting(row)
             if not verdict:
                 continue
-            score, reasons = _one_day_score(row)
-            if classes:
-                reasons.insert(0, f"Server-side: this reads as {', '.join(classes)}.")
-            else:
-                reasons.insert(
-                    0,
-                    "The advisory does not say what class of bug this is, but it is being "
-                    "exploited: worth reading the write-ups to find out.",
-                )
+            # A hunt needs a repository and the commit that fixed it -- or,
+            # for closed-source software, the vendor's image in a vulnerable
+            # version. Without either there is nothing to diff or to run.
+            vendor: dict[str, Any] = {}
+            if not (plan.get("repo") and plan.get("fix")):
+                vendor = self._vendor_pair(cve, vendor_budget)
+                if not vendor:
+                    continue
+            score, reasons = _one_day_reasons(row, classes, vendor)
             found.append(
                 {
                     "id": cve,
@@ -252,8 +251,13 @@ class Scout:
                     "cve": cve,
                     "classes": classes,
                     "title": _summary(row),
-                    "repo": str(plan.get("repo") or ""),
-                    "fix": str(plan.get("fix") or ""),
+                    "repo": str(vendor.get("image") or plan.get("repo") or ""),
+                    "fix": str(vendor.get("fixed") if vendor else plan.get("fix") or ""),
+                    **(
+                        {"vendor": True, "vulnerable": str(vendor.get("vulnerable") or "")}
+                        if vendor
+                        else {}
+                    ),
                     "severity": str(row.get("severity") or ""),
                     "cvss": row.get("score"),
                     "epss": _epss(row),
@@ -267,6 +271,21 @@ class Scout:
             candidate["testing"] = _one_day_testing(candidate)
         found.sort(key=lambda c: -c["score"])
         return found[:MAX_ONE_DAY]
+
+    def _vendor_pair(self, cve: str, budget: list[int]) -> dict[str, Any]:
+        """The vendor image and its vulnerable tag, if this CVE's product publishes one."""
+        if budget[0] <= 0:
+            return {}
+        budget[0] -= 1
+        try:
+            info = self.tracker.vendor(cve, ask_ai=False)
+        except Exception:  # noqa: BLE001 - Docker Hub being down is not the scout's problem
+            logger.info("scout: no vendor lookup for %s", cve, exc_info=True)
+            return {}
+        image = str((info.get("image") or {}).get("name") or "")
+        if not image or not info.get("vulnerable"):
+            return {}
+        return {"image": image, "vulnerable": info["vulnerable"], "fixed": info.get("fixed") or ""}
 
     def _recent_rows(self) -> list[dict[str, Any]]:
         """Recent CVEs worth looking at, severe ones and exploited ones first."""
@@ -297,6 +316,8 @@ class Scout:
     ) -> list[dict[str, Any]]:
         history: dict[str, list[str]] = {}
         for candidate in one_day:
+            if candidate.get("vendor"):
+                continue  # an image, not a repository to hunt in
             repo = _normalise(candidate["repo"])
             if repo:
                 history.setdefault(repo, []).append(candidate["cve"])
@@ -410,6 +431,27 @@ def _worth_hunting(row: dict[str, Any]) -> tuple[list[str], bool]:
     return [], exploited
 
 
+def _one_day_reasons(
+    row: dict[str, Any], classes: list[str], vendor: dict[str, Any]
+) -> tuple[float, list[str]]:
+    """The score, and why: what kind of bug, and how the lab can build it."""
+    score, reasons = _one_day_score(row)
+    if vendor:
+        reasons[-1] = (
+            f"Closed source, but {vendor['image']} is on Docker Hub in a vulnerable "
+            f"version ({vendor['vulnerable']}), so the lab can run it."
+        )
+    if classes:
+        reasons.insert(0, f"Server-side: this reads as {', '.join(classes)}.")
+    else:
+        reasons.insert(
+            0,
+            "The advisory does not say what class of bug this is, but it is being "
+            "exploited: worth reading the write-ups to find out.",
+        )
+    return score, reasons
+
+
 def _one_day_testing(candidate: dict[str, Any]) -> dict[str, Any]:
     """How soon, and how often, this one is worth running.
 
@@ -433,6 +475,18 @@ def _one_day_testing(candidate: dict[str, Any]) -> dict[str, Any]:
             "mode": "once",
             "priority": "soon",
             "why": "Exploited in the wild: reproducing it tells us what our own exploit must do.",
+        }
+    if candidate.get("vendor"):
+        fixed = candidate.get("fix")
+        return {
+            "mode": "once",
+            "priority": "when there is time",
+            "why": (
+                f"Closed source, but the vendor publishes {candidate.get('repo')}: run "
+                f"{candidate.get('vulnerable')}"
+                + (f" beside {fixed}" if fixed else " (no fixed image yet)")
+                + " and reproduce it black-box."
+            ),
         }
     return {
         "mode": "once",

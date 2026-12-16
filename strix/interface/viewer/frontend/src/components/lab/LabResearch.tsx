@@ -533,12 +533,13 @@ function CandidateCard({
           {oneDay && candidate.title && <p className="mt-1 text-[13px] leading-relaxed text-[#aaa]">{candidate.title}</p>}
           {candidate.repo && (
             <a
-              href={candidate.repo}
+              href={candidate.vendor ? `https://hub.docker.com/r/${candidate.repo}` : candidate.repo}
               target="_blank"
               rel="noreferrer"
               className="mt-1 inline-block truncate font-mono text-[12px] text-[#777] hover:text-[#aaa]"
             >
               {candidate.repo.replace("https://github.com/", "")}
+              {candidate.vendor && <span className="ml-1.5 font-sans text-[#555]">· vendor image</span>}
             </a>
           )}
         </div>
@@ -590,8 +591,13 @@ function CandidateCard({
           {candidate.reasons.map((reason) => (
             <li key={reason}>{reason}</li>
           ))}
-          {candidate.fix && (
-            <li className="font-mono text-[#777]">fix commit {candidate.fix.slice(0, 12)}</li>
+          {candidate.vendor ? (
+            <li className="font-mono text-[#777]">
+              vulnerable {candidate.vulnerable}
+              {candidate.fix ? ` · fixed ${candidate.fix}` : " · no fixed image"}
+            </li>
+          ) : (
+            candidate.fix && <li className="font-mono text-[#777]">fix commit {candidate.fix.slice(0, 12)}</li>
           )}
         </ul>
       )}
