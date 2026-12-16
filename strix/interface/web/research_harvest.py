@@ -25,6 +25,7 @@ from strix.interface.web.research import Store
 from strix.interface.web.research_cve import CveKnowledge
 from strix.interface.web.research_pocs import Pocs, classify
 from strix.interface.web.research_sources import CVE_ID
+from strix.tools.reporting.evidence import EVIDENCE_DIR
 
 
 if TYPE_CHECKING:
@@ -162,6 +163,7 @@ class Harvester:
                 run=name,
                 context=context,
                 identifier=identifier if ours else "",
+                evidence_dir=run_dir / EVIDENCE_DIR,
             )
             folders.append(folder)
             self._register(

@@ -34,6 +34,7 @@ from strix.interface.web.lab_projects import LabError, git
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -139,15 +140,18 @@ class Store:
             self._commit(message or f"Update {relative}")
             return target
 
-    def write_all(self, files: dict[str, str], *, message: str) -> list[str]:
-        """Write a folder's worth of files as one commit."""
+    def write_all(self, files: Mapping[str, str | bytes], *, message: str) -> list[str]:
+        """Write a folder's worth of files (text, or bytes for images) as one commit."""
         with self._lock:
             self.ensure()
             written = []
-            for relative, text in files.items():
+            for relative, content in files.items():
                 target = self.path(relative)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text, encoding="utf-8")
+                if isinstance(content, bytes):
+                    target.write_bytes(content)
+                else:
+                    target.write_text(content, encoding="utf-8")
                 written.append(relative)
             if written:
                 git(self.dir, "add", "--", *written)
@@ -216,8 +220,13 @@ class Store:
         run: str,
         context: dict[str, Any] | None = None,
         identifier: str = "",
+        evidence_dir: Path | None = None,
     ) -> str:
         """Write one finding as a folder that works on its own. Returns its path.
+
+        ``evidence_dir`` is the run's stored evidence: the finding's
+        screenshots are copied from there into the folder, so it still shows
+        the proof after the run is deleted.
 
         ``identifier`` is our own name for a bug that has no CVE. It leads the
         folder name because that is where somebody looking for it will read
@@ -228,7 +237,7 @@ class Store:
         stamp = f"{identifier}-" if identifier else f"{datetime.now(UTC):%Y-%m-%d}-"
         folder = f"projects/{slug(project, 40)}/findings/{stamp}{slug(title)}"
         script, extension = _exploit_of(finding)
-        files = {
+        files: dict[str, str | bytes] = {
             f"{folder}/README.md": _finding_readme(finding, run, context, extension, identifier),
             f"{folder}/meta.json": json.dumps(
                 _finding_meta(finding, run, context, identifier), indent=1, sort_keys=True
@@ -239,7 +248,10 @@ class Store:
             requirements = _requirements(script) if extension == ".py" else ""
             if requirements:
                 files[f"{folder}/requirements.txt"] = requirements
-        evidence = _evidence(finding)
+        shots = _screenshots(finding, evidence_dir)
+        for name, _caption, data in shots:
+            files[f"{folder}/evidence/{name}"] = data
+        evidence = _evidence(finding, shots)
         if evidence:
             files[f"{folder}/evidence.md"] = evidence
         self.write_all(files, message=f"{title[:120]} (from {run})")
@@ -398,7 +410,39 @@ def _finding_readme(
     return "\n".join(lines)
 
 
-def _evidence(finding: dict[str, Any]) -> str:
+_MAX_FOLDER_SHOTS = 8
+_MAX_SHOT_BYTES = 8 * 1024 * 1024
+
+
+def _screenshots(
+    finding: dict[str, Any], evidence_dir: Path | None
+) -> list[tuple[str, str, bytes]]:
+    """The finding's stored screenshots as (file name, caption, bytes)."""
+    if evidence_dir is None:
+        return []
+    shots = []
+    for entry in finding.get("screenshots") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("file") or "")
+        # Only a plain file name inside the evidence folder; nothing a finding
+        # says can point the copy elsewhere.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}", name):
+            continue
+        path = evidence_dir / name
+        try:
+            if not path.is_file() or path.stat().st_size > _MAX_SHOT_BYTES:
+                continue
+            data = path.read_bytes()
+        except OSError:
+            continue
+        shots.append((name, str(entry.get("caption") or "").strip(), data))
+        if len(shots) >= _MAX_FOLDER_SHOTS:
+            break
+    return shots
+
+
+def _evidence(finding: dict[str, Any], shots: list[tuple[str, str, bytes]]) -> str:
     parts = []
     for heading, key in (
         ("Evidence", "evidence"),
@@ -408,11 +452,11 @@ def _evidence(finding: dict[str, Any]) -> str:
         value = str(finding.get(key) or "").strip()
         if value:
             parts += [f"## {heading}", "", value, ""]
-    screenshots = finding.get("screenshots") or []
-    if isinstance(screenshots, list) and screenshots:
+    if shots:
         parts += ["## Screenshots", ""]
-        parts += [f"- {s}" for s in screenshots[:20]]
-        parts.append("")
+        for name, caption, _data in shots:
+            label = caption.replace("]", ")").replace("\n", " ") or name
+            parts += [f"![{label}](evidence/{name})", "", f"*{label}*", ""]
     return "\n".join(["# Evidence", "", *parts]) if parts else ""
 
 

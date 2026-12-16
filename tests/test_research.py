@@ -988,3 +988,29 @@ def test_a_new_bug_that_names_a_published_advisory_is_flagged(tmp_path: Path) ->
 
     entry = next(iter(Pocs(store).all()))
     assert entry["possible_duplicate_of"] == ["GHSA-abcd-efgh-ijkl"]
+
+
+def test_a_findings_screenshots_are_copied_into_its_folder(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    jobs = _Jobs(tmp_path / "strix_runs")
+    harvester = Harvester(store, jobs, lab=None)  # type: ignore[arg-type]
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+    finding = {
+        **FINDING,
+        "screenshots": [
+            {"file": "vuln-0001-1.png", "caption": "passwd rendered via the LFI"},
+            {"file": "../../etc/passwd", "caption": "never copied"},
+            {"file": "missing.png", "caption": "not on disk"},
+        ],
+    }
+    run_dir = _run(jobs.runs_dir, "hunt-9", [finding])
+    (run_dir / "evidence").mkdir()
+    (run_dir / "evidence" / "vuln-0001-1.png").write_bytes(png)
+    jobs.jobs["hunt-9"] = {"request": {"lab": {"project_name": "widget"}}}
+    harvester.on_scan_exit("hunt-9")
+    folder = next((tmp_path / "research" / "projects" / "widget" / "findings").iterdir())
+    assert (folder / "evidence" / "vuln-0001-1.png").read_bytes() == png
+    assert sorted(p.name for p in (folder / "evidence").iterdir()) == ["vuln-0001-1.png"]
+    evidence = (folder / "evidence.md").read_text()
+    assert "![passwd rendered via the LFI](evidence/vuln-0001-1.png)" in evidence
+    assert "{'file'" not in evidence
