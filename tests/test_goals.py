@@ -562,6 +562,17 @@ def test_leads_for_a_met_or_waived_goal_are_not_pursued(jobs: JobManager) -> Non
     keeper.waive(run, "g2")
     stored = keeper.store.read(run) or {}
     assert [lead["status"] for lead in stored["leads"]] == ["blocked"]
+    assert stored["state"] == "reached"
+
+    # Taking the waive back reopens the goal and its leads; it waits on hold.
+    keeper.unwaive(run, "g2")
+    stored = keeper.store.read(run) or {}
+    assert stored["goals"][1]["waived"] is False
+    assert [lead["status"] for lead in stored["leads"]] == ["open"]
+    assert stored["leads"][0]["sent"] is False
+    assert stored["state"] == "paused"
+    with pytest.raises(LaunchError, match="not waived"):
+        keeper.unwaive(run, "g2")
 
 
 def test_leads_survive_a_goal_edit(jobs: JobManager) -> None:

@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 import yaml
 
-from strix.interface.web import lab as lab_module
 from strix.interface.web import (
+    dist_uploads,
     lab_advisory,
     lab_campaign,
     lab_memory,
@@ -31,6 +31,7 @@ from strix.interface.web import (
     lab_projects,
     lab_sast,
 )
+from strix.interface.web import lab as lab_module
 from strix.interface.web.auth import WebAuth
 from strix.interface.web.goals import MAX_GOAL_CHARS, launch_block
 from strix.interface.web.jobs import MAX_INSTRUCTION_CHARS, JobManager, LaunchRequest
@@ -2139,7 +2140,21 @@ def _tarball() -> bytes:
     return buffer.getvalue()
 
 
-def test_a_distribution_uploads_in_pieces_and_survives_a_lost_answer(lab_web: _LabWeb) -> None:
+def _wait_upload(client: Client, project_id: str, token: str) -> dict[str, Any]:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        status, payload = client.get(f"/api/lab/dist/status?id={project_id}&upload={token}")
+        assert status == 200, payload
+        if payload["state"] in {"done", "failed"}:
+            return payload
+        time.sleep(0.05)
+    raise AssertionError("the upload was never taken in")
+
+
+def test_a_distribution_uploads_in_parallel_pieces_and_resumes(
+    lab_web: _LabWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dist_uploads, "PIECE_BYTES", 100_000)
     client, state, _ = lab_web
     project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
     blob = _tarball()
@@ -2147,26 +2162,76 @@ def test_a_distribution_uploads_in_pieces_and_survives_a_lost_answer(lab_web: _L
         "/api/lab/dist/begin", {"id": project["id"], "name": "confluence.tar.gz", "size": len(blob)}
     )
     assert status == 200, begun
-    base = f"id={project['id']}&name=confluence.tar.gz&upload={begun['upload']}&total={len(blob)}"
-    step = 100_000
-    # The first piece, then the same piece again (its answer was lost).
-    assert _piece(client, f"{base}&offset=0", blob[:step]) == (200, {"ok": True, "have": step})
-    assert _piece(client, f"{base}&offset=0", blob[:step])[1]["have"] == step
-    # A piece from too far ahead is refused with where the server stands.
-    status, ahead = _piece(client, f"{base}&offset={3 * step}", blob[3 * step : 4 * step])
-    assert status == 409
-    assert ahead["have"] == step
-    offset = step
-    reply: dict[str, Any] = {}
-    while offset < len(blob):
-        status, reply = _piece(client, f"{base}&offset={offset}", blob[offset : offset + step])
-        assert status == 200, reply
-        offset = reply["have"]
-    assert reply["dist"]["size"] == len(blob)
+    token, piece, pieces = begun["upload"], begun["piece"], begun["pieces"]
+    assert pieces == -(-len(blob) // piece) and pieces >= 3
+    # The space is reserved up front.
+    incoming = state.lab.projects.dists_dir(project["id"]) / f".incoming-{token}"
+    assert incoming.stat().st_size == len(blob)
+
+    def send(index: int) -> tuple[int, Any]:
+        part = blob[index * piece : (index + 1) * piece]
+        return _piece(client, f"id={project['id']}&upload={token}&piece={index}", part)
+
+    # Out of order, one of them twice (its answer was lost), several at once.
+    assert send(2)[0] == 200
+    assert send(0)[0] == 200
+    assert send(0)[1]["have"] == [0, 2]
+    # A piece of the wrong length is refused.
+    status, wrong = _piece(client, f"id={project['id']}&upload={token}&piece=1", b"short")
+    assert status == 400
+    assert "must be" in wrong["error"]
+    # Resuming: the server says which pieces it holds; only the rest are sent.
+    status, where = client.get(f"/api/lab/dist/status?id={project['id']}&upload={token}")
+    assert where["have"] == [0, 2]
+    missing = [i for i in range(pieces) if i not in where["have"]]
+    threads = [threading.Thread(target=send, args=(i,)) for i in missing]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    done = _wait_upload(client, project["id"], token)
+    assert done["state"] == "done", done
+    assert done["dist"]["size"] == len(blob)
     stored = state.lab.projects.require(project["id"])["dists"]
-    assert [d["name"] for d in stored.values()] == ["confluence.tar.gz"]
-    folder = state.lab.projects.dists_dir(project["id"])
-    assert not list(folder.glob(".incoming-*"))
+    kept = state.lab.projects.dists_dir(project["id"]) / next(iter(stored.values()))["file"]
+    assert kept.read_bytes() == blob
+    assert not incoming.exists()
+
+
+def test_a_file_copied_into_the_inbox_is_imported(lab_web: _LabWeb) -> None:
+    client, state, _ = lab_web
+    project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    status, inbox = client.get("/api/lab/dist/inbox")
+    assert status == 200
+    assert inbox["files"] == []
+    blob = _tarball()
+    (Path(inbox["dir"]) / "confluence-9.2.1.tar.gz").write_bytes(blob)
+    status, inbox = client.get("/api/lab/dist/inbox")
+    assert [f["name"] for f in inbox["files"]] == ["confluence-9.2.1.tar.gz"]
+    status, started = client.post(
+        "/api/lab/dist/import", {"id": project["id"], "file": "confluence-9.2.1.tar.gz"}
+    )
+    assert status == 200, started
+    done = _wait_upload(client, project["id"], started["upload"])
+    assert done["state"] == "done", done
+    assert client.get("/api/lab/dist/inbox")[1]["files"] == []
+    # Nothing outside the inbox can be named.
+    status, _ = client.post("/api/lab/dist/import", {"id": project["id"], "file": "../x.tar.gz"})
+    assert status == 400
+
+
+def test_the_size_cap_is_set_by_the_operator(
+    lab_web: _LabWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, _ = lab_web
+    project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    monkeypatch.setenv("STRIX_LAB_MAX_DIST_GB", "2")
+    status, payload = client.post(
+        "/api/lab/dist/begin",
+        {"id": project["id"], "name": "big.tar.gz", "size": 3 * 1024**3},
+    )
+    assert status == 400
+    assert "2 GB" in payload["error"]
 
 
 def test_an_upload_is_refused_before_it_starts_when_it_cannot_fit(

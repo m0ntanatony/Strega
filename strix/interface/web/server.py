@@ -68,6 +68,7 @@ from strix.interface.web.attention import Attention
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.automation import Automation
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
+from strix.interface.web.dist_uploads import UploadError, Uploads, max_bytes
 from strix.interface.web.jobs import (
     MAX_INSTRUCTION_CHARS,
     JobManager,
@@ -140,15 +141,7 @@ def _after(stamp: Any, cutoff: datetime) -> bool:
         when = when.replace(tzinfo=UTC)
     return when >= cutoff
 #: A vendor distribution: an application server, an installer, a VM-sized zip.
-_MAX_DIST_BYTES = 8 * 1024 * 1024 * 1024
 _UPLOAD_CHUNK = 1024 * 1024
-#: A distribution arrives in pieces of at most this, so a proxy's body limit,
-#: a dropped connection or a slow link costs one piece, not the whole file.
-_DIST_PIECE_BYTES = 32 * 1024 * 1024
-_MAX_DIST_PIECE_BYTES = 128 * 1024 * 1024
-#: A partial upload nobody finished is removed after this long.
-_STALE_UPLOAD_SECONDS = 24 * 3600
-_UPLOAD_TOKEN = re.compile(r"^[0-9a-f]{16}$")
 _STEER_MESSAGE_MAX = 4000
 
 _DOWNLOADS: dict[str, tuple[str, str]] = {
@@ -219,6 +212,7 @@ class WebState:
         extensions.register_custom_skills_dir(data_dir)
         # The open-source research lab; ``cli`` starts its commit watcher.
         self.lab = lab or Lab(data_dir, jobs)
+        self.uploads = Uploads(self.lab.projects, data_dir)
         # Phased 0-day hunts; ``cli`` resumes any that outlived a restart.
         self.campaigns = Campaigns(data_dir, self.lab, jobs)
         # One ceiling for the whole month, and the ledger that reads what
@@ -904,6 +898,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     text, end, _ = state.jobs.read_log_from(name, -1)
                     payload = {"log": text, "offset": end, "reset": True}
                 self._send_json(HTTPStatus.OK, {**payload, "job": state.jobs.job_status(name)})
+            elif path in {"/api/lab/dist/status", "/api/lab/dist/inbox"}:
+                self._upload_get(path, query)
             elif path == "/api/lab" or path.startswith("/api/lab/"):
                 status, payload = lab_routes.handle_get(state.lab, state.campaigns, path, query)
                 self._send_json(status, payload)
@@ -1142,7 +1138,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                           "/api/scans/retry", "/api/scans/rename"}:  # fmt: skip
                 self._scan_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
-                          "/api/goals/waive"}:  # fmt: skip
+                          "/api/goals/waive", "/api/goals/unwaive"}:  # fmt: skip
                 self._goal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/cve/hunt/stop", "/api/cve/hunt/skip-deploy"}:
                 try:
@@ -1200,8 +1196,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._terminal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/agents/steer", "/api/agents/stop", "/api/approvals/decide"}:
                 self._control_action(path, body)
-            elif path == "/api/lab/dist/begin":
-                self._dist_begin(body)
+            elif path in {"/api/lab/dist/begin", "/api/lab/dist/import"}:
+                self._upload_post(path, body)
             elif path.startswith("/api/lab/"):
                 status, payload = lab_routes.handle_post(
                     state.lab, state.watcher, state.campaigns, path, body
@@ -1215,110 +1211,59 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
 
-        def _dist_begin(self, body: dict[str, Any]) -> None:
-            """Agree an upload before any of it is sent: name, project and disk."""
-            project_id = str(body.get("id") or "")
-            name = str(body.get("name") or "")
-            size = body.get("size")
-            if not isinstance(size, int) or size <= 0 or size > _MAX_DIST_BYTES:
-                largest = _MAX_DIST_BYTES // 2**30
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": f"The file must be between 1 byte and {largest} GB."},
-                )
-                return
+        def _upload_get(self, path: str, query: dict[str, list[str]]) -> None:
+            """Where an upload stands, or what is waiting in the inbox."""
             try:
-                state.lab.projects.check_dist(project_id, name, size)
-                folder = state.lab.projects.dists_dir(project_id)
-                folder.mkdir(parents=True, exist_ok=True)
-                _sweep_stale_uploads(folder)
-                token = secrets.token_hex(8)
-                (folder / f".incoming-{token}").touch()
-            except LabError as exc:
-                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                if path.endswith("/inbox"):
+                    payload = state.uploads.inbox()
+                else:
+                    payload = state.uploads.status(
+                        (query.get("id") or [""])[0], (query.get("upload") or [""])[0]
+                    )
+            except (UploadError, LabError) as exc:
+                code = exc.status if isinstance(exc, UploadError) else 409
+                self._send_json(HTTPStatus(code), {"error": str(exc)})
                 return
-            self._send_json(
-                HTTPStatus.OK, {"ok": True, "upload": token, "piece": _DIST_PIECE_BYTES}
-            )
+            self._send_json(HTTPStatus.OK, payload)
 
-        def _dist_piece(  # noqa: PLR0911 - each refusal says why
-            self, query: dict[str, list[str]], length: int
-        ) -> None:
-            """One piece of an agreed upload, written at its offset; the last adopts it.
+        def _upload_post(self, path: str, body: dict[str, Any]) -> None:
+            """Agree an upload, or import a file from the inbox."""
+            project_id = str(body.get("id") or "")
+            try:
+                if path.endswith("/begin"):
+                    payload = state.uploads.begin(
+                        project_id, str(body.get("name") or ""), body.get("size")
+                    )
+                else:
+                    payload = state.uploads.import_file(project_id, str(body.get("file") or ""))
+            except (UploadError, LabError) as exc:
+                code = exc.status if isinstance(exc, UploadError) else 409
+                self._send_json(HTTPStatus(code), {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, payload)
 
-            A piece sent again (its answer was lost) overwrites itself, and the
-            answer always says how much the server holds, so the browser can
-            carry on from there after any failure.
-            """
-            project_id = (query.get("id") or [""])[0]
-            name = (query.get("name") or [""])[0]
-            token = (query.get("upload") or [""])[0]
-            offset_raw = (query.get("offset") or [""])[0]
-            total_raw = (query.get("total") or [""])[0]
-            if not (
-                _UPLOAD_TOKEN.match(token) and offset_raw.isdigit() and total_raw.isdigit()
-            ):
+        def _upload_piece(self, query: dict[str, list[str]]) -> None:
+            raw_length = self.headers.get("Content-Length") or ""
+            raw_index = (query.get("piece") or [""])[0]
+            if not raw_length.isdigit() or not raw_index.isdigit():
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad upload piece"})
                 return
-            offset, total = int(offset_raw), int(total_raw)
             try:
-                folder = state.lab.projects.dists_dir(project_id)
-            except LabError as exc:
-                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
-                return
-            incoming = folder / f".incoming-{token}"
-            if not incoming.is_file():
-                self._send_json(
-                    HTTPStatus.GONE,
-                    {"error": "This upload expired or was cancelled; start it again."},
+                payload = state.uploads.write_piece(
+                    (query.get("id") or [""])[0],
+                    (query.get("upload") or [""])[0],
+                    int(raw_index),
+                    int(raw_length),
+                    self.rfile,
                 )
+            except (UploadError, LabError) as exc:
+                # Refused before the body was read: drop the connection rather
+                # than leave the rest of the piece to be read as a request.
+                self.close_connection = True
+                code = exc.status if isinstance(exc, UploadError) else 409
+                self._send_json(HTTPStatus(code), {"error": str(exc)})
                 return
-            have = incoming.stat().st_size
-            if (
-                length <= 0
-                or length > _MAX_DIST_PIECE_BYTES
-                or offset > have
-                or offset + length > total
-                or total > _MAX_DIST_BYTES
-            ):
-                self._send_json(
-                    HTTPStatus.CONFLICT, {"error": "piece out of place", "have": have}
-                )
-                return
-            try:
-                with incoming.open("r+b") as handle:
-                    handle.truncate(offset)  # a piece sent again replaces itself
-                    handle.seek(offset)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(_UPLOAD_CHUNK, remaining))
-                        if not chunk:
-                            break
-                        handle.write(chunk)
-                        remaining -= len(chunk)
-                    if remaining:
-                        handle.truncate(offset)
-            except OSError as exc:
-                with contextlib.suppress(OSError), incoming.open("r+b") as handle:
-                    handle.truncate(offset)
-                status, message = server_error(exc)
-                self._send_json(status, {"error": message, "have": offset})
-                return
-            if remaining:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST, {"error": "the piece was cut short", "have": offset}
-                )
-                return
-            have = offset + length
-            if have < total:
-                self._send_json(HTTPStatus.OK, {"ok": True, "have": have})
-                return
-            try:
-                record = state.lab.projects.adopt_dist(project_id, name, incoming)
-            except (LabError, OSError) as exc:
-                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True, "have": have, "dist": record})
+            self._send_json(HTTPStatus.OK, payload)
 
         def _binary_upload(self, *, document: bool) -> None:
             """Receive a distribution or an install document, straight to disk."""
@@ -1326,11 +1271,10 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             project_id = (query.get("id") or [""])[0]
             name = (query.get("name") or [""])[0]
             if not document and query.get("upload"):
-                raw_length = self.headers.get("Content-Length") or ""
-                self._dist_piece(query, int(raw_length) if raw_length.isdigit() else 0)
+                self._upload_piece(query)
                 return
             length = int(self.headers.get("Content-Length") or 0)
-            limit = lab_docs.MAX_DOC_BYTES if document else _MAX_DIST_BYTES
+            limit = lab_docs.MAX_DOC_BYTES if document else max_bytes()
             if not project_id or not name:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id and name are required"})
                 return
@@ -1703,6 +1647,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     result = state.goals.resume_pursuit(run)
                 elif action == "pause":
                     result = state.goals.pause(run)
+                elif action == "unwaive":
+                    result = state.goals.unwaive(run, str(body.get("goal") or ""))
                 else:
                     result = state.goals.waive(run, str(body.get("goal") or ""))
             except LaunchError as exc:
@@ -1984,14 +1930,6 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
 
     return WebHandler
 
-
-def _sweep_stale_uploads(folder: Path) -> None:
-    """Remove partial uploads nobody finished."""
-    cutoff = time.time() - _STALE_UPLOAD_SECONDS
-    for stale in folder.glob(".incoming-*"):
-        with contextlib.suppress(OSError):
-            if stale.stat().st_mtime < cutoff:
-                stale.unlink()
 
 
 def server_error(exc: BaseException) -> tuple[HTTPStatus, str]:

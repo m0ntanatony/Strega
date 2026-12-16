@@ -274,6 +274,9 @@ def steer_message(leads: list[dict[str, Any]]) -> str:
     return "\n".join(lines)[:_STEER_CHARS]
 
 
+_WAIVED_NOTE = "The operator waived this goal."
+
+
 class GoalStore:
     """The goals of each run, under ``<data>/.web/goals/<run>.json``."""
 
@@ -747,9 +750,35 @@ class GoalKeeper:
         # Its open leads go with it; there is nothing left for them to serve.
         for lead in state.get("leads") or []:
             if lead.get("goal") == goal_id and lead.get("status") == "open":
-                lead.update(status="blocked", note="The operator waived this goal.")
+                lead.update(status="blocked", note=_WAIVED_NOTE)
         if not open_goals(state):
             state["state"] = "reached"
+        state["updated_at"] = _now()
+        self.store.write(run, state)
+        return {"ok": True, "goals": public(state)}
+
+    def unwaive(self, run: str, goal_id: str) -> dict[str, Any]:
+        """Take a waive back: the goal is open again, and so are its leads.
+
+        Nothing resumes by itself: if the goals had counted as reached only
+        because of the waive, they go on hold and Continue picks them up.
+        """
+        state = self.store.read(run)
+        if state is None:
+            raise LaunchError("This run has no goals.")
+        for goal in state["goals"]:
+            if goal["id"] == goal_id:
+                if not goal.get("waived"):
+                    raise LaunchError("That goal is not waived.")
+                goal["waived"] = False
+                break
+        else:
+            raise LaunchError("Unknown goal.")
+        for lead in state.get("leads") or []:
+            if lead.get("goal") == goal_id and lead.get("note") == _WAIVED_NOTE:
+                lead.update(status="open", note="", sent=False)
+        if state.get("state") == "reached" and open_goals(state):
+            state["state"] = "paused"
         state["updated_at"] = _now()
         self.store.write(run, state)
         return {"ok": True, "goals": public(state)}

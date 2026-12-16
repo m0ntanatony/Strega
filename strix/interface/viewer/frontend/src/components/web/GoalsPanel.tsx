@@ -4,6 +4,7 @@ import {
   continueGoals,
   pauseGoals,
   setGoals,
+  unwaiveGoal,
   waiveGoal,
   type Goal,
   type GoalLead,
@@ -145,6 +146,7 @@ export function GoalsPanel({
               goal={goal}
               busy={busy}
               onWaive={() => void act(() => waiveGoal(run, goal.id))}
+              onRestore={() => void act(() => unwaiveGoal(run, goal.id))}
             />
           ))}
         </ul>
@@ -164,7 +166,17 @@ export function GoalsPanel({
   );
 }
 
-function GoalRow({ goal, busy, onWaive }: { goal: Goal; busy: boolean; onWaive: () => void }) {
+function GoalRow({
+  goal,
+  busy,
+  onWaive,
+  onRestore,
+}: {
+  goal: Goal;
+  busy: boolean;
+  onWaive: () => void;
+  onRestore: () => void;
+}) {
   return (
     <li className="rounded-lg border border-[#1d1d1d] bg-[rgba(255,255,255,0.015)] px-3 py-2">
       <div className="flex items-start gap-2">
@@ -198,6 +210,17 @@ function GoalRow({ goal, busy, onWaive }: { goal: Goal; busy: boolean; onWaive: 
             title="Settle this goal so it stops holding the scan open"
           >
             Waive
+          </button>
+        )}
+        {goal.waived && (
+          <button
+            type="button"
+            onClick={onRestore}
+            disabled={busy}
+            className="shrink-0 text-[11px] text-[#777] transition-colors hover:text-white disabled:opacity-50"
+            title="Take the waive back: the goal and its leads are open again"
+          >
+            Restore
           </button>
         )}
       </div>

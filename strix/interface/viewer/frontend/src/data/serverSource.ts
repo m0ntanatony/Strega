@@ -1107,6 +1107,11 @@ export async function waiveGoal(run: string, goal: string): Promise<GoalsReply> 
   return goalAction("waive", { run, goal });
 }
 
+/** Take a waive back: the goal and its leads are open again. */
+export async function unwaiveGoal(run: string, goal: string): Promise<GoalsReply> {
+  return goalAction("unwaive", { run, goal });
+}
+
 // -- Traffic (the scan's recorded HTTP exchanges) -------------------------------
 
 export interface TrafficSummary {
@@ -1947,53 +1952,186 @@ export interface LabDist {
   added: string;
 }
 
+export interface UploadProgress {
+  /** 0..1 of the file on the server. */
+  fraction: number;
+  /** Bytes per second over the last few seconds. */
+  rate: number;
+  /** "sending", "checking" (the server is taking it in), or a retry note. */
+  phase: "sending" | "checking" | "resuming";
+  note: string;
+}
+
+interface UploadStatus {
+  upload: string;
+  size: number;
+  piece: number;
+  pieces: number;
+  have: number[];
+  state: "receiving" | "checking" | "done" | "failed";
+  error?: string;
+  dist?: Record<string, unknown>;
+}
+
+const PARALLEL_PIECES = 4;
+
+function resumeKey(id: string, file: File): string {
+  return `strix-upload:${id}:${file.name}:${file.size}:${file.lastModified}`;
+}
+
 /**
  * Send an archive as a version of a vendor build.
  *
  * Agreed first (name, project, free disk: refused before a byte is sent),
- * then sent in pieces. A piece that fails is sent again, and the server's
- * answer says how much it holds, so a dropped connection or a restart costs
- * one piece and the upload carries on from there.
+ * then sent as pieces, several at once. The server keeps which pieces it has,
+ * so a failed piece is sent again, and picking the same file after a reload
+ * or a restart carries on where it stopped. When the last piece lands the
+ * server checks the archive in the background; this waits for that.
  */
 export async function uploadLabDist(
   id: string,
   file: File,
-  onProgress?: (fraction: number) => void,
-  onStatus?: (note: string) => void
+  onProgress?: (progress: UploadProgress) => void
 ): Promise<ActionResult> {
-  const begin = await postJson("/api/lab/dist/begin", { id, name: file.name, size: file.size });
-  if (!begin.ok) return { ok: false, error: String(begin.data.error ?? "The server refused the upload.") };
-  const token = String(begin.data.upload ?? "");
-  const pieceSize = Number(begin.data.piece) || 32 * 1024 * 1024;
-  const base =
-    `/api/lab/dist/upload?id=${encodeURIComponent(id)}&name=${encodeURIComponent(file.name)}` +
-    `&upload=${token}&total=${file.size}`;
-  let offset = 0;
-  let failures = 0;
-  while (offset < file.size) {
-    const end = Math.min(offset + pieceSize, file.size);
-    const start = offset;
-    const reply = await sendPiece(`${base}&offset=${start}`, file.slice(start, end), (loaded) =>
-      onProgress?.((start + loaded) / file.size)
-    );
-    if (reply.status === 200) {
-      failures = 0;
-      onStatus?.("");
-      if (reply.data.dist) return { ok: true, data: reply.data };
-      offset = typeof reply.data.have === "number" ? reply.data.have : end;
-      continue;
-    }
-    // The server says where it stands: carry on from there.
-    if (typeof reply.data.have === "number") offset = reply.data.have;
-    const retryable = reply.status === 0 || reply.status >= 500 || reply.status === 409;
-    if (!retryable || reply.status === 507 || ++failures > 8) {
-      return { ok: false, error: uploadFailure(reply.status, reply.data, reply.text, failures) };
-    }
-    const wait = Math.min(2 ** failures, 30);
-    onStatus?.(`${uploadFailure(reply.status, reply.data, reply.text, 0)} Retrying in ${wait}s…`);
-    await new Promise((r) => setTimeout(r, wait * 1000));
+  const key = resumeKey(id, file);
+  let status: UploadStatus | null = null;
+  const saved = localStorage.getItem(key);
+  if (saved) {
+    const found = await getUploadStatus(id, saved);
+    if (found && (found.state === "receiving" || found.state === "checking")) status = found;
+    else localStorage.removeItem(key);
   }
-  return { ok: false, error: "The upload ended without the server taking the file." };
+  if (!status) {
+    const begin = await postJson("/api/lab/dist/begin", { id, name: file.name, size: file.size });
+    if (!begin.ok) {
+      return { ok: false, error: String(begin.data.error ?? "The server refused the upload.") };
+    }
+    status = begin.data as unknown as UploadStatus;
+    localStorage.setItem(key, status.upload);
+  }
+  const token = status.upload;
+  const piece = status.piece;
+  const url = (index: number) =>
+    `/api/lab/dist/upload?id=${encodeURIComponent(id)}&upload=${token}&piece=${index}`;
+
+  // Bytes on the server, plus what is in flight, for the progress bar and rate.
+  const done = new Set(status.have);
+  const pieceBytes = (i: number) => Math.min(piece, file.size - i * piece);
+  let confirmed = [...done].reduce((sum, i) => sum + pieceBytes(i), 0);
+  const inFlight = new Map<number, number>();
+  const samples: [number, number][] = [];
+  let note = done.size ? "Carrying on from where it stopped." : "";
+  const report = (phase: UploadProgress["phase"]) => {
+    const total = confirmed + [...inFlight.values()].reduce((a, b) => a + b, 0);
+    const now = performance.now();
+    samples.push([now, total]);
+    while (samples.length > 2 && now - samples[0][0] > 5000) samples.shift();
+    const [t0, b0] = samples[0];
+    const rate = now > t0 ? ((total - b0) * 1000) / (now - t0) : 0;
+    onProgress?.({ fraction: total / file.size, rate, phase, note });
+  };
+  report(done.size ? "resuming" : "sending");
+
+  const queue = Array.from({ length: status.pieces }, (_, i) => i).filter((i) => !done.has(i));
+  let fatal: string | null = null;
+  let finished: UploadStatus | null = status.state === "checking" ? status : null;
+
+  const worker = async () => {
+    while (queue.length && !fatal) {
+      const index = queue.shift()!;
+      let failures = 0;
+      for (;;) {
+        const start = index * piece;
+        const reply = await sendPiece(url(index), file.slice(start, start + pieceBytes(index)), (loaded) => {
+          inFlight.set(index, loaded);
+          report("sending");
+        });
+        inFlight.delete(index);
+        if (reply.status === 200) {
+          confirmed += pieceBytes(index);
+          note = "";
+          report("sending");
+          const state = reply.data.state;
+          if (state === "checking" || state === "done" || state === "failed") {
+            finished = reply.data as unknown as UploadStatus;
+          }
+          break;
+        }
+        const retryable = reply.status === 0 || reply.status >= 500;
+        if (!retryable || reply.status === 507 || ++failures > 8) {
+          fatal = uploadFailure(reply.status, reply.data, reply.text, failures);
+          return;
+        }
+        const wait = Math.min(2 ** failures, 30);
+        note = `${uploadFailure(reply.status, reply.data, reply.text, 0)} Retrying in ${wait}s…`;
+        report("sending");
+        await new Promise((r) => setTimeout(r, wait * 1000));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: PARALLEL_PIECES }, worker));
+  // Set inside the workers, which the compiler cannot follow.
+  const failure = fatal as string | null;
+  if (failure) {
+    if (failure.includes("expired")) localStorage.removeItem(key);
+    return { ok: false, error: failure };
+  }
+
+  // The server checks and takes the file in; large archives take a while.
+  let last = finished as UploadStatus | null;
+  for (let tries = 0; tries < 2400; tries++) {
+    if (last?.state === "done") {
+      localStorage.removeItem(key);
+      return { ok: true, data: { dist: last.dist } };
+    }
+    if (last?.state === "failed") {
+      localStorage.removeItem(key);
+      return { ok: false, error: last.error || "The server could not take the archive in." };
+    }
+    note = "";
+    onProgress?.({ fraction: 1, rate: 0, phase: "checking", note });
+    await new Promise((r) => setTimeout(r, 1500));
+    last = (await getUploadStatus(id, token)) ?? last;
+  }
+  return { ok: false, error: "The server is still checking the archive; reload in a while to see it." };
+}
+
+async function getUploadStatus(id: string, token: string): Promise<UploadStatus | null> {
+  try {
+    const res = await serverFetch(
+      `/api/lab/dist/status?id=${encodeURIComponent(id)}&upload=${encodeURIComponent(token)}`,
+      { cache: "no-store" }
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as UploadStatus;
+  } catch {
+    return null;
+  }
+}
+
+export interface InboxFile {
+  name: string;
+  size: number;
+  modified: number;
+}
+
+/** Files copied onto the server (scp, rsync) waiting to be imported. */
+export async function fetchLabInbox(): Promise<{ dir: string; files: InboxFile[] }> {
+  return (await getJson("/api/lab/dist/inbox")) as { dir: string; files: InboxFile[] };
+}
+
+/** Take a file from the inbox in as a version; resolves once the server has checked it. */
+export async function importLabDist(id: string, file: string): Promise<ActionResult> {
+  const reply = await postJson("/api/lab/dist/import", { id, file });
+  if (!reply.ok) return { ok: false, error: String(reply.data.error ?? "Could not import it.") };
+  const token = String(reply.data.upload ?? "");
+  for (let tries = 0; tries < 2400; tries++) {
+    const status = await getUploadStatus(id, token);
+    if (status?.state === "done") return { ok: true, data: { dist: status.dist } };
+    if (status?.state === "failed") return { ok: false, error: status.error || "Could not import it." };
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return { ok: false, error: "Still checking the archive; reload in a while to see it." };
 }
 
 function sendPiece(

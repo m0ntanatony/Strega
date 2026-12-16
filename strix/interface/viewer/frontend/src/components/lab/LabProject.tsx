@@ -58,6 +58,10 @@ import {
   teardownLab,
   updateLabProject,
   uploadLabDist,
+  fetchLabInbox,
+  importLabDist,
+  type InboxFile,
+  type UploadProgress,
   uploadLabDoc,
   type LabAdvisory,
   type LabCampaign,
@@ -477,27 +481,57 @@ function InstallCard({ project, reload }: { project: LabProject; reload: () => P
   );
 }
 
+/** "4m 10s", "1h 05m": time left on an upload. */
+function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+}
+
 /** Versions of a vendor build that arrived as files rather than tags. */
 function DistCard({ project, reload }: { project: LabProject; reload: () => Promise<void> }) {
   const input = useRef<HTMLInputElement | null>(null);
+  const inputSize = useRef(0);
   const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState("");
+  const [inbox, setInbox] = useState<{ dir: string; files: InboxFile[] } | null>(null);
+  const [importing, setImporting] = useState<string | null>(null);
   const dists = Object.values(project.dists ?? {});
+
+  const loadInbox = useCallback(() => {
+    fetchLabInbox().then(setInbox, () => setInbox(null));
+  }, []);
+  useEffect(loadInbox, [loadInbox]);
 
   const send = async (file: File) => {
     setBusy(true);
     setError(null);
-    setNote("");
-    setProgress(0);
-    const res = await uploadLabDist(project.id, file, setProgress, setNote);
+    setProgress(null);
+    const res = await uploadLabDist(project.id, file, setProgress);
     setBusy(false);
-    setNote("");
+    setProgress(null);
     if (!res.ok) setError(res.error);
     else await reload();
     if (input.current) input.current.value = "";
   };
+
+  const take = async (name: string) => {
+    setImporting(name);
+    setError(null);
+    const res = await importLabDist(project.id, name);
+    setImporting(null);
+    if (!res.ok) setError(res.error);
+    else await reload();
+    loadInbox();
+  };
+
+  const pct = Math.round((progress?.fraction ?? 0) * 100);
+  const left =
+    progress && progress.rate > 0 && progress.fraction < 1
+      ? ((1 - progress.fraction) * (inputSize.current || 0)) / progress.rate
+      : 0;
 
   return (
     <Card title="Versions you have uploaded" icon={Package}>
@@ -517,35 +551,99 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
           className="hidden"
           onChange={(e) => {
             const file = e.target.files?.[0];
-            if (file) void send(file);
+            if (file) {
+              inputSize.current = file.size;
+              void send(file);
+            }
           }}
         />
         <button
           onClick={() => input.current?.click()}
-          disabled={busy}
+          disabled={busy || !!importing}
           className="inline-flex flex-shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-white/20 px-4 py-2 text-sm text-white hover:bg-white/[0.06] disabled:opacity-40"
         >
           <Upload className="h-3.5 w-3.5" />
-          {busy ? `Sending ${Math.round(progress * 100)}%` : "Upload a distribution"}
+          {!busy
+            ? "Upload a distribution"
+            : progress?.phase === "checking"
+              ? "Checking…"
+              : `Sending ${pct}%`}
         </button>
         {busy && (
-          <div className="h-1 w-48 overflow-hidden rounded-full bg-white/[0.08]">
-            <div
-              className="h-full bg-emerald-400 transition-[width]"
-              style={{ width: `${Math.round(progress * 100)}%` }}
-            />
+          <div className="flex items-center gap-3">
+            <div className="h-1 w-56 overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className={
+                  progress?.phase === "checking"
+                    ? "h-full w-full animate-pulse bg-emerald-400/60"
+                    : "h-full bg-emerald-400 transition-[width]"
+                }
+                style={progress?.phase === "checking" ? undefined : { width: `${pct}%` }}
+              />
+            </div>
+            {progress && progress.phase !== "checking" && progress.rate > 0 && (
+              <span className="text-[11px] tabular-nums text-[#888]">
+                {formatBytes(progress.rate)}/s
+                {left > 0 ? ` · ${formatDuration(left)} left` : ""}
+              </span>
+            )}
           </div>
         )}
       </div>
-      {note && <div className="text-[12px] text-[#eab308]">{note}</div>}
-      {busy && progress >= 0.999 && !note && (
-        <div className="text-[12px] text-[#888]">Sent; the server is checking the archive…</div>
-      )}
-      {busy && (
-        <div className="text-[11px] text-[#666]">
-          Keep this tab open until it finishes. A dropped connection resumes by itself.
+      {progress?.note && <div className="text-[12px] text-[#eab308]">{progress.note}</div>}
+      {progress?.phase === "checking" && (
+        <div className="text-[12px] text-[#888]">
+          All sent. The server is checking the archive; a big one takes a minute.
         </div>
       )}
+      {busy && progress?.phase !== "checking" && (
+        <div className="text-[11px] text-[#666]">
+          If the connection drops it carries on by itself; if this tab closes, pick the same file
+          again and it continues from where it stopped.
+        </div>
+      )}
+
+      <div className="rounded-lg border border-white/[0.06] bg-white/[0.015] px-3 py-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-[12px] text-[#aaa]">
+            Very large archive? Copy it to the server instead and import it here:
+          </div>
+          <button
+            type="button"
+            onClick={loadInbox}
+            className="flex-shrink-0 text-[11px] text-[#888] hover:text-white"
+          >
+            Refresh
+          </button>
+        </div>
+        {inbox && (
+          <div className="mt-1 break-all font-mono text-[11px] text-[#777]">
+            scp confluence.tar.gz you@server:{inbox.dir}/
+            <span className="text-[#555]"> (or rsync --partial, which resumes)</span>
+          </div>
+        )}
+        {inbox && inbox.files.length > 0 && (
+          <div className="mt-2 divide-y divide-white/[0.05]">
+            {inbox.files.map((f) => (
+              <div key={f.name} className="flex items-center justify-between gap-3 py-1.5">
+                <div className="min-w-0">
+                  <div className="truncate font-mono text-[12px] text-[#ededed]">{f.name}</div>
+                  <div className="text-[11px] tabular-nums text-[#666]">{formatBytes(f.size)}</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy || !!importing}
+                  onClick={() => void take(f.name)}
+                  className="flex-shrink-0 rounded-md border border-white/15 px-2.5 py-1 text-[12px] text-white hover:bg-white/[0.06] disabled:opacity-40"
+                >
+                  {importing === f.name ? "Checking…" : "Import"}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {error && <div className="text-[12px] text-red-400">{error}</div>}
 
       {dists.length === 0 ? (
