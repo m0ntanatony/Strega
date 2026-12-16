@@ -196,16 +196,45 @@ here": more than one person reads an instance, and a mark that moves when
 anybody opens the page hides from the second reader exactly what the first
 came to see.
 
-**Needs you** is the first thing, and only appears when something is waiting:
-suggestions to approve, a scan the coverage gate will not let finish, a
-deployment that has failed three times, a CVE mirror more than three days
+**Needs you** is the first thing, and only appears when something is waiting.
+What broke comes first: a scan that failed or stopped unexpectedly (with the
+reason the engine recorded), a scan that "completed" with its goals still
+open, a scan waiting on an approval, a job that never started, a 1-day
+reproduction that failed. Then what the lab asks for: suggestions to approve,
+a deployment that has failed three times, a CVE mirror more than three days
 stale, the month's limit reached. Each row carries the button that deals with
-it.
+it -- Open, Resume where the run can be resumed, and Dismiss, which puts it
+away until the same thing happens again.
+
+Findings from active scans are listed beside the lab's, and open the scan's
+issue; ones you dismissed as false positives stop counting. Exploits can be
+marked **reported** from the Exploits tab, with a ticket or URL; a 0-day whose
+report names one of the project's published advisories is flagged as a
+possible duplicate.
 
 **The cost card** counts in dollars or in tokens, whichever you set it to. On
 a subscription the dollar figure reads near zero and only the tokens are real;
 on a metered key the opposite. The month to date sits under it against the one
 limit, with what the month is on pace to reach.
+
+### Notifications
+
+**Settings → Notifications** sends what matters to your own channel, so the
+page is not the only way to find out: Telegram (a bot token and chat id),
+ntfy, Discord, Slack, or any webhook (JSON). Per channel, pick any of:
+
+- **Findings** -- a reproduced high or critical, or a high/critical from an
+  active scan;
+- **Something broke** -- whatever lands under Needs you that broke or is
+  blocked;
+- **Daily digest** -- once a day at the hour you set.
+
+Messages carry a title, a severity, the identifier and a link back (set the
+instance's address for that). A finding's description, target and exploit are
+never sent. Turning a channel on does not replay the past; **Test** sends one
+message at once and shows the error if it fails. Channel secrets live in
+`<data>/.web/notify.json` (mode 0600) and are shown only as their last
+characters.
 
 ### The monthly limit
 

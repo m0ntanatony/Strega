@@ -2017,3 +2017,23 @@ def test_a_failed_scan_needs_you_until_dismissed(web: tuple[Client, WebState]) -
     assert not [i for i in items if i["kind"] == "run_failed"]
 
     assert client.post("/api/overview/dismiss", {"key": ""})[0] == 400
+
+
+def test_notification_channels_are_managed_and_their_secrets_kept(
+    web: tuple[Client, WebState],
+) -> None:
+    client, _ = web
+    client.login()
+
+    status, reply = client.post(
+        "/api/notify/save",
+        {"kind": "ntfy", "url": "https://ntfy.sh/very-secret-topic", "events": ["finding"]},
+    )
+    assert status == 200, reply
+    (channel,) = client.get("/api/notify")[1]["channels"]
+    assert "very-secret" not in json.dumps(channel)
+
+    assert client.post("/api/notify/save", {"kind": "ntfy", "events": ["finding"]})[0] == 400
+    assert client.post("/api/notify/delete", {"id": channel["id"]})[0] == 200
+    assert client.get("/api/notify")[1]["channels"] == []
+    assert client.post("/api/notify/delete", {"id": channel["id"]})[0] == 400

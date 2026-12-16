@@ -2243,3 +2243,44 @@ export async function fetchPocs(filters: { kind?: string; class?: string; status
   const suffix = query.toString();
   return (await getJson(`/api/research/pocs${suffix ? `?${suffix}` : ""}`)) as PocRegister;
 }
+
+// -- notifications -----------------------------------------------------------
+
+export type NotifyKind = "webhook" | "telegram" | "slack" | "discord" | "ntfy";
+export type NotifyEvent = "finding" | "attention" | "digest";
+
+export interface NotifyChannel {
+  id: string;
+  kind: NotifyKind;
+  name: string;
+  events: NotifyEvent[];
+  /** The URL or token, as its last characters only. */
+  target: string;
+  chat_id: string;
+  last_error: string;
+  last_sent_at: string;
+}
+
+export interface NotifySettings {
+  base_url: string;
+  digest_hour: number;
+  channels: NotifyChannel[];
+}
+
+type NotifyReply = { ok: true; settings: NotifySettings } | { ok: false; error: string };
+
+export async function fetchNotify(): Promise<NotifySettings> {
+  return (await getJson("/api/notify")) as NotifySettings;
+}
+
+async function notifyPost(action: string, body: Record<string, unknown>): Promise<NotifyReply> {
+  const reply = await postJson("/api/notify/" + action, body);
+  if (reply.ok) return { ok: true, settings: reply.data as unknown as NotifySettings };
+  return { ok: false, error: String(reply.data.error ?? "Could not save.") };
+}
+
+export const saveNotifyChannel = (channel: Record<string, unknown>) => notifyPost("save", channel);
+export const deleteNotifyChannel = (id: string) => notifyPost("delete", { id });
+export const testNotifyChannel = (id: string) => notifyPost("test", { id });
+export const saveNotifySettings = (changes: { base_url?: string; digest_hour?: number }) =>
+  notifyPost("settings", changes);

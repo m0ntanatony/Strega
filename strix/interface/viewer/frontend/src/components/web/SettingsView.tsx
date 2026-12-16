@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useUrlParam } from "@/lib/urlState";
 import {
   ArrowUpCircle,
+  Bell,
   Check,
   ChevronDown,
   Loader2,
@@ -14,6 +15,7 @@ import { fetchSettings, saveSettings, type SettingField } from "@/data/serverSou
 import { cn } from "@/lib/utils";
 import { Card } from "@/components/web/LaunchScanView";
 import McpSettings from "@/components/web/McpSettings";
+import NotifySettings from "@/components/web/NotifySettings";
 import SkillsSettings from "@/components/web/SkillsSettings";
 import VersionSettings from "@/components/web/VersionSettings";
 
@@ -31,12 +33,13 @@ function toText(value: unknown): string {
  * scan reads. Secrets are write-only: the server reports only whether one is
  * set, so leaving a secret field empty keeps its stored value.
  */
-type SettingsTab = "general" | "mcp" | "skills" | "version";
+type SettingsTab = "general" | "notify" | "mcp" | "skills" | "version";
 
-const TAB_IDS: readonly SettingsTab[] = ["general", "mcp", "skills", "version"];
+const TAB_IDS: readonly SettingsTab[] = ["general", "notify", "mcp", "skills", "version"];
 
 const TABS: { id: SettingsTab; label: string; hint: string; icon: typeof Plug }[] = [
   { id: "general", label: "General", hint: "Model, keys, limits", icon: SlidersHorizontal },
+  { id: "notify", label: "Notifications", hint: "Telegram, ntfy, webhooks", icon: Bell },
   { id: "mcp", label: "MCP servers", hint: "Extra agent tools", icon: Plug },
   { id: "skills", label: "Skills", hint: "Knowledge packs", icon: Sparkles },
   { id: "version", label: "Version", hint: "Engine and updates", icon: ArrowUpCircle },
@@ -77,6 +80,8 @@ export default function SettingsView() {
         <section key={tab} className="animate-view-in min-w-0 flex-1" aria-label={active.label}>
           {tab === "general" ? (
             <GeneralSettings />
+          ) : tab === "notify" ? (
+            <NotifySettings />
           ) : tab === "mcp" ? (
             <McpSettings />
           ) : tab === "skills" ? (

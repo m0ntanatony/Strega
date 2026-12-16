@@ -69,6 +69,7 @@ from strix.interface.web.lab import Lab
 from strix.interface.web.lab_campaign import Campaigns
 from strix.interface.web.lab_projects import LabError
 from strix.interface.web.lab_watch import Watcher
+from strix.interface.web.notify import Notifier, NotifyError
 from strix.interface.web.overview import Overview
 from strix.interface.web.research import Store
 from strix.interface.web.research_cve import CveKnowledge
@@ -213,6 +214,8 @@ class WebState:
         self.overview = Overview(self)
         # Scans and hunts that broke, or wait on the operator.
         self.attention = Attention(self)
+        # ... and the same, sent to the operator's own channels.
+        self.notifier = Notifier(self)
         # Findings, exploits and what the lab learned, as a git repository
         # under <data>/research: filed automatically as runs end.
         self.research = Store(data_dir)
@@ -775,6 +778,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, state.feeds.payload())
             elif path == "/api/overview":
                 self._send_json(HTTPStatus.OK, state.overview.build())
+            elif path == "/api/notify":
+                self._send_json(HTTPStatus.OK, state.notifier.channels.public())
             elif path == "/api/overview/prefs":
                 self._send_json(
                     HTTPStatus.OK,
@@ -1074,6 +1079,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, hunt)
             elif path == "/api/overview/prefs":
                 self._overview_prefs(body)
+            elif path in {"/api/notify/save", "/api/notify/delete", "/api/notify/test",
+                          "/api/notify/settings"}:  # fmt: skip
+                self._notify(path, body)
             elif path == "/api/overview/dismiss":
                 try:
                     state.attention.dismissed.add(str(body.get("key") or ""))
@@ -1324,6 +1332,24 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
             except (LabError, LaunchError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _notify(self, path: str, body: dict[str, Any]) -> None:
+            channels = state.notifier.channels
+            try:
+                if path == "/api/notify/save":
+                    channels.save(body)
+                elif path == "/api/notify/settings":
+                    channels.settings(body)
+                elif path == "/api/notify/test":
+                    # Sent from here, and slow when the service is: still a
+                    # second or two, and the operator is waiting for it.
+                    state.notifier.test(str(body.get("id") or ""))
+                else:
+                    channels.remove_or_raise(str(body.get("id") or ""))
+            except NotifyError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            else:
+                self._send_json(HTTPStatus.OK, {"ok": True, **channels.public()})
 
         def _mark_reported(self, body: dict[str, Any]) -> None:
             changed = Pocs(state.research).mark_reported(
