@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.server
 import json
+import threading
 import urllib.request
 from typing import TYPE_CHECKING, Any
 
@@ -85,23 +87,50 @@ def test_wordpress_plugins_are_known_by_their_slug() -> None:
     assert vendor_downloads.source_for("someone", "openfire", {}) is None
 
 
-def test_a_link_from_the_model_must_be_on_the_vendors_own_site() -> None:
-    vendor_ref = {
-        "url": "https://confluence.example-vendor.com/security/x",
-        "tags": ["Vendor Advisory"],
-    }
+def test_a_link_from_the_model_must_be_on_the_vendors_own_host() -> None:
+    vendor_ref = {"url": "https://example-vendor.com/security/x", "tags": ["Vendor Advisory"]}
     detail = {"references": [vendor_ref]}
+    assert vendor_downloads.allowed("https://example-vendor.com/dl/p-1.2.tar.gz", detail)
     assert vendor_downloads.allowed("https://downloads.example-vendor.com/p-1.2.tar.gz", detail)
-    assert vendor_downloads.allowed("https://archive.apache.org/dist/x/1.2/x.tgz", {})
     assert not vendor_downloads.allowed("http://downloads.example-vendor.com/p.tgz", detail)
     assert not vendor_downloads.allowed("https://evil.test/p-1.2.tar.gz", detail)
-    # A reference on a site anyone can publish to vouches for nothing.
-    shared = {"references": [{"url": "https://someone.github.io/writeup", "tags": ["Patch"]}]}
-    assert not vendor_downloads.allowed("https://other.github.io/p-1.2.tar.gz", shared)
-    assert vendor_downloads.template_from("https://v.test/p/1.2.3/p_1_2_3.zip", "1.2.3") == (
-        "https://v.test/p/{version}/p_{version_}.zip"
+    # Fails closed: a sibling of the advisory's host is not assumed to be the
+    # vendor's, as "the parent domain" needs the public suffix list to be safe.
+    sub = {"references": [{"url": "https://sa.vendor.co.uk/x", "tags": ["Vendor Advisory"]}]}
+    assert not vendor_downloads.allowed("https://evil.co.uk/p-1.2.tgz", sub)
+    assert not vendor_downloads.allowed("https://dl.vendor.co.uk/p-1.2.tgz", sub)
+    assert not vendor_downloads.allowed("https://user@sa.vendor.co.uk/p.tgz", sub)
+
+
+def test_shared_hosts_and_forges_vouch_for_nobody() -> None:
+    for ref, link in (
+        ("https://someone.github.io/writeup", "https://someone.github.io/p-1.2.tgz"),
+        ("https://github.com/vendor/p/security", "https://github.com/attacker/p/p-1.2.tgz"),
+        ("https://gitlab.com/vendor/p", "https://gitlab.com/attacker/p-1.2.tgz"),
+        ("https://x.herokuapp.com/sa", "https://x.herokuapp.com/p-1.2.tgz"),
+        ("https://10.0.0.5/sa", "https://10.0.0.5/p-1.2.tgz"),
+    ):
+        detail = {"references": [{"url": ref, "tags": ["Vendor Advisory"]}]}
+        assert not vendor_downloads.allowed(link, detail), link
+    # "Patch" and "Product" often point at a forge or a store: not evidence.
+    patch = {"references": [{"url": "https://vendor.test/p", "tags": ["Patch", "Product"]}]}
+    assert not vendor_downloads.allowed("https://vendor.test/p-1.2.tgz", patch)
+
+
+def test_the_catalog_is_trusted_for_its_own_addresses_only() -> None:
+    openfire = "https://github.com/igniterealtime/Openfire/releases/download/"
+    assert vendor_downloads.trusted(f"{openfire}v4.7.4/openfire_4_7_4.tar.gz", {})
+    assert vendor_downloads.trusted(
+        "https://archive.apache.org/dist/tomcat/tomcat-9/v9.0.97/bin/apache-tomcat-9.0.97.tar.gz",
+        {},
     )
-    assert vendor_downloads.template_from("https://v.test/p/latest.zip", "1.2.3") == ""
+    assert vendor_downloads.trusted("https://downloads.wordpress.org/plugin/foo-bar.1.2.zip", {})
+    # The same hosts, somebody else's files.
+    assert not vendor_downloads.trusted(
+        "https://github.com/attacker/x/releases/download/v1/x.tgz", {}
+    )
+    assert not vendor_downloads.trusted("https://archive.apache.org/dist/x/1.2/x.tgz", {})
+    assert not vendor_downloads.trusted(f"{openfire}v4.7.4/openfire_4_7_4.tar.gz/../../x", {})
 
 
 DETAIL = {
@@ -170,7 +199,7 @@ def test_the_models_download_link_becomes_a_checked_pattern(
         ask=None,
     )
     detail = {
-        "references": [{"url": "https://www.vendor.test/advisory/1", "tags": ["Vendor Advisory"]}]
+        "references": [{"url": "https://vendor.test/advisory/1", "tags": ["Vendor Advisory"]}]
     }
     reply = {
         "download_url": "https://dl.vendor.test/p/2.4.1/p-2.4.1.tar.gz",
@@ -191,22 +220,33 @@ def test_the_models_download_link_becomes_a_checked_pattern(
 
 
 def test_a_model_link_cannot_choose_its_own_host() -> None:
-    # Only a reference NVD tags as the vendor's names the vendor's site.
+    # Only a reference NVD tags as the vendor's names the vendor's host.
     blog = {"references": [{"url": "https://blog.attacker.test/cve", "tags": ["Exploit"]}]}
     assert not vendor_downloads.allowed("https://dl.attacker.test/p-1.2.tgz", blog)
-    # The registrable domain, not the public suffix: vendor.co.uk vouches for
-    # itself, not for everything under co.uk.
-    uk = {"references": [{"url": "https://www.vendor.co.uk/sa", "tags": ["Vendor Advisory"]}]}
-    assert vendor_downloads.allowed("https://dl.vendor.co.uk/p-1.2.tgz", uk)
-    assert not vendor_downloads.allowed("https://evil.co.uk/p-1.2.tgz", uk)
-    assert vendor_downloads.site_of("10.0.0.1") == ""
     # A "version" that is part of the host never becomes a placeholder there.
     assert vendor_downloads.template_from("https://1.2.vendor.test/p-1.2.tgz", "1.2") == (
         "https://1.2.vendor.test/p-{version}.tgz"
     )
     assert vendor_downloads.template_from("https://vendor.test/dl/p.tgz", "vendor") == ""
     assert vendor_downloads.template_from("https://vendor.test/p-1.2.tgz?x=1.2", "1.2") == ""
-    assert not vendor_downloads.allowed("https://user@dl.vendor.co.uk/p.tgz", uk)
+
+
+def test_a_download_that_lands_on_an_internal_address_is_refused_at_the_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the name check too: a name that answers differently the second time."""
+    from strix.interface.web import lab_docs  # noqa: PLC0415
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(lab_docs, "_private", lambda _host: False)
+    try:
+        with pytest.raises(lab_docs.DocError, match="private network"):
+            lab_docs.download(
+                f"http://127.0.0.1:{server.server_port}/", tmp_path / "x", max_bytes=99
+            )
+    finally:
+        server.shutdown()
 
 
 def test_a_download_redirect_cannot_reach_inside_or_drop_to_http() -> None:

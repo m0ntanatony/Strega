@@ -24,6 +24,7 @@ the lab, as the operator's own upload would be.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import urllib.error
@@ -181,20 +182,6 @@ CATALOG: dict[str, Source] = {
     )
 }
 
-#: Hosts the catalog downloads from; a model's link must be on one of these
-#: or on the vendor's own site.
-CATALOG_HOSTS = frozenset(
-    {
-        "archive.apache.org",
-        "github.com",
-        "downloads.sourceforge.net",
-        "get.jenkins.io",
-        "download.jetbrains.com",
-        "downloads.wordpress.org",
-        "repo1.maven.org",
-    }
-)
-
 _WP_SLUG = re.compile(
     r"https?://(?:plugins\.trac\.wordpress\.org/(?:browser|changeset/[^/]+|log)"
     r"|(?:[a-z]+\.)?wordpress\.org/plugins)/([a-z0-9][a-z0-9-]{0,80})(?:/|$|\?|#)"
@@ -351,72 +338,99 @@ def template_from(url: str, version: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
-# References whose host is the vendor's: NVD tags them so.
-_VENDOR_TAGS = frozenset({"Vendor Advisory", "Patch", "Release Notes", "Product"})
-# Public suffixes of two labels, so "vendor.co.uk" is the site and not "co.uk".
-_TWO_LABEL_SUFFIXES = frozenset(
-    {
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp",
-        "ne.jp", "or.jp", "com.cn", "net.cn", "org.cn", "com.br", "com.tw", "co.kr",
-        "co.in", "co.nz", "co.za", "com.mx", "com.tr", "com.sg", "com.hk", "co.il",
-    }
-)  # fmt: skip
-
-
-def site_of(host: str) -> str:
-    """The registrable domain of a host: ``downloads.vendor.co.uk`` -> ``vendor.co.uk``."""
-    labels = host.lower().strip(".").split(".")
-    if len(labels) < 2 or all(label.isdigit() for label in labels) or ":" in host:
-        return ""
-    take = 3 if ".".join(labels[-2:]) in _TWO_LABEL_SUFFIXES else 2
-    return ".".join(labels[-take:]) if len(labels) >= take else ""
+# References whose host is the vendor's own: NVD tags them so. "Patch" and
+# "Product" are left out -- they often point at a code forge or a store.
+_VENDOR_TAGS = frozenset({"Vendor Advisory", "Release Notes"})
 
 
 def allowed(url: str, detail: dict[str, Any]) -> bool:
-    """A download link on the vendor's own site, or a catalog host. HTTPS only.
+    """A model's download link on the vendor's own host. HTTPS only.
 
-    The vendor's site is one NVD's references name *as the vendor's*: an
-    advisory, patch, release notes or product page -- not any third-party
-    write-up the CVE happens to cite.
+    Fails closed rather than guessing at domains: the link's host must be
+    the very host of a reference NVD tags as the vendor's advisory or
+    release notes, or a name under that host. Nothing is widened to a
+    "parent" domain (that needs the public suffix list to be safe), and
+    hosts where anyone can publish -- code forges, shared hosting -- never
+    count, whatever the tag says.
     """
     parts = urllib.parse.urlsplit(url)
-    host = (parts.hostname or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
     if parts.scheme != "https" or not host or parts.username or parts.password:
         return False
-    if host in CATALOG_HOSTS:
-        return True
+    if _is_ip(host) or _shared(host):
+        return False
     for ref in detail.get("references") or []:
         if not _VENDOR_TAGS & {str(t) for t in ref.get("tags") or []}:
             continue
         ref_host = (urllib.parse.urlsplit(str(ref.get("url") or "")).hostname or "").lower()
-        site = site_of(ref_host)
-        if not site or site in _SHARED or site in CATALOG_HOSTS:
+        ref_host = ref_host.rstrip(".")
+        if not ref_host or _is_ip(ref_host) or _shared(ref_host) or ref_host.count(".") < 1:
             continue
-        if host == site or host.endswith("." + site):
+        if host == ref_host or host.endswith("." + ref_host):
             return True
     return False
 
 
-# Sites where anyone can publish: naming one in a reference vouches for nothing.
+def from_catalog(url: str) -> bool:
+    """Is this exactly an address the catalog (or wordpress.org) gives for a version?"""
+    for source in CATALOG.values():
+        for template in source.templates:
+            if _template_regex(template).fullmatch(url):
+                return True
+    return bool(_WP_DOWNLOAD.fullmatch(url))
+
+
+def trusted(url: str, detail: dict[str, Any]) -> bool:
+    """Where the lab will download a version from."""
+    return from_catalog(url) or allowed(url, detail)
+
+
+_WP_DOWNLOAD = re.compile(rf"https://downloads\.wordpress\.org/plugin/[a-z0-9][a-z0-9-]*\.{_NUMBER}\.zip")
+
+
+def _template_regex(template: str) -> re.Pattern[str]:
+    pattern = re.escape(template)
+    for name, value in (
+        ("version_", r"\d+(?:_\d+)+"),
+        ("version", _NUMBER),
+        ("major", r"\d+"),
+    ):
+        pattern = pattern.replace(re.escape("{" + name + "}"), value)
+    return re.compile(pattern)
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
+def _shared(host: str) -> bool:
+    return any(host == site or host.endswith("." + site) for site in _SHARED)
+
+
+# Hosts where anyone can publish: a reference there vouches for nobody, and
+# a link there could be anybody's file.
 _SHARED = frozenset(
     {
-        "github.io",
-        "githubusercontent.com",
-        "gitlab.io",
-        "medium.com",
-        "blogspot.com",
-        "wordpress.com",
-        "sourceforge.io",
-        "pastebin.com",
-        "google.com",
-        "amazonaws.com",
-        "cloudfront.net",
-        "mitre.org",
-        "nist.gov",
-        "twitter.com",
-        "x.com",
+        # code forges and package hosts
+        "github.com", "githubusercontent.com", "github.io", "gitlab.com", "gitlab.io",
+        "bitbucket.org", "codeberg.org", "sourceforge.net", "sourceforge.io",
+        "launchpad.net", "gitee.com", "sr.ht", "pypi.org", "npmjs.com", "npmjs.org",
+        "hub.docker.com", "docker.io", "repo1.maven.org", "wordpress.org", "wordpress.com",
+        # shared hosting, storage and CDNs
+        "amazonaws.com", "cloudfront.net", "azurewebsites.net", "windows.net",
+        "blob.core.windows.net", "herokuapp.com", "netlify.app", "vercel.app",
+        "pages.dev", "workers.dev", "appspot.com", "web.app", "firebaseapp.com",
+        "googleusercontent.com", "storage.googleapis.com", "fly.dev", "onrender.com",
+        "dropbox.com", "drive.google.com", "box.com", "mega.nz", "mediafire.com",
+        # blogs, pastes, social, and the CVE databases themselves
+        "medium.com", "blogspot.com", "substack.com", "pastebin.com", "gist.github.com",
+        "twitter.com", "x.com", "google.com", "mitre.org", "nist.gov", "cisa.gov",
     }
-)
+)  # fmt: skip
 
 
 def is_archive(url: str) -> bool:
@@ -471,12 +485,13 @@ __all__ = [
     "candidates",
     "expected_digest",
     "fill",
+    "from_catalog",
     "is_archive",
     "listing_urls",
     "parse_versions",
-    "site_of",
     "size_of",
     "source_for",
     "template_from",
+    "trusted",
     "wordpress_plugin",
 ]

@@ -18,6 +18,7 @@ the same rules as any other.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import logging
 import re
@@ -273,7 +274,44 @@ class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_OPENER = urllib.request.build_opener(_CheckedRedirects)
+def _public_peer(sock: socket.socket) -> None:
+    """The address actually connected to, checked after connecting.
+
+    ``_private`` looks a name up before the request; the connection looks it
+    up again. A name that answers with a public address the first time and
+    an internal one the second (DNS rebinding) is caught here, on the socket.
+    """
+    address = str(sock.getpeername()[0])
+    parsed = ipaddress.ip_address(address.split("%", 1)[0])
+    mapped = parsed.ipv4_mapped if isinstance(parsed, ipaddress.IPv6Address) else None
+    if not (mapped or parsed).is_global:
+        sock.close()
+        raise DocError("The download went to a private network address.")
+
+
+class _PublicHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _public_peer(self.sock)
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _public_peer(self.sock)
+
+
+class _PublicHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req: Any) -> Any:
+        return self.do_open(_PublicHTTPConnection, req)
+
+
+class _PublicHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req: Any) -> Any:
+        return self.do_open(_PublicHTTPSConnection, req)
+
+
+_OPENER = urllib.request.build_opener(_CheckedRedirects, _PublicHTTP, _PublicHTTPS)
 
 
 def _filename(disposition: str | None, path: str) -> str:

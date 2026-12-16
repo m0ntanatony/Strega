@@ -381,7 +381,7 @@ class VendorLookup:
             for template in source.templates:
                 url = vendor_downloads.fill(template, version)
                 # Every address, not just the one the pattern was made from.
-                if not vendor_downloads.allowed(url, detail):
+                if not vendor_downloads.trusted(url, detail):
                     continue
                 size = self._there(url)
                 if size is not None:
