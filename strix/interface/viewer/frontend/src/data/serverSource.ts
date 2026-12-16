@@ -356,6 +356,19 @@ export interface OverviewFinding {
   bypass_of: string;
   path: string;
   at: string;
+  /** Set for an active scan's finding: the run it belongs to. */
+  run?: string;
+  reported?: boolean;
+  possible_duplicate_of?: string[];
+}
+
+/** A deployment the lab took down by itself. */
+export interface TakenDown {
+  project: string;
+  name: string;
+  slot: string;
+  reason: string;
+  at: string;
 }
 
 export interface NeedsYou {
@@ -376,6 +389,7 @@ export interface ComingUp {
 }
 
 export interface OverviewPayload {
+  taken_down?: TakenDown[];
   now: string;
   since: string;
   prefs: { unit: "usd" | "tokens"; period: string };
@@ -2197,7 +2211,16 @@ export type PocEntry = {
   run: string;
   advisory: string;
   recorded_at: string;
+  bypass_of?: string;
+  reported_at?: string;
+  report_ref?: string;
+  possible_duplicate_of?: string[];
 };
+
+/** Mark an exploit as sent to the vendor or a programme, or take that back. */
+export async function markPocReported(id: string, reported: boolean, ref = ""): Promise<ActionResult> {
+  return toResult(await postJson("/api/research/pocs/reported", { id, reported, ref }), "save_failed");
+}
 
 export type PocRegister = {
   entries: PocEntry[];

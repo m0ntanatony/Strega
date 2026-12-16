@@ -139,7 +139,7 @@ def matches_known(text: str, found: list[dict[str, str]]) -> list[str]:
     haystack = (text or "").upper()
     hits = []
     for item in found:
-        for ident in (item["id"], item["cve"]):
+        for ident in (item.get("id") or "", item.get("cve") or ""):
             if ident and ident.upper() in haystack:
                 hits.append(ident)
     return list(dict.fromkeys(hits))

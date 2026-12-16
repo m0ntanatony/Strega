@@ -1749,7 +1749,7 @@ def test_without_a_limit_the_lab_runs_on_its_own(
     )
     state.limit.set(None)
 
-    assert state.watcher._limit_blocked() == ""  # noqa: SLF001 - the gate is the subject
+    assert state.watcher._limit_blocked() == ""
 
 
 def test_an_unset_policy_keeps_doing_what_it_did(

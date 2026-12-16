@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import run_record_path
+from strix.interface.web import lab_reaper
 from strix.interface.web.lab_projects import LabError, disk_free, min_free_bytes, now_iso
 from strix.interface.web.lab_reaper import Reaper
 from strix.interface.web.spend import Ledger, Limit
@@ -113,6 +114,11 @@ class Watcher:
         # down by itself: see :mod:`strix.interface.web.lab_reaper`.
         self.reaper = Reaper(lab)
         self.last_sweep: dict[str, Any] | None = None
+        #: What the reaper took down, kept on disk for the Overview.
+        data_dir = getattr(lab.projects, "data_dir", None)
+        self.sweep_log: Path | None = (
+            Path(data_dir) / ".web" / "lab" / "sweeps.json" if data_dir else None
+        )
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -164,6 +170,13 @@ class Watcher:
             self.last_sweep = self.reaper.sweep(now=now).as_dict()
         except (LabError, OSError):
             logger.exception("lab sweep failed")
+            return
+        if self.sweep_log is None:
+            return
+        try:
+            lab_reaper.remember(self.sweep_log, self.last_sweep)
+        except OSError:
+            logger.info("could not log the sweep", exc_info=True)
 
     def _run_timer(self, project_id: str) -> dict[str, Any]:
         """Start the scheduled 0-day pass, and remember that we did.

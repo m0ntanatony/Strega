@@ -32,6 +32,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from strix.interface.web import issues, lab_reaper
 from strix.interface.web.spend import TOKENS, USD, Ledger
 
 
@@ -130,10 +131,19 @@ class Overview:
             "prefs": {"unit": prefs["unit"], "period": prefs["period"]},
             "spend": self._spend(ledger, entries, prefs, since, now=moment),
             "modes": self._modes(ledger, entries, since),
-            "findings": self._findings(since),
+            "findings": self._findings(since, entries),
             "needs_you": self._needs_you(ledger, now=moment),
             "coming_up": self._coming_up(now=moment),
+            "taken_down": self._taken_down(since),
         }
+
+    def _taken_down(self, since: datetime) -> list[dict[str, Any]]:
+        """Deployments the lab took down by itself, so it is not a mystery later."""
+        watcher = getattr(self.state, "watcher", None)
+        log = getattr(watcher, "sweep_log", None)
+        if log is None:
+            return []
+        return lab_reaper.recent(log, since)[:_MAX_ROWS]
 
     # -- the cost card -----------------------------------------------------
 
@@ -190,13 +200,19 @@ class Overview:
         return out
 
     def _active_findings(self, entries: list[Any], since: datetime) -> int:
-        """What the operator's own scans turned up.
+        """How many findings the operator's own scans turned up and still stand."""
+        return len(self._active_rows(entries, since))
+
+    def _active_rows(self, entries: list[Any], since: datetime) -> list[dict[str, Any]]:
+        """What the operator's own scans turned up, as triaged.
 
         Active scans do not go in the exploit register -- that is the lab's
-        library of reproducible work -- so their findings are counted where
-        they are written, in each run's own file.
+        library of reproducible work -- so their findings are read where they
+        are written, in each run's own file, with the operator's triage laid
+        over them. A finding dismissed as a false positive is gone from the
+        Issues tab; it has no business inflating this page for ever after.
         """
-        total = 0
+        rows: list[dict[str, Any]] = []
         for entry in entries:
             if entry.mode != "active" or (entry.started is not None and entry.started < since):
                 continue
@@ -208,9 +224,32 @@ class Overview:
                 )
             except (OSError, ValueError):
                 continue
-            if isinstance(raw, list):
-                total += len(raw)
-        return total
+            if not isinstance(raw, list):
+                continue
+            try:
+                overlay = issues.read_overlay(self.state.data_dir, entry.name)
+            except (OSError, ValueError):  # pragma: no cover - a broken overlay file
+                overlay = {}
+            started = entry.started.isoformat(timespec="seconds") if entry.started else ""
+            for finding in issues.apply_overlay(raw, overlay):
+                if not isinstance(finding, dict):
+                    continue
+                rows.append(
+                    {
+                        "id": str(finding.get("id") or ""),
+                        "title": finding.get("title"),
+                        "severity": str(finding.get("severity") or "").lower(),
+                        "classes": [],
+                        "target": finding.get("target") or finding.get("endpoint") or "",
+                        "status": str(finding.get("status") or ""),
+                        "mode": "active",
+                        "bypass_of": "",
+                        "path": "",
+                        "run": entry.name,
+                        "at": str(finding.get("timestamp") or started),
+                    }
+                )
+        return rows
 
     def _finding_counts(self, since: datetime) -> dict[str, dict[str, int]]:
         counts = {
@@ -244,8 +283,8 @@ class Overview:
                 out.append(entry)
         return out
 
-    def _findings(self, since: datetime) -> list[dict[str, Any]]:
-        rows = [
+    def _findings(self, since: datetime, entries: list[Any]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = [
             {
                 "id": entry.get("id"),
                 "title": entry.get("title"),
@@ -257,9 +296,12 @@ class Overview:
                 "bypass_of": entry.get("bypass_of") or "",
                 "path": entry.get("path"),
                 "at": entry.get("recorded_at"),
+                "reported": bool(entry.get("reported_at")),
+                "possible_duplicate_of": entry.get("possible_duplicate_of") or [],
             }
             for entry in self._register_entries(since)
         ]
+        rows += self._active_rows(entries, since)
         rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
         rows.sort(
             key=lambda r: (

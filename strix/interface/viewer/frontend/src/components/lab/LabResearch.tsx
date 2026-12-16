@@ -17,6 +17,7 @@ import {
 import {
   dismissTarget,
   fetchPocs,
+  markPocReported,
   fetchResearchFile,
   fetchResearchFiles,
   fetchResearchLog,
@@ -32,6 +33,7 @@ import {
   type TargetCandidate,
 } from "@/data/serverSource";
 import { cn } from "@/lib/utils";
+import { writeParams } from "@/lib/urlState";
 
 /**
  * What the lab knows and what it suggests hunting next.
@@ -48,6 +50,8 @@ export default function LabResearchPanel({
   onOpenProject,
   focus,
   onFocusShown,
+  onOpenFolder,
+  onOpenRun,
 }: {
   tab: ResearchTab;
   /** Reports the suggestion count up, so the strip can carry it. */
@@ -56,10 +60,18 @@ export default function LabResearchPanel({
   /** A finding's folder to open at once, clicked from the Overview. */
   focus?: string | null;
   onFocusShown?: () => void;
+  /** Show one finding's folder under Files. */
+  onOpenFolder?: (path: string) => void;
+  onOpenRun?: (run: string) => void;
 }) {
   const [targets, setTargets] = useState<ResearchTargets | null>(null);
   const [busy, setBusy] = useState<string>("");
-  const [notice, setNotice] = useState<{ kind: "ok" | "bad"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{
+    kind: "ok" | "bad";
+    text: string;
+    /** Where the thing just started can be watched. */
+    open?: { label: string; go: () => void };
+  } | null>(null);
 
 
   const load = useCallback(async () => {
@@ -93,10 +105,41 @@ export default function LabResearchPanel({
       return;
     }
     if (action === "hunt") {
-      setNotice({ kind: "ok", text: "Started. It appears under Runs, and in the project's campaigns." });
+      // Name the thing and offer the way to it, rather than describing where
+      // it might be found.
+      const hunt = res.data.hunt as { cve?: string } | undefined;
+      const campaign = res.data.campaign as { project?: string; project_name?: string } | undefined;
+      if (hunt?.cve) {
+        const cve = hunt.cve;
+        setNotice({
+          kind: "ok",
+          text: `Started the ${cve} reproduction.`,
+          open: {
+            label: "Watch it",
+            go: () => {
+              writeParams({ view: "cves", cve }, true);
+              window.dispatchEvent(new PopStateEvent("popstate"));
+            },
+          },
+        });
+      } else if (campaign?.project) {
+        const project = campaign.project;
+        setNotice({
+          kind: "ok",
+          text: `Started the hunt in ${campaign.project_name || "the project"}.`,
+          open: { label: "Open the project", go: () => onOpenProject?.(project) },
+        });
+      } else {
+        setNotice({ kind: "ok", text: "Started." });
+      }
     }
     if (action === "schedule") {
-      setNotice({ kind: "ok", text: "Scheduled. The project's Watch tab shows it and can change it." });
+      const project = (res.data.project as { id?: string } | undefined)?.id;
+      setNotice({
+        kind: "ok",
+        text: "Scheduled. The project's Watch tab shows it and can change it.",
+        open: project ? { label: "Open the project", go: () => onOpenProject?.(project) } : undefined,
+      });
     }
     await load();
   };
@@ -150,6 +193,15 @@ export default function LabResearchPanel({
           )}
         >
           {notice.text}
+          {notice.open && (
+            <button
+              type="button"
+              onClick={notice.open.go}
+              className="ml-2 font-medium underline underline-offset-2 hover:text-white"
+            >
+              {notice.open.label} ›
+            </button>
+          )}
         </div>
       )}
 
@@ -201,7 +253,7 @@ export default function LabResearchPanel({
         </section>
       )}
 
-      {tab === "exploits" && <PocRegisterPanel />}
+      {tab === "exploits" && <PocRegisterPanel onOpenFolder={onOpenFolder} onOpenRun={onOpenRun} />}
 
       {tab === "files" && <Repository focus={focus} onFocusShown={onFocusShown} />}
     </div>
@@ -573,11 +625,18 @@ function Chip({
  * status column is the one that matters: an exploit nobody but its author has
  * seen run is a claim, not a tool.
  */
-function PocRegisterPanel() {
+function PocRegisterPanel({
+  onOpenFolder,
+  onOpenRun,
+}: {
+  onOpenFolder?: (path: string) => void;
+  onOpenRun?: (run: string) => void;
+}) {
   const [register, setRegister] = useState<PocRegister | null>(null);
   const [kind, setKind] = useState("");
   const [bugClass, setBugClass] = useState("");
   const [status, setStatus] = useState("");
+  const [version, setVersion] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -592,7 +651,7 @@ function PocRegisterPanel() {
     return () => {
       live = false;
     };
-  }, [kind, bugClass, status]);
+  }, [kind, bugClass, status, version]);
 
   const summary = register?.summary;
   const entries = register?.entries ?? [];
@@ -646,7 +705,13 @@ function PocRegisterPanel() {
       ) : (
         <div className="mt-4 space-y-2">
           {entries.map((entry) => (
-            <PocRow key={entry.id} entry={entry} />
+            <PocRow
+              key={entry.id}
+              entry={entry}
+              onOpenFolder={onOpenFolder}
+              onOpenRun={onOpenRun}
+              onChanged={() => setVersion((v) => v + 1)}
+            />
           ))}
         </div>
       )}
@@ -654,7 +719,30 @@ function PocRegisterPanel() {
   );
 }
 
-function PocRow({ entry }: { entry: PocEntry }) {
+function PocRow({
+  entry,
+  onOpenFolder,
+  onOpenRun,
+  onChanged,
+}: {
+  entry: PocEntry;
+  onOpenFolder?: (path: string) => void;
+  onOpenRun?: (run: string) => void;
+  onChanged: () => void;
+}) {
+  const [reporting, setReporting] = useState(false);
+  const [ref, setRef] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const save = async (reported: boolean) => {
+    setError(null);
+    const res = await markPocReported(entry.id, reported, ref.trim());
+    if (!res.ok) setError(res.error);
+    else {
+      setReporting(false);
+      setRef("");
+      onChanged();
+    }
+  };
   const checked =
     entry.status === "reproduced"
       ? { label: "reproduced", tone: "emerald" as const }
@@ -673,12 +761,61 @@ function PocRow({ entry }: { entry: PocEntry }) {
           </Chip>
         ))}
         {entry.severity ? <Chip tone={entry.severity === "critical" ? "red" : "amber"} caps>{entry.severity}</Chip> : null}
+        {entry.reported_at ? <Chip tone="emerald">reported</Chip> : null}
+        {(entry.possible_duplicate_of ?? []).length > 0 ? (
+          <Chip tone="amber">may be {(entry.possible_duplicate_of ?? []).join(", ")}</Chip>
+        ) : null}
       </div>
       <p className="mt-1.5 text-[12px] text-[#777]">
         {entry.target ? <span>{entry.target} · </span> : null}
         <span className="text-[#555]">{entry.path}</span>
+        {entry.report_ref ? <span className="text-[#777]"> · reported as {entry.report_ref}</span> : null}
       </p>
       {entry.status_detail ? <p className="mt-1 text-[12px] text-[#888]">{entry.status_detail}</p> : null}
+      <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px]">
+        {entry.path && (
+          <button type="button" onClick={() => onOpenFolder?.(entry.path)} className="text-[#ededed] hover:text-white">
+            Open the exploit ›
+          </button>
+        )}
+        {entry.run && (
+          <button type="button" onClick={() => onOpenRun?.(entry.run)} className="text-[#aaa] hover:text-[#ededed]">
+            The run that found it ›
+          </button>
+        )}
+        {entry.reported_at ? (
+          <button type="button" onClick={() => void save(false)} className="text-[#777] hover:text-[#aaa]">
+            Not reported after all
+          </button>
+        ) : reporting ? (
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save(true);
+            }}
+          >
+            <input
+              autoFocus
+              value={ref}
+              onChange={(e) => setRef(e.target.value)}
+              placeholder="Ticket, advisory or URL (optional)"
+              className="w-64 rounded-md border border-white/[0.1] bg-black px-2 py-1 text-[12px] text-[#ededed] outline-none focus:border-white/30"
+            />
+            <button type="submit" className="text-[#ededed] hover:text-white">
+              Save
+            </button>
+            <button type="button" onClick={() => setReporting(false)} className="text-[#777] hover:text-[#aaa]">
+              Cancel
+            </button>
+          </form>
+        ) : (
+          <button type="button" onClick={() => setReporting(true)} className="text-[#aaa] hover:text-[#ededed]">
+            Mark reported
+          </button>
+        )}
+        {error && <span className="text-[#f87171]">{error}</span>}
+      </div>
     </div>
   );
 }

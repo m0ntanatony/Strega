@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from strix.interface.web import lab_reaper
 from strix.interface.web.overview import Overview, Prefs
 from strix.interface.web.research import Store
 from strix.interface.web.research_pocs import Pocs
@@ -110,7 +111,9 @@ def test_the_page_opens_on_a_fresh_instance(state: _State) -> None:
     assert page["findings"] == []
     assert page["coming_up"] == []
     assert page["spend"]["limit"] is None
-    assert any(item["kind"] == "limit" for item in page["needs_you"])
+    assert not any(item["kind"] == "limit" for item in page["needs_you"]), (
+        "no limit means no limit: there is nothing to ask for"
+    )
 
 
 def test_each_mode_reports_its_own_runs_and_cost(state: _State) -> None:
@@ -338,3 +341,102 @@ def test_prefs_refuse_what_they_do_not_understand(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="1d, 7d or 30d"):
         prefs.update(period="1y")
     assert prefs.read() == {"unit": "usd", "period": "7d"}
+
+
+# -- active scans' findings, as triaged ------------------------------------------------
+
+
+def _findings_file(state: _State, run: str, findings: list[dict[str, Any]]) -> None:
+    (state.jobs.runs_dir / run / "vulnerabilities.json").write_text(
+        json.dumps(findings), encoding="utf-8"
+    )
+
+
+def test_an_active_scans_findings_are_listed_not_just_counted(state: _State) -> None:
+    now = datetime.now(UTC)
+    _run(state.jobs, "bounty", started=now)
+    _findings_file(
+        state,
+        "bounty",
+        [{"id": "v1", "title": "SSRF in the image proxy", "severity": "high"}],
+    )
+
+    page = Overview(state).build(now=now + timedelta(minutes=1))
+
+    rows = [f for f in page["findings"] if f["mode"] == "active"]
+    assert [r["title"] for r in rows] == ["SSRF in the image proxy"]
+    assert rows[0]["run"] == "bounty", "the row knows where to take you"
+    assert page["modes"]["active"]["findings"] == 1
+
+
+def test_a_dismissed_finding_stops_counting(state: _State) -> None:
+    """Dismissed as a false positive in the Issues tab; gone here too."""
+    now = datetime.now(UTC)
+    _run(state.jobs, "bounty", started=now)
+    _findings_file(
+        state,
+        "bounty",
+        [
+            {"id": "v1", "title": "Real SQL injection", "severity": "critical"},
+            {"id": "v2", "title": "Not actually a bug", "severity": "low"},
+        ],
+    )
+    overlay = state.data_dir / ".web" / "issues" / "bounty.json"
+    overlay.parent.mkdir(parents=True, exist_ok=True)
+    overlay.write_text(json.dumps({"hidden": ["v2"]}), encoding="utf-8")
+
+    page = Overview(state).build(now=now + timedelta(minutes=1))
+
+    assert page["modes"]["active"]["findings"] == 1
+    assert [f["title"] for f in page["findings"]] == ["Real SQL injection"]
+
+
+def test_a_reported_exploit_says_so(state: _State) -> None:
+    pocs = state.register()
+    pocs.record(
+        identifier="HHV-2026-0007",
+        kind="zero_day",
+        path="projects/geo/findings/ssrf",
+        title="SSRF to RCE",
+        status="reproduced",
+    )
+    assert pocs.mark_reported("HHV-2026-0007", ref="H1-123456")
+
+    row = Overview(state).build()["findings"][0]
+
+    assert row["reported"] is True
+    assert row["status"] == "reproduced", "reporting it does not unmake the check"
+
+
+def test_a_reported_mark_survives_the_finding_being_filed_again(state: _State) -> None:
+    pocs = state.register()
+    for _ in range(2):
+        pocs.record(identifier="HHV-2026-0008", kind="zero_day", path="p/a", title="Bypass")
+        pocs.mark_reported("HHV-2026-0008", ref="first")
+    pocs.record(identifier="HHV-2026-0008", kind="zero_day", path="p/a", title="Bypass")
+
+    entry = next(e for e in pocs.all() if e["id"] == "HHV-2026-0008")
+    assert entry["report_ref"] == "first"
+
+
+def test_what_the_lab_took_down_is_shown(state: _State, tmp_path: Path) -> None:
+    log = tmp_path / ".web" / "lab" / "sweeps.json"
+    lab_reaper.remember(
+        log,
+        {
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "taken_down": [
+                {"project": "p1", "name": "geoserver", "slot": "target", "reason": "idle 3h"}
+            ],
+        },
+    )
+    lab_reaper.remember(log, {"at": "x", "taken_down": []})  # nothing done: nothing logged
+
+    class _Watcher:
+        sweep_log = log
+
+    state.watcher = _Watcher()  # type: ignore[attr-defined]
+
+    taken = Overview(state).build()["taken_down"]
+
+    assert [(t["name"], t["reason"]) for t in taken] == [("geoserver", "idle 3h")]

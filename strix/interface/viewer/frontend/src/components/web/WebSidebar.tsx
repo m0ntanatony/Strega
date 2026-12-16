@@ -82,6 +82,18 @@ function timeAgo(iso: string | null): string | null {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+/** What the goals loop says, when it says something the status does not. */
+function goalNote(run: RunListEntry): string | null {
+  const goals = run.goals;
+  if (!goals || goals.total === 0) return null;
+  const open = goals.total - goals.met;
+  if (goals.state === "stopped" && open > 0) return `gave up · ${open} goal${open === 1 ? "" : "s"} open`;
+  if (goals.state === "paused") return `goals paused · ${goals.met}/${goals.total}`;
+  if (goals.state === "reached") return `goals met · ${goals.met}/${goals.total}`;
+  if (goals.state === "pursuing" || goals.state === "judging") return `goals ${goals.met}/${goals.total}`;
+  return null;
+}
+
 function fromRun(run: RunListEntry): Item {
   const state: Item["state"] = run.active
     ? "running"
@@ -95,9 +107,13 @@ function fromRun(run: RunListEntry): Item {
   return {
     name: run.name,
     title: run.title || runTitle(run.target, run.name),
-    subtitle: [run.scan_mode, run.active ? "running" : run.status].filter(Boolean).join(" · "),
+    // A scan that "completed" with goals still open looks done and is not:
+    // that is the line the operator most needs and least sees.
+    subtitle:
+      goalNote(run) ??
+      [run.scan_mode, run.active ? "running" : run.status].filter(Boolean).join(" · "),
     when: run.start_time,
-    state,
+    state: run.goals?.state === "stopped" && run.goals.total > run.goals.met ? "stopped" : state,
     counts: run.severity_counts,
     lab: labLabel(run.lab),
     hasData: true,

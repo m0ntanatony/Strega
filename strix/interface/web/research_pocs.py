@@ -258,6 +258,7 @@ class Pocs:
         run: str = "",
         advisory: str = "",
         bypass_of: str = "",
+        possible_duplicate_of: list[str] | None = None,
     ) -> dict[str, Any]:
         """Add an exploit to the register, or update what we know about it.
 
@@ -285,8 +286,18 @@ class Pocs:
         }
         if bypass_of:
             entry["bypass_of"] = bypass_of
+        if possible_duplicate_of:
+            # It still gets filed: the folder holds the evidence either way, and
+            # it may be a way around the published fix rather than the same bug.
+            # A person decides; the register only says what it noticed.
+            entry["possible_duplicate_of"] = list(dict.fromkeys(possible_duplicate_of))[:10]
         with _lock:
             held = next((e for e in self.all() if e.get("id") == identifier), None)
+            if held is not None:
+                # What a person decided about it outlives a re-filing.
+                for kept in ("reported_at", "report_ref"):
+                    if held.get(kept):
+                        entry[kept] = held[kept]
             if held is not None and held.get("path") != path:
                 entry = _merge(held, entry)
             entries = [e for e in self.all() if e.get("id") != identifier]
@@ -306,6 +317,29 @@ class Pocs:
                         entry["status_detail"] = detail[:500]
                     self._write(entries, message=f"PoC register: {identifier} is {status}")
                     return True
+        return False
+
+    def mark_reported(self, identifier: str, *, ref: str = "", reported: bool = True) -> bool:
+        """Note that this exploit has gone to the vendor or a programme -- or take it back.
+
+        Separate from the verification status on purpose: a reproduced exploit
+        is precisely the kind that gets reported, and reporting it does not
+        make it any less reproduced.
+        """
+        with _lock:
+            entries = self.all()
+            for entry in entries:
+                if entry.get("id") != identifier:
+                    continue
+                if reported:
+                    entry["reported_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+                    entry["report_ref"] = str(ref or "").strip()[:500]
+                else:
+                    entry.pop("reported_at", None)
+                    entry.pop("report_ref", None)
+                verb = "reported" if reported else "no longer marked reported"
+                self._write(entries, message=f"PoC register: {identifier} {verb}")
+                return True
         return False
 
     def status_for_path(self, path: str, status: str, *, detail: str = "") -> int:

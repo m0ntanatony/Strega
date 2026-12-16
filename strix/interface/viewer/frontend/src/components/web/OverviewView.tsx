@@ -434,12 +434,20 @@ function FindingsCard({
   findings,
   onOpen,
   onOpenFinding,
+  onOpenRun,
 }: {
   findings: OverviewFinding[];
   onOpen: () => void;
   /** Open one finding's folder: the exploit, its evidence, the check. */
   onOpenFinding?: (path: string) => void;
+  /** Open an active scan at its Issues tab. */
+  onOpenRun?: (run: string, finding: string) => void;
 }) {
+  const openable = (f: OverviewFinding) => Boolean(f.path || f.run);
+  const open = (f: OverviewFinding) => {
+    if (f.path) onOpenFinding?.(f.path);
+    else if (f.run) onOpenRun?.(f.run, f.id);
+  };
   return (
     <Card>
       <CardHead
@@ -471,19 +479,25 @@ function FindingsCard({
           <tbody>
             {findings.map((finding) => (
               <tr
-                key={finding.id}
-                tabIndex={finding.path ? 0 : undefined}
-                role={finding.path ? "button" : undefined}
-                title={finding.path ? "Open the exploit and its evidence" : undefined}
-                onClick={() => finding.path && onOpenFinding?.(finding.path)}
+                key={(finding.run ?? "") + finding.id}
+                tabIndex={openable(finding) ? 0 : undefined}
+                role={openable(finding) ? "button" : undefined}
+                title={
+                  finding.path
+                    ? "Open the exploit and its evidence"
+                    : finding.run
+                      ? "Open the scan's issue"
+                      : undefined
+                }
+                onClick={() => openable(finding) && open(finding)}
                 onKeyDown={(event) => {
-                  if (finding.path && (event.key === "Enter" || event.key === " ")) {
+                  if (openable(finding) && (event.key === "Enter" || event.key === " ")) {
                     event.preventDefault();
-                    onOpenFinding?.(finding.path);
+                    open(finding);
                   }
                 }}
                 className={
-                  finding.path
+                  openable(finding)
                     ? "cursor-pointer outline-none transition-colors hover:bg-white/[0.03] focus-visible:bg-white/[0.05]"
                     : ""
                 }
@@ -506,8 +520,25 @@ function FindingsCard({
                     {finding.bypass_of ? " · bypass of " + finding.bypass_of : ""}
                     {finding.classes.length ? " · " + finding.classes.join(", ") : ""}
                     <span className="ml-1.5 rounded border border-white/[0.08] px-1 py-px text-[10.5px] text-[#aaa]">
-                      {finding.mode === "one_day" || finding.bypass_of ? "1-lab" : "0-lab"}
+                      {finding.mode === "active"
+                        ? "active"
+                        : finding.mode === "one_day" || finding.bypass_of
+                          ? "1-lab"
+                          : "0-lab"}
                     </span>
+                    {finding.reported && (
+                      <span className="ml-1.5 rounded border border-[#34d399]/30 px-1 py-px text-[10.5px] text-[#34d399]">
+                        reported
+                      </span>
+                    )}
+                    {(finding.possible_duplicate_of ?? []).length > 0 && (
+                      <span
+                        className="ml-1.5 rounded border border-[#fbbf24]/30 px-1 py-px text-[10.5px] text-[#fbbf24]"
+                        title={"Its report names " + (finding.possible_duplicate_of ?? []).join(", ")}
+                      >
+                        may be {(finding.possible_duplicate_of ?? [])[0]}
+                      </span>
+                    )}
                   </p>
                 </td>
                 <td className="border-b border-white/[0.05] px-4 py-3 align-top">
@@ -520,6 +551,17 @@ function FindingsCard({
                     <span className="flex items-center gap-1.5 whitespace-nowrap text-[12px] text-[#34d399]">
                       <span className="h-1.5 w-1.5 rounded-full bg-[#34d399]" />
                       Reproduced
+                    </span>
+                  ) : finding.status === "failed" ? (
+                    // A check that killed a claim is work done, not work missing.
+                    <span className="flex items-center gap-1.5 whitespace-nowrap text-[12px] text-[#f87171]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#f87171]" />
+                      Did not reproduce
+                    </span>
+                  ) : finding.mode === "active" ? (
+                    <span className="flex items-center gap-1.5 whitespace-nowrap text-[12px] capitalize text-[#aaa]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#93c5fd]" />
+                      {finding.status || "Open"}
                     </span>
                   ) : (
                     <span className="flex items-center gap-1.5 whitespace-nowrap text-[12px] text-[#777]">
@@ -540,7 +582,13 @@ function FindingsCard({
   );
 }
 
-function ComingUpCard({ rows }: { rows: ComingUp[] }) {
+function ComingUpCard({
+  rows,
+  onOpenProject,
+}: {
+  rows: ComingUp[];
+  onOpenProject?: (id: string) => void;
+}) {
   return (
     <Card className="h-full">
       <CardHead
@@ -557,14 +605,17 @@ function ComingUpCard({ rows }: { rows: ComingUp[] }) {
         </p>
       ) : (
         rows.slice(0, 6).map((row, index) => (
-          <div
+          <button
+            type="button"
             key={row.what + index}
-            className="flex items-center gap-3 border-t border-white/[0.05] px-4 py-2.5 text-[12.5px] first:border-t-0"
+            disabled={!row.project}
+            onClick={() => row.project && onOpenProject?.(row.project)}
+            className="flex w-full items-center gap-3 border-t border-white/[0.05] px-4 py-2.5 text-left text-[12.5px] first:border-t-0 enabled:hover:bg-white/[0.03]"
           >
             <span className="w-[56px] shrink-0 tabular-nums text-[#777]">{when(row.at)}</span>
             <span className="min-w-0 flex-1 truncate text-[#ededed]">{row.what}</span>
             <span className="shrink-0 text-[12px] text-[#777]">{row.every}</span>
-          </div>
+          </button>
         ))
       )}
     </Card>
@@ -577,6 +628,7 @@ export function OverviewView({
   onOpenCves,
   onOpenSettings,
   onOpenProject,
+  onOpenRun,
 }: {
   onOpenResearch: () => void;
   /** Open one finding's own folder in the research repository. */
@@ -584,6 +636,8 @@ export function OverviewView({
   onOpenCves: () => void;
   onOpenSettings: () => void;
   onOpenProject?: (id: string) => void;
+  /** Open a scan, optionally at one of its issues. */
+  onOpenRun?: (run: string, finding?: string) => void;
 }) {
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -672,7 +726,7 @@ export function OverviewView({
         {MODES.map((mode) => (
           <ModeCard key={mode.key} mode={mode} data={data.modes[mode.key]} />
         ))}
-        <ComingUpCard rows={data.coming_up} />
+        <ComingUpCard rows={data.coming_up} onOpenProject={onOpenProject} />
       </div>
 
       {/* What was found, and what it cost. */}
@@ -682,10 +736,32 @@ export function OverviewView({
             findings={data.findings}
             onOpen={onOpenResearch}
             onOpenFinding={onOpenFinding}
+            onOpenRun={onOpenRun}
           />
         </div>
-        <div className="xl:col-span-4">
+        <div className="space-y-4 xl:col-span-4">
           <CostCard payload={data} onPrefs={(changes) => void onPrefs(changes)} />
+          {(data.taken_down ?? []).length > 0 && (
+            <Card>
+              <CardHead title="Taken down by the lab" />
+              {(data.taken_down ?? []).slice(0, 6).map((item, index) => (
+                <button
+                  type="button"
+                  key={item.project + item.slot + index}
+                  onClick={() => onOpenProject?.(item.project)}
+                  className="flex w-full items-start gap-3 border-t border-white/[0.05] px-4 py-2.5 text-left text-[12.5px] first:border-t-0 hover:bg-white/[0.03]"
+                >
+                  <span className="w-[56px] shrink-0 tabular-nums text-[#777]">{ago(item.at)}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[#ededed]">
+                      {item.name} <span className="text-[#777]">· {item.slot}</span>
+                    </span>
+                    <span className="block truncate text-[12px] text-[#777]">{item.reason}</span>
+                  </span>
+                </button>
+              ))}
+            </Card>
+          )}
         </div>
       </div>
 

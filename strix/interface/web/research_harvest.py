@@ -147,6 +147,7 @@ class Harvester:
         pocs = Pocs(self.store)
         folders = []
         known = bool(CVE_ID.match(advisory))
+        published = [] if known else self._published(lab)
         for finding in findings:
             # A bug with a CVE already has a name everybody uses. One without
             # needs ours, allocated now and carried by everything that cites it.
@@ -171,10 +172,28 @@ class Harvester:
                 context,
                 run=name,
                 bypass_of=advisory if reopens else "",
+                possible_duplicate_of=known_advisory_hits(_text_of(finding), published),
             )
         logger.info("research: filed %d finding(s) from %s", len(folders), name)
         self._remember_folders(name, folders)
         self._file_our_poc(advisory, findings, run=name)
+
+    def _published(self, lab: dict[str, Any]) -> list[dict[str, str]]:
+        """What the project has already disclosed, to catch a 0-day that is not one.
+
+        A hunt is shown the published advisories before it starts, and an
+        agent that recognises one usually names it. Naming it in the report of
+        a "new" bug means the bug may not be new.
+        """
+        project_id = str(lab.get("project") or "")
+        if not project_id:
+            return []
+        try:
+            record = self.lab.projects.require(project_id)
+            return list(self.lab.known_advisories(record))
+        except Exception:  # noqa: BLE001 - a lookup failing must not lose a finding
+            logger.info("research: no advisories for %s", project_id, exc_info=True)
+            return []
 
     def _register(
         self,
@@ -186,6 +205,7 @@ class Harvester:
         *,
         run: str,
         bypass_of: str = "",
+        possible_duplicate_of: list[str] | None = None,
     ) -> None:
         """Put the exploit in the register, so it can be found by class later."""
         advisory = str(context.get("advisory") or "").strip().upper()
@@ -208,6 +228,7 @@ class Harvester:
                 run=run,
                 advisory=advisory,
                 bypass_of=bypass_of,
+                possible_duplicate_of=possible_duplicate_of,
             )
         except (LabError, OSError):
             logger.info("research: could not register %s", identifier, exc_info=True)
@@ -312,6 +333,13 @@ def _verdict(text: str) -> str:
         if any(needle in lowered for needle in needles):
             return verdict
     return "unclear"
+
+
+def _text_of(finding: dict[str, Any]) -> str:
+    return "\n".join(
+        str(finding.get(key) or "")
+        for key in ("title", "description", "impact", "technical_analysis", "references")
+    )
 
 
 def known_advisory_hits(text: str, advisories: list[dict[str, str]]) -> list[str]:

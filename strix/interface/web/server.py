@@ -33,7 +33,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -112,6 +112,18 @@ def _started_after(job: dict[str, Any] | None, end_time: Any) -> bool:
 
 
 _MAX_BODY_BYTES = 1024 * 1024
+#: A failed 1-day hunt is left alone this long before it is suggested again.
+FAILED_HUNT_RETRY_DAYS = 7
+
+
+def _after(stamp: Any, cutoff: datetime) -> bool:
+    try:
+        when = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when >= cutoff
 #: A vendor distribution: an application server, an installer, a VM-sized zip.
 _MAX_DIST_BYTES = 8 * 1024 * 1024 * 1024
 _UPLOAD_CHUNK = 1024 * 1024
@@ -237,8 +249,18 @@ class WebState:
     # -- run helpers -----------------------------------------------------------
 
     def _hunted(self) -> set[str]:
-        """CVEs and repositories the lab has already been pointed at."""
-        done = {str(hunt.get("cve") or "") for hunt in self.hunts.all()}
+        """CVEs and repositories the lab has already been pointed at.
+
+        A hunt that failed -- the clone timed out, the setup agent gave up --
+        is not "done": after a week it may be suggested again, by which time
+        the mirror, OSV or the setup agent may know better.
+        """
+        cutoff = datetime.now(UTC) - timedelta(days=FAILED_HUNT_RETRY_DAYS)
+        done = {
+            str(hunt.get("cve") or "")
+            for hunt in self.hunts.all()
+            if hunt.get("state") != "failed" or _after(hunt.get("updated_at"), cutoff)
+        }
         done |= {
             str(project.get("repo_url") or "").rstrip("/") for project in self.lab.projects.all()
         }
@@ -1051,7 +1073,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._overview_prefs(body)
             elif path in {"/api/research/targets/refresh", "/api/research/targets/dismiss",
                           "/api/research/targets/hunt",
-                          "/api/research/targets/schedule"}:  # fmt: skip
+                          "/api/research/targets/schedule",
+                          "/api/research/pocs/reported"}:  # fmt: skip
                 self._research_post(path, body)
             elif path == "/api/cve/hunt":
                 try:
@@ -1272,6 +1295,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/research/targets/dismiss":
                 self._send_json(HTTPStatus.OK, state.scout.dismiss(str(body.get("id") or "")))
                 return
+            if path == "/api/research/pocs/reported":
+                self._mark_reported(body)
+                return
             candidate = self._candidate(str(body.get("id") or ""))
             if candidate is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "No such candidate."})
@@ -1289,6 +1315,17 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             except (LabError, LaunchError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
+        def _mark_reported(self, body: dict[str, Any]) -> None:
+            changed = Pocs(state.research).mark_reported(
+                str(body.get("id") or ""),
+                ref=str(body.get("ref") or ""),
+                reported=body.get("reported", True) is not False,
+            )
+            if changed:
+                self._send_json(HTTPStatus.OK, {"ok": True})
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "No such exploit."})
+
         def _schedule(self, body: dict[str, Any]) -> None:
             """Put a suggested cadence into effect for a project in the lab."""
             candidate = self._candidate(str(body.get("id") or ""))
@@ -1297,13 +1334,23 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 return
             project_id = str(candidate.get("project") or "")
             policy = scout_policy(candidate)
-            if not project_id or not policy:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": "This suggestion is a single pass, not a schedule."},
-                )
-                return
             try:
+                if not project_id and candidate.get("repo"):
+                    # Not in the lab yet. Scheduling it used to need two trips --
+                    # add the project, come back, schedule -- for a decision
+                    # already made in one click. Clone it and keep it on a
+                    # weekly pass; the scout's next look can tighten that.
+                    created, _ = cve_lab.ensure_project(state.lab, str(candidate["repo"]))
+                    project_id = str(created["id"])
+                    policy = policy or {
+                        "testing": {"zero_day": {"mode": "timer", "every_days": 7}}
+                    }
+                if not project_id or not policy:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "This suggestion is a single pass, not a schedule."},
+                    )
+                    return
                 project = state.lab.projects.set_config(project_id, policy)
             except LabError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

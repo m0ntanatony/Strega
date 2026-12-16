@@ -1347,3 +1347,76 @@ def test_a_lookup_that_fails_is_not_cached_as_nothing_found(
         lambda _cve: [{"name": "a/one", "url": "https://github.com/a/one", "stars": 1}],
     )
     assert len(tracker.exploits("CVE-2021-44228")["pocs"]["repos"]) == 1
+
+
+def test_osv_not_knowing_a_cve_yet_is_asked_again_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OSV indexes the fix days after publication; the first week matters most."""
+    answers = [
+        {"id": "CVE-2026-1234", "fixes": [], "missing": True},
+        {"id": "CVE-2026-1234", "fixes": [{"repo": "https://github.com/a/b", "fix": "abcdef1"}]},
+    ]
+    calls: list[str] = []
+
+    def osv(cve: str) -> dict[str, Any]:
+        calls.append(cve)
+        return dict(answers[len(calls) - 1])
+
+    monkeypatch.setattr(cves, "fetch_osv", osv)
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-1234")])
+
+    assert tracker.one_day("CVE-2026-1234")["one_day"] is None
+    assert tracker.osv_fresh("CVE-2026-1234"), "asked a moment ago: not again yet"
+    tracker.one_day("CVE-2026-1234")
+    assert len(calls) == 1
+
+    # A day later, the empty answer is no longer believed.
+    held = tracker.db.get("CVE-2026-1234")["osv"]
+    held["fetched"] = "2020-01-01T00:00:00+00:00"
+    tracker.db.store_osv("CVE-2026-1234", held)
+    assert not tracker.osv_fresh("CVE-2026-1234")
+
+    plan = tracker.one_day("CVE-2026-1234")["one_day"]
+    assert len(calls) == 2
+    assert plan["fix"] == "abcdef1", "the CVE becomes huntable once OSV knows the fix"
+
+
+def test_a_record_with_a_fix_is_never_asked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def osv(cve: str) -> dict[str, Any]:
+        calls.append(cve)
+        return {"id": cve, "fixes": [{"repo": "https://github.com/a/b", "fix": "abcdef1"}]}
+
+    monkeypatch.setattr(cves, "fetch_osv", osv)
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-1234")])
+    tracker.one_day("CVE-2026-1234")
+    held = tracker.db.get("CVE-2026-1234")["osv"]
+    held["fetched"] = "2020-01-01T00:00:00+00:00"
+    tracker.db.store_osv("CVE-2026-1234", held)
+
+    tracker.one_day("CVE-2026-1234")
+
+    assert calls == ["CVE-2026-1234"], "a known fix does not change"
+
+
+def test_an_old_answer_is_used_when_osv_cannot_be_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(_cve: str) -> dict[str, Any]:
+        raise OSError("unreachable")
+
+    tracker = _tracker(tmp_path)
+    tracker.db.store([_record("CVE-2026-1234")])
+    tracker.db.store_osv(
+        "CVE-2026-1234",
+        {"id": "CVE-2026-1234", "fixes": [], "missing": True, "fetched": "2020-01-01T00:00:00"},
+    )
+    monkeypatch.setattr(cves, "fetch_osv", down)
+
+    assert tracker.osv("CVE-2026-1234") is not None, "stale beats nothing"

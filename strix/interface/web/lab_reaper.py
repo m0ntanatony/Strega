@@ -29,9 +29,11 @@ else's code for no reason, which is the opposite of the point.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from strix.interface.web.lab_projects import LabError, disk_free, min_free_bytes, now_iso
@@ -84,6 +86,46 @@ class Sweep:
             "kept": self.kept,
             "failed": self.failed,
         }
+
+
+#: How many take-downs the log keeps. Enough for a week of an active lab.
+HISTORY = 50
+
+
+def remember(path: Path, sweep: dict[str, Any]) -> None:
+    """Append what a sweep took down to a small log the Overview reads.
+
+    Only take-downs are kept: a sweep that found nothing to do is not news,
+    and writing one every ten minutes would bury the ones that are.
+    """
+    if not sweep.get("taken_down"):
+        return
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        held = []
+    if not isinstance(held, list):
+        held = []
+    for item in sweep["taken_down"]:
+        held.append({**item, "at": sweep.get("at")})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(held[-HISTORY:], indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def recent(path: Path, since: datetime) -> list[dict[str, Any]]:
+    """Take-downs since ``since``, newest first."""
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out = []
+    for item in held if isinstance(held, list) else []:
+        when = _parse(item.get("at")) if isinstance(item, dict) else None
+        if when is not None and when >= since:
+            out.append(item)
+    return list(reversed(out))
 
 
 def _parse(raw: Any) -> datetime | None:

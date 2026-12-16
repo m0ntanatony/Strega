@@ -35,6 +35,9 @@ export default function LabView({
   const [selected, setSelected] = useUrlParam<string>("project", "");
   const [tab, setTab] = useState<ResearchTab>("deploys");
   const [suggestions, setSuggestions] = useState(0);
+  // A folder opened from inside the lab (the exploit register), as opposed
+  // to one handed in from the Overview.
+  const [folder, setFolder] = useState<string | null>(null);
 
   // Arriving from a finding means the question is "what did it say", not
   // "what shall I deploy": the page opens on the answer.
@@ -80,8 +83,16 @@ export default function LabView({
           tab={tab}
           counts={setSuggestions}
           onOpenProject={setSelected}
-          focus={openFinding}
-          onFocusShown={onFindingShown}
+          focus={openFinding ?? folder}
+          onFocusShown={() => {
+            setFolder(null);
+            onFindingShown?.();
+          }}
+          onOpenFolder={(path) => {
+            setFolder(path);
+            setTab("files");
+          }}
+          onOpenRun={onOpenRun}
         />
       )}
     </div>

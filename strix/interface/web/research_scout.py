@@ -214,9 +214,16 @@ class Scout:
             cve = str(row.get("cve") or "")
             if not cve or cve in dismissed or cve in done:
                 continue
-            if looked_up >= MAX_OSV_LOOKUPS or len(found) >= MAX_ONE_DAY:
+            if len(found) >= MAX_ONE_DAY:
                 break
-            looked_up += 1
+            # Only a real question to OSV costs anything. Counting cached
+            # answers too froze the pool at the first 40 rows -- all KEV,
+            # since KEV is queried first -- and the critical, nuclei and high
+            # rows were fetched and thrown away on every refresh.
+            if not self.tracker.osv_fresh(cve):
+                if looked_up >= MAX_OSV_LOOKUPS:
+                    continue
+                looked_up += 1
             try:
                 plan = self.tracker.one_day(cve).get("one_day") or {}
             except Exception:  # noqa: BLE001 - one CVE's lookup failing is not fatal
@@ -460,6 +467,17 @@ def _zero_day_testing(candidate: dict[str, Any], facts: dict[str, Any]) -> dict[
             "every_hours": 12,
             "why": "In the lab and still moving: its commits are the cheapest thing to watch.",
         }
+    if candidate.get("in_lab") and stale is None:
+        # Facts are fetched for the top of the list only. Calling everything
+        # below it "barely moving" stated a guess as a finding.
+        return {
+            "mode": "timer",
+            "every_hours": 24 * 7,
+            "why": (
+                "In the lab; how active it is was not looked up this time. A weekly pass "
+                "until it is."
+            ),
+        }
     if candidate.get("in_lab"):
         return {
             "mode": "timer",
@@ -609,6 +627,9 @@ def _normalise(repo: str) -> str:
 
 
 def _security_policy(repo: str) -> str:
+    # Off means off: STRIX_WEB_FEEDS=0 is a promise that nothing leaves.
+    if not sources.enabled():
+        return ""
     match = _GITHUB.search(repo)
     if not match:
         return ""

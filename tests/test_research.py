@@ -412,6 +412,12 @@ class _StubTracker:
         self.looked_up.append(cve)
         return {"one_day": self.plans.get(cve)}
 
+    #: CVEs whose OSV answer is already held, so asking costs nothing.
+    fresh: frozenset[str] = frozenset()
+
+    def osv_fresh(self, cve: str) -> bool:
+        return cve in self.fresh
+
 
 def _scout(tmp_path: Path, **kwargs: Any) -> Scout:
     return Scout(tmp_path, _StubTracker(), Store(tmp_path), **kwargs)
@@ -921,3 +927,64 @@ def test_two_findings_from_one_run_do_not_erase_each_other(tmp_path: Path) -> No
 )
 def test_reopening_is_read_from_the_finding(finding: dict[str, Any], expected: bool) -> None:
     assert reopens_the_fix(finding) is expected
+
+
+def test_answers_already_held_do_not_use_up_the_lookups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Charging cached answers froze the pool at the first rows, for ever."""
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    monkeypatch.setattr("strix.interface.web.research_scout.MAX_OSV_LOOKUPS", 1)
+    tracker = _StubTracker()
+    # The first two rows were asked about on an earlier refresh.
+    tracker.fresh = frozenset({"CVE-2026-1111", "CVE-2026-2222"})
+    scout = Scout(tmp_path, tracker, Store(tmp_path))
+
+    state = scout.refresh()
+
+    assert "CVE-2026-3333" in tracker.looked_up, (
+        "with one lookup to spend and two answers already held, the third row is still reached"
+    )
+    assert [c["cve"] for c in state["one_day"]][:2] == ["CVE-2026-1111", "CVE-2026-2222"]
+
+
+def test_a_new_lookup_is_still_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
+    monkeypatch.setattr("strix.interface.web.research_scout.MAX_OSV_LOOKUPS", 1)
+    tracker = _StubTracker()
+    scout = Scout(tmp_path, tracker, Store(tmp_path))
+
+    scout.refresh()
+
+    assert len(tracker.looked_up) == 1, "nothing held, one to spend: one question asked"
+
+
+class _AdvisoryLab:
+    """A lab whose project has already published one advisory."""
+
+    class _Projects:
+        def require(self, project_id: str) -> dict[str, Any]:
+            return {"id": project_id}
+
+    def __init__(self) -> None:
+        self.projects = self._Projects()
+
+    def known_advisories(self, _record: dict[str, Any]) -> list[dict[str, str]]:
+        return [{"id": "GHSA-abcd-efgh-ijkl", "summary": "Zip-slip in the project importer"}]
+
+
+def test_a_new_bug_that_names_a_published_advisory_is_flagged(tmp_path: Path) -> None:
+    """The hunt saw the advisories; naming one in the report means it is not new."""
+    store = Store(tmp_path)
+    jobs = _Jobs(tmp_path / "strix_runs")
+    harvester = Harvester(store, jobs, lab=_AdvisoryLab())  # type: ignore[arg-type]
+    finding = {**FINDING, "description": FINDING["description"] + " Same as GHSA-abcd-efgh-ijkl."}
+    _run(jobs.runs_dir, "0day-widget-2", [finding])
+    jobs.jobs["0day-widget-2"] = {
+        "request": {"lab": {"project": "p1", "project_name": "widget", "kind": "zero_day"}}
+    }
+
+    harvester.on_scan_exit("0day-widget-2")
+
+    entry = next(iter(Pocs(store).all()))
+    assert entry["possible_duplicate_of"] == ["GHSA-abcd-efgh-ijkl"]

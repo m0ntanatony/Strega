@@ -607,20 +607,35 @@ class CveTracker:
         self.db.store_pocs(cve, repos, when=when)
         return {"repos": repos, "fetched": when, "asked": True}
 
+    def osv_fresh(self, raw: Any) -> bool:
+        """Would :meth:`osv` answer from what is stored, without asking OSV?"""
+        stored = self.db.get(clean_cve(raw))
+        held = stored.get("osv") if stored else None
+        return isinstance(held, dict) and not _osv_stale(held)
+
     def osv(self, raw: Any) -> dict[str, Any] | None:
-        """OSV's record for one CVE, asked once and then remembered."""
+        """OSV's record for one CVE, remembered -- but "nothing yet" is not forever.
+
+        OSV indexes a CVE's fix commit some days after the CVE is published.
+        Caching its first "nothing known" for good made every CVE looked up in
+        its first week permanently un-huntable, and the first week is when a
+        1-day is worth the most. So an empty answer is asked again after a day,
+        and a record with no fix commit after a few; one with a fix is kept.
+        """
         cve = clean_cve(raw)
         stored = self.db.get(cve)
-        if stored and stored.get("osv") is not None:
-            return dict(stored["osv"])
+        held = stored.get("osv") if stored else None
+        if isinstance(held, dict) and not _osv_stale(held):
+            return dict(held)
         if not enabled():
             # The one lookup that is asked per CVE; off means off.
-            return None
+            return dict(held) if isinstance(held, dict) else None
         try:
             found = fetch_osv(cve)
         except (OSError, ValueError) as exc:
             logger.debug("OSV unavailable for %s: %s", cve, exc)
-            return None
+            return dict(held) if isinstance(held, dict) else None
+        found["fetched"] = datetime.now(UTC).isoformat(timespec="seconds")
         if stored:
             self.db.store_osv(cve, found)
         return found
@@ -725,6 +740,20 @@ def _template(path: str | None) -> dict[str, str] | None:
         # feed cycle fills the path in.
         return {"path": "", "url": NUCLEI_TREE}
     return {"path": path, "url": f"{NUCLEI_TREE}/{path}"}
+
+
+#: How long OSV's "nothing known" is believed before asking again, and how
+#: long a record that names no fix commit is.
+OSV_MISSING_DAYS = 1.0
+OSV_NO_FIX_DAYS = 3.0
+
+
+def _osv_stale(held: dict[str, Any]) -> bool:
+    if held.get("fixes"):
+        return False
+    days = OSV_MISSING_DAYS if held.get("missing") else OSV_NO_FIX_DAYS
+    # A record from before this was stamped has no date: treat it as old.
+    return _stale(str(held.get("fetched") or ""), days)
 
 
 def _stale(when: Any, days: float) -> bool:

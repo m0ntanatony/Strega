@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any
 
@@ -1938,3 +1939,58 @@ def test_the_overview_is_served_and_the_cost_card_remembers_its_choices(
 
     status, error, _ = client.request("/api/overview/prefs", {"unit": "euros"})
     assert status == 400, error
+
+
+# -- exploit register: reported --------------------------------------------------
+
+
+def test_an_exploit_can_be_marked_reported_and_unmarked(
+    web: tuple[Client, WebState],
+) -> None:
+    client, state = web
+    client.login()
+    state.register().record(
+        identifier="HHV-2026-0042", kind="zero_day", path="p/a", title="RCE"
+    )
+
+    status, _ = client.post(
+        "/api/research/pocs/reported", {"id": "HHV-2026-0042", "ref": "H1-9"}
+    )
+    assert status == 200
+    entry = next(e for e in client.get("/api/research/pocs")[1]["entries"])
+    assert entry["reported_at"] and entry["report_ref"] == "H1-9"
+
+    client.post("/api/research/pocs/reported", {"id": "HHV-2026-0042", "reported": False})
+    entry = next(e for e in client.get("/api/research/pocs")[1]["entries"])
+    assert not entry.get("reported_at")
+
+    status, _ = client.post("/api/research/pocs/reported", {"id": "HHV-2026-9999"})
+    assert status == 404
+
+
+# -- failed hunts are suggested again, later ----------------------------------------
+
+
+def _write_hunt(state: WebState, cve: str, *, failed_days_ago: float) -> None:
+    stamp = (datetime.now(UTC) - timedelta(days=failed_days_ago)).isoformat(timespec="seconds")
+    path = state.hunts.dir / f"{cve}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"cve": cve, "state": "failed", "started_at": stamp, "updated_at": stamp}),
+        encoding="utf-8",
+    )
+
+
+def test_a_failed_hunt_is_not_suggested_again_at_once(web: tuple[Client, WebState]) -> None:
+    _, state = web
+    _write_hunt(state, "CVE-2026-1001", failed_days_ago=1)
+    assert "CVE-2026-1001" in state._hunted()
+
+
+def test_a_hunt_that_failed_a_week_ago_may_be_suggested_again(
+    web: tuple[Client, WebState],
+) -> None:
+    """The clone timed out, the setup agent gave up: neither is a verdict."""
+    _, state = web
+    _write_hunt(state, "CVE-2026-1002", failed_days_ago=8)
+    assert "CVE-2026-1002" not in state._hunted()

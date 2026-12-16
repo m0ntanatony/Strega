@@ -538,8 +538,10 @@ export default function App() {
     setSelectedId(null);
     void refreshRuns();
     setReloadKey((k) => k + 1);
-    userSetView("history");
-  }, [refreshRuns, userSetView]);
+    // The page that lists runs, in web mode, is the sidebar itself; the old
+    // "history" page has no entry there and stranded whoever landed on it.
+    userSetView(web ? "dashboard" : "history");
+  }, [refreshRuns, userSetView, web]);
 
   return (
     <ActionApprovalsProvider key={activeRun ?? "current"} runName={activeRun} enabled={!!run && !run.finished} transcript={run?.transcript}>
@@ -712,9 +714,18 @@ export default function App() {
                   setSelectedId(null);
                   userSetView("settings");
                 }}
-                onOpenProject={() => {
+                onOpenProject={(id) => {
                   setSelectedId(null);
+                  // The lab reads its open project from the address; put it
+                  // there before the lab mounts, so it opens on that project
+                  // rather than on the list the Overview just named it from.
+                  writeParams({ project: id });
                   userSetView("lab");
+                }}
+                onOpenRun={(name, finding) => {
+                  selectRun(name);
+                  setSelectedId(finding ?? null);
+                  userSetView(finding ? "issues" : "activity");
                 }}
               />
             </Suspense>
