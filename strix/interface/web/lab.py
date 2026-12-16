@@ -152,6 +152,36 @@ _RULES = (
     "answering, give it about five minutes (the app may be restarting); if it is still down, "
     "write that down and finish the scan with what you have. Never keep polling a dead target."
 )
+#: A single 0-day run does the phases of a campaign itself, with sub-agents:
+#: one run, one scan-list entry, the work still split the way a team would.
+_TEAM = (
+    "HOW TO WORK: this is one run, and you lead a team in it. Do the work with sub-agents "
+    "(create_agent), not alone:\n"
+    "1. Map first, yourself or with one mapping sub-agent: every entry point (route, handler, "
+    "job, CLI, plugin hook) with its auth requirement, the trust boundaries, and every dangerous "
+    "sink with the file it lives in. Record one coverage entry per surface, outcome "
+    "needs_follow_up. Exploit nothing yet.\n"
+    "2. Split the map into areas -- at most 8, by feature or trust boundary, riskiest first -- "
+    "and give each to its own sub-agent created with inherit_context=false. Its task names the "
+    "area, the files and sinks in it, the lab URLs, and what is already covered; it reviews "
+    "backwards from the sinks to an entry point, checks every path, proves each candidate end "
+    "to end on the running instance, and records a coverage entry per surface. Run a few at "
+    "once. A sub-agent whose area is large may split it the same way.\n"
+    "3. Wait for them, read what they filed (list_reports), and send a fresh sub-agent to any "
+    "area that came back thin.\n"
+    "Do not finish while an area from the map has no coverage."
+)
+#: Every finding is re-run by an agent that did not write it, inside the run.
+_CHECK = (
+    "BEFORE YOU FINISH: have every finding checked by a sub-agent that did not write it. "
+    "Create it with inherit_context=false; its task lists each finding with the path to its "
+    "exploit script and the lab URLs, and nothing about how they were found. It runs each "
+    "exploit exactly as documented, from a clean state, and answers per finding: reproduced or "
+    "not, with the command it ran and the output. It may fix a merely fragile script and say "
+    "so; it does not change what a finding claims. A finding whose exploit does not reproduce "
+    "is not a finding: say so plainly in your final report. The agent that wrote an exploit is "
+    "the worst judge of whether it runs."
+)
 _DELIVERABLE = (
     "What a finding looks like when you report it: every vulnerability you report ships with a "
     "working exploit, not a description of one. One script per finding, production grade -- "
@@ -403,6 +433,7 @@ class Lab:
             "Review these changes for vulnerabilities they introduce, re-introduce or newly make "
             "reachable, and for security controls they weaken or remove. Follow a change into "
             "the code it touches where that decides exploitability.",
+            *self._check_lines(project, lab),
             "",
             _RULES,
             "",
@@ -677,16 +708,18 @@ class Lab:
                 logger.warning("lab cleanup after %s failed: %s", name, exc)
 
     def _verify_after(self, name: str, lab: dict[str, Any], project: dict[str, Any]) -> bool:
-        """Start an independent check of what a hunt reported, if there is anything to check.
+        """Check a campaign review run's findings in a run of their own.
 
-        The agent that writes an exploit is the worst judge of whether it
-        runs: it has the app in a state it made itself, and it wants to be
-        finished. So a second run, with no history, re-runs each exploit
-        against the instance while that instance is still up -- which is why
-        this happens here, before teardown, and not as advice in a skill.
+        Only a phased campaign, which asked for separate runs, gets this: a
+        single hunt checks its own findings with a sub-agent that did not
+        write them (``_CHECK`` in its brief). The verifier re-runs each
+        exploit against the instance while it is still up, which is why this
+        happens here, before teardown.
         """
         if (
-            lab.get("phase") == "verify"
+            # One run checks its own findings with a sub-agent (_CHECK). Only a
+            # campaign, which asked for separate runs, gets a verifier run.
+            lab.get("phase") != "review"
             or lab.get("kind") not in {"zero_day", "one_day", "watch_diff"}
             or not lab.get("deployed")
             or not (project.get("deploy") or {}).get("verify_findings", True)
@@ -938,6 +971,7 @@ class Lab:
             "own), false when it works only on VULNERABLE (the known bug, reproduced). Run it "
             "against PATCHED before you answer.",
         ]
+        lines += self._check_lines(project, lab)
         if extra.strip():
             lines += ["", "Operator notes:", _clip(extra, 3000)]
         lines += ["", _RULES, "", _DELIVERABLE, "", "The fix:", "```diff", patch, "```"]
@@ -997,10 +1031,24 @@ class Lab:
             "PATCHED (a new vulnerability, filed under a name of its own), false when it works "
             "only on VULNERABLE (the known bug, reproduced).",
         ]
+        lines += self._check_lines(project, lab)
         if extra.strip():
             lines += ["", "Operator notes:", _clip(extra, 3000)]
         lines += ["", _RULES, "", _DELIVERABLE]
         return "\n".join(lines)
+
+    @staticmethod
+    def _check_lines(project: dict[str, Any], lab: dict[str, Any]) -> list[str]:
+        """The in-run check of the findings, unless the project turned it off.
+
+        A campaign's review runs get none: the lab checks them in a run of
+        their own (see :meth:`_verify_after`), which the campaign waits for.
+        """
+        if str(lab.get("phase") or "") in {"map", "review", "verify"}:
+            return []
+        if not (project.get("deploy") or {}).get("verify_findings", True):
+            return []
+        return ["", _CHECK]
 
     def zero_day_instruction(
         self,
@@ -1023,6 +1071,8 @@ class Lab:
             "running instance. Check the project's published advisories, SECURITY.md and "
             "changelog, and do not re-report a known issue as new.",
         ]
+        if not phase:
+            lines += ["", _TEAM, *self._check_lines(project, lab)]
         baseline = lab_sast.digest(self.sast.get(project["id"], sha)) if sha else ""
         lines += ["", baseline or (
             "The lab is running the static pass (opengrep, gitleaks) over this checkout while "

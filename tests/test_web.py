@@ -1126,6 +1126,35 @@ def test_a_zero_day_suggestion_starts_one_run_not_a_phased_campaign(
     assert launched == [("p1", {"ref": "", "focus": "webhooks", "max_budget_usd": None})]
 
 
+def test_a_scan_stopped_the_moment_it_launches_still_stops(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the process starting and its pid being written down, Stop used to say no."""
+    client, state = web
+    client.login()
+    jobs = state.jobs
+    record = JobManager._update_job
+    gate = threading.Event()
+
+    def slow_pid(self: JobManager, name: str, **changes: Any) -> None:
+        if "pid" in changes:
+            gate.wait(10)
+        record(self, name, **changes)
+
+    monkeypatch.setattr(JobManager, "_update_job", slow_pid)
+    launching = threading.Thread(
+        target=client.post, args=("/api/scans", {"targets": ["https://example.com"]})
+    )
+    launching.start()
+    _wait(lambda: bool(jobs._procs))
+    run = next(iter(jobs._procs))
+    proc = jobs._procs[run]
+    assert jobs.stop(run)
+    gate.set()
+    launching.join(10)
+    _wait(lambda: proc.poll() is not None)
+
+
 def test_rename_shows_in_the_run_list(web: tuple[Client, WebState]) -> None:
     client, state = web
     client.login()

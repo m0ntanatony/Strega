@@ -962,10 +962,11 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
             <label className="flex items-start gap-2 text-sm text-[#ccc]">
               <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} className="mt-1" />
               <span>
-                Check findings in a separate run before teardown
+                Check findings with a fresh agent before the run ends
                 <span className="block text-[12px] text-[#666]">
-                  Re-runs each exploit against the same instance with a fresh agent, and says which ones reproduce. The
-                  agent that wrote an exploit is the worst judge of whether it runs.
+                  Inside the same run, a sub-agent that did not write the exploits re-runs each one against the
+                  instance and says which reproduce. The agent that wrote an exploit is the worst judge of whether it
+                  runs.
                 </span>
               </span>
             </label>
@@ -1712,10 +1713,10 @@ function ZeroDayTab({
   return (
     <Card title="Hunt unknown vulnerabilities" icon={Search}>
       <p className="text-[13px] text-[#888]">
-        The agents map the attack surface from the source, review backwards from dangerous sinks and prove each finding
-        on the running instance. The lab runs the static pass itself, tells them what this project has already
-        published and what earlier hunts here covered, and re-runs every exploit in a separate run before the app goes
-        away.
+        One run, one team: the lead agent maps the attack surface from the source, hands each area to a sub-agent that
+        reviews backwards from the dangerous sinks and proves what it finds on the running instance, and has a fresh
+        sub-agent re-run every exploit before it finishes. The lab runs the static pass itself and tells them what this
+        project has already published and what earlier hunts here covered.
       </p>
       {campaigns.length > 0 && <CampaignList project={project} campaigns={campaigns} onChanged={loadCampaigns} />}
       <div className="space-y-2 rounded-lg border border-white/[0.08] bg-white/[0.02] p-3">

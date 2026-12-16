@@ -1395,7 +1395,41 @@ def test_the_out_of_band_listener_runs_on_the_lab_network_and_keeps_its_hits(
     assert oob.hits("p1") == []
 
 
-def test_a_hunt_that_reports_something_is_checked_by_a_second_run(
+def test_a_single_hunt_checks_its_findings_itself_and_starts_no_second_run(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One run with sub-agents: the map, the areas and the check all happen inside it."""
+    client, state, docker = lab_web
+    monkeypatch.setenv("FAKE_SCAN_SECONDS", "0.5")
+    monkeypatch.setenv("FAKE_SCAN_FINDINGS", "1")
+    project_id = _add_project(
+        client, upstream, mode="compose", compose_file="docker-compose.yml",
+        entry_service="web", port=80,
+    )  # fmt: skip
+    status, payload = client.post(
+        "/api/lab/launch", {"id": project_id, "kind": "zero_day", "max_budget_usd": 3}
+    )
+    assert status == 200, payload
+    hunt = payload["run"]
+    instruction = (state.jobs.read_job(hunt) or {})["request"]["instruction"]
+    assert "HOW TO WORK" in instruction and "inherit_context=false" in instruction
+    assert "BEFORE YOU FINISH" in instruction
+    # It files a finding, exits, and the app comes down: nobody else needs it.
+    _wait(lambda: any("down" in call for call in docker.calls), timeout=40.0)
+    assert [p.stem for p in state.jobs.jobs_dir.glob("*.json")] == [hunt]
+
+
+def test_the_in_run_check_can_be_turned_off() -> None:
+    project = {"deploy": {"verify_findings": False}}
+    assert Lab._check_lines(project, {"kind": "zero_day", "phase": ""}) == []
+    lines = Lab._check_lines({"deploy": {}}, {"kind": "one_day", "phase": ""})
+    assert lines[1] == lab_module._CHECK
+    # A campaign's runs are checked by a run of their own, or are not hunts at all.
+    for phase in ("map", "review", "verify"):
+        assert Lab._check_lines({"deploy": {}}, {"kind": "zero_day", "phase": phase}) == []
+
+
+def test_a_campaign_review_that_reports_something_is_checked_by_a_second_run(
     lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, state, docker = lab_web
@@ -1406,7 +1440,8 @@ def test_a_hunt_that_reports_something_is_checked_by_a_second_run(
         entry_service="web", port=80,
     )  # fmt: skip
     status, payload = client.post(
-        "/api/lab/launch", {"id": project_id, "kind": "zero_day", "max_budget_usd": 3}
+        "/api/lab/launch",
+        {"id": project_id, "kind": "zero_day", "phase": "review", "max_budget_usd": 3},
     )
     assert status == 200, payload
     hunt = payload["run"]
@@ -1680,7 +1715,7 @@ def test_an_app_can_be_made_to_resolve_through_the_listener(tmp_path: Path) -> N
     assert "dns" not in plain["services"]["web"], "off unless the operator asks"
 
 
-def test_the_check_runs_against_the_versions_the_hunt_used(
+def test_a_one_day_checks_its_findings_itself(
     lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, state, docker = lab_web
@@ -1696,27 +1731,11 @@ def test_the_check_runs_against_the_versions_the_hunt_used(
     )
     assert status == 200, payload
     hunt = payload["run"]
-    ups_before = _wait(lambda: sum(1 for c in docker.calls if "up" in c) or None, timeout=40.0)
-
-    def verifier() -> str | None:
-        for path in state.jobs.jobs_dir.glob("*.json"):
-            lab = ((state.jobs.read_job(path.stem) or {}).get("request") or {}).get("lab") or {}
-            if lab.get("verify_of") == hunt:
-                return path.stem
-        return None
-
-    name = _wait(verifier, timeout=40.0)
-    job = state.jobs.read_job(name) or {}
-    lab = job["request"]["lab"]
-    assert set(lab["slots"]) == {"vulnerable", "patched"}, "a 1-day is checked on both versions"
-    assert lab["kind"] == "one_day" and lab["phase"] == "verify"
-    assert "VULNERABLE (before the fix)" in job["request"]["instruction"]
-    assert sum(1 for c in docker.calls if "up" in c) == ups_before, "no second deployment"
-    state.jobs.stop(name)
-    _wait(lambda: any("down" in c for c in docker.calls), timeout=40.0)
-
-
-# -- continuous testing: what runs on commits, what runs on a clock ----------------
+    instruction = (state.jobs.read_job(hunt) or {})["request"]["instruction"]
+    assert "BEFORE YOU FINISH" in instruction
+    assert "HOW TO WORK" not in instruction, "a 1-day follows its own order of work"
+    _wait(lambda: any("down" in call for call in docker.calls), timeout=40.0)
+    assert [p.stem for p in state.jobs.jobs_dir.glob("*.json")] == [hunt]
 
 
 def test_the_two_kinds_are_scheduled_separately(

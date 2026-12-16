@@ -731,6 +731,11 @@ class JobManager:
             self._update_job(name, state="stopped", ended_at=_now_iso())
             return True
         pid = job.get("pid") if job else None
+        if not isinstance(pid, int):
+            # Just launched: the process is ours before its pid is written down.
+            with self._lock:
+                proc = self._procs.get(name)
+            pid = proc.pid if proc is not None else None
         if not isinstance(pid, int) or not self.is_active(name):
             return False
         self._update_job(name, state="stopping")
