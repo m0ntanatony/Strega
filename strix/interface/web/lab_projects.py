@@ -577,10 +577,19 @@ class Projects:
         project = self.require(project_id)
         if project.get("kind") == PRODUCT:
             named = str(ref or "").strip()
-            for dist_id, record in (project.get("dists") or {}).items():
+            dists = project.get("dists") or {}
+            for dist_id, record in dists.items():
                 if named in {dist_id, str(record.get("name") or "")}:
                     return str(dist_id)
-            tag = check_image_tag(ref)
+            if named == "HEAD":
+                # No version picked: a vendor build has no HEAD. The newest
+                # file uploaded is what the operator means; with none, the
+                # image's own default.
+                if dists:
+                    newest = max(dists.items(), key=lambda item: str(item[1].get("added") or ""))
+                    return str(newest[0])
+                named = "latest"
+            tag = check_image_tag(named)
             sha = product_sha(tag)
             self.update(project_id, lambda p: p.setdefault("tags", {}).update({sha: tag}))
             return sha
@@ -839,12 +848,12 @@ class Projects:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def adopt_dist(self, project_id: str, name: str, incoming: Path) -> dict[str, Any]:
-        """Take a downloaded or uploaded archive in as a version of this product.
+    def check_dist(self, project_id: str, name: str, size: int | None = None) -> str:
+        """The archive's clean name, if this project can take it; else why not.
 
-        The file is checked before it is kept: an archive the lab cannot
-        unpack is not a version, and finding that out at deploy time would
-        mean finding it out an hour later.
+        Run before an upload starts, so a file that would be refused is
+        refused before a gigabyte of it has been sent. With ``size``, the disk
+        is checked too: the file itself, plus the room the lab always keeps.
         """
         project = self.require(project_id)
         if project.get("kind") != PRODUCT:
@@ -853,8 +862,31 @@ class Projects:
             clean = safe_name(name)
             archive_kind(clean)
         except DistError as exc:
-            incoming.unlink(missing_ok=True)
             raise LabError(str(exc)) from exc
+        if size is not None:
+            folder = self.dists_dir(project_id)
+            free, keep = disk_free(folder), min_free_bytes()
+            if free < size + keep:
+                raise LabError(
+                    f"Not enough disk on the server for this file: {free / 1024**3:.1f} GB free, "
+                    f"it needs {size / 1024**3:.1f} GB plus the {keep / 1024**3:.0f} GB the lab "
+                    "keeps free (STRIX_LAB_MIN_FREE_GB). Delete old versions, runs or images "
+                    "first."
+                )
+        return clean
+
+    def adopt_dist(self, project_id: str, name: str, incoming: Path) -> dict[str, Any]:
+        """Take a downloaded or uploaded archive in as a version of this product.
+
+        The file is checked before it is kept: an archive the lab cannot
+        unpack is not a version, and finding that out at deploy time would
+        mean finding it out an hour later.
+        """
+        try:
+            clean = self.check_dist(project_id, name)
+        except LabError:
+            incoming.unlink(missing_ok=True)
+            raise
         sha = digest(incoming)
         kept = self.dists_dir(project_id) / f"{sha}-{clean}"
         if kept.exists():

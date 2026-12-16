@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
 import tarfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +23,14 @@ import pytest
 import yaml
 
 from strix.interface.web import lab as lab_module
-from strix.interface.web import lab_advisory, lab_campaign, lab_memory, lab_oob, lab_sast
+from strix.interface.web import (
+    lab_advisory,
+    lab_campaign,
+    lab_memory,
+    lab_oob,
+    lab_projects,
+    lab_sast,
+)
 from strix.interface.web.auth import WebAuth
 from strix.interface.web.goals import MAX_GOAL_CHARS, launch_block
 from strix.interface.web.jobs import MAX_INSTRUCTION_CHARS, JobManager, LaunchRequest
@@ -2100,3 +2110,94 @@ def test_the_watcher_waits_when_the_cap_on_lab_runs_is_reached(
     assert "cap is 1" in state.watcher._limit_blocked()
     assert client.get("/api/automation")[1]["max_auto_runs"] == 1
     assert client.post("/api/automation/save", {"max_auto_runs": 99})[0] == 400
+
+
+# -- uploading a distribution in pieces ------------------------------------------------
+
+
+def _piece(client: Client, query: str, data: bytes) -> tuple[int, Any]:
+    req = urllib.request.Request(  # noqa: S310 - local test server
+        client.base + "/api/lab/dist/upload?" + query,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    try:
+        with client.opener.open(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def _tarball() -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        payload = os.urandom(300_000)  # does not compress: several pieces' worth
+        info = tarfile.TarInfo("confluence/bin/start.sh")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+def test_a_distribution_uploads_in_pieces_and_survives_a_lost_answer(lab_web: _LabWeb) -> None:
+    client, state, _ = lab_web
+    project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    blob = _tarball()
+    status, begun = client.post(
+        "/api/lab/dist/begin", {"id": project["id"], "name": "confluence.tar.gz", "size": len(blob)}
+    )
+    assert status == 200, begun
+    base = f"id={project['id']}&name=confluence.tar.gz&upload={begun['upload']}&total={len(blob)}"
+    step = 100_000
+    # The first piece, then the same piece again (its answer was lost).
+    assert _piece(client, f"{base}&offset=0", blob[:step]) == (200, {"ok": True, "have": step})
+    assert _piece(client, f"{base}&offset=0", blob[:step])[1]["have"] == step
+    # A piece from too far ahead is refused with where the server stands.
+    status, ahead = _piece(client, f"{base}&offset={3 * step}", blob[3 * step : 4 * step])
+    assert status == 409
+    assert ahead["have"] == step
+    offset = step
+    reply: dict[str, Any] = {}
+    while offset < len(blob):
+        status, reply = _piece(client, f"{base}&offset={offset}", blob[offset : offset + step])
+        assert status == 200, reply
+        offset = reply["have"]
+    assert reply["dist"]["size"] == len(blob)
+    stored = state.lab.projects.require(project["id"])["dists"]
+    assert [d["name"] for d in stored.values()] == ["confluence.tar.gz"]
+    folder = state.lab.projects.dists_dir(project["id"])
+    assert not list(folder.glob(".incoming-*"))
+
+
+def test_an_upload_is_refused_before_it_starts_when_it_cannot_fit(
+    lab_web: _LabWeb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state, _ = lab_web
+    project = state.lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    monkeypatch.setenv("STRIX_LAB_MIN_FREE_GB", "5")
+    monkeypatch.setattr(lab_projects, "disk_free", lambda _path: 3 * 1024**3)
+    status, payload = client.post(
+        "/api/lab/dist/begin",
+        {"id": project["id"], "name": "confluence.tar.gz", "size": 1024**3},
+    )
+    assert status == 409
+    assert "Not enough disk" in payload["error"]
+    assert "3.0 GB free" in payload["error"]
+    # And a file the lab cannot unpack is refused by name, before a byte is sent.
+    status, payload = client.post(
+        "/api/lab/dist/begin", {"id": project["id"], "name": "notes.docx", "size": 10}
+    )
+    assert status == 409
+
+
+def test_a_vendor_build_with_no_version_picked_is_not_deployed_as_head(lab_web: _LabWeb) -> None:
+    lab = lab_web[1].lab
+    project = lab.projects.create({"kind": "product", "image": "atlassian/confluence"})
+    sha = lab.projects.resolve(project["id"], "HEAD")
+    assert lab.projects.require(project["id"])["tags"][sha] == "latest"
+    # With a file uploaded, that file is the version meant.
+    incoming = lab.projects.dists_dir(project["id"]) / ".incoming-0123456789abcdef"
+    incoming.parent.mkdir(parents=True, exist_ok=True)
+    incoming.write_bytes(_tarball())
+    record = lab.projects.adopt_dist(project["id"], "confluence-9.2.1.tar.gz", incoming)
+    assert lab.projects.resolve(project["id"], "HEAD") == record["id"]

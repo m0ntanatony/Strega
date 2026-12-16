@@ -64,6 +64,10 @@ By default the panel listens on `127.0.0.1` only. Use one of these:
   }
   ```
 
+  Uploaded vendor distributions travel in 32 MB pieces, so a proxy must
+  accept request bodies of at least that size. Caddy and Cloudflare do by
+  default; nginx needs `client_max_body_size 128m;` (its default is 1 MB).
+
 - **`STRIX_WEB_HOST=0.0.0.0`:** listens on every interface. Only behind a
   firewall you control: the panel can start scans against any target.
 

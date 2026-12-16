@@ -1947,13 +1947,104 @@ export interface LabDist {
   added: string;
 }
 
-/** Send an archive as a version of a vendor build. Streams: it may be large. */
+/**
+ * Send an archive as a version of a vendor build.
+ *
+ * Agreed first (name, project, free disk: refused before a byte is sent),
+ * then sent in pieces. A piece that fails is sent again, and the server's
+ * answer says how much it holds, so a dropped connection or a restart costs
+ * one piece and the upload carries on from there.
+ */
 export async function uploadLabDist(
   id: string,
   file: File,
-  onProgress?: (fraction: number) => void
+  onProgress?: (fraction: number) => void,
+  onStatus?: (note: string) => void
 ): Promise<ActionResult> {
-  return uploadBinary("/api/lab/dist/upload", id, file, onProgress);
+  const begin = await postJson("/api/lab/dist/begin", { id, name: file.name, size: file.size });
+  if (!begin.ok) return { ok: false, error: String(begin.data.error ?? "The server refused the upload.") };
+  const token = String(begin.data.upload ?? "");
+  const pieceSize = Number(begin.data.piece) || 32 * 1024 * 1024;
+  const base =
+    `/api/lab/dist/upload?id=${encodeURIComponent(id)}&name=${encodeURIComponent(file.name)}` +
+    `&upload=${token}&total=${file.size}`;
+  let offset = 0;
+  let failures = 0;
+  while (offset < file.size) {
+    const end = Math.min(offset + pieceSize, file.size);
+    const start = offset;
+    const reply = await sendPiece(`${base}&offset=${start}`, file.slice(start, end), (loaded) =>
+      onProgress?.((start + loaded) / file.size)
+    );
+    if (reply.status === 200) {
+      failures = 0;
+      onStatus?.("");
+      if (reply.data.dist) return { ok: true, data: reply.data };
+      offset = typeof reply.data.have === "number" ? reply.data.have : end;
+      continue;
+    }
+    // The server says where it stands: carry on from there.
+    if (typeof reply.data.have === "number") offset = reply.data.have;
+    const retryable = reply.status === 0 || reply.status >= 500 || reply.status === 409;
+    if (!retryable || reply.status === 507 || ++failures > 8) {
+      return { ok: false, error: uploadFailure(reply.status, reply.data, reply.text, failures) };
+    }
+    const wait = Math.min(2 ** failures, 30);
+    onStatus?.(`${uploadFailure(reply.status, reply.data, reply.text, 0)} Retrying in ${wait}s…`);
+    await new Promise((r) => setTimeout(r, wait * 1000));
+  }
+  return { ok: false, error: "The upload ended without the server taking the file." };
+}
+
+function sendPiece(
+  url: string,
+  blob: Blob,
+  onLoaded: (bytes: number) => void
+): Promise<{ status: number; data: Record<string, unknown>; text: string }> {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => onLoaded(e.loaded);
+    xhr.onload = () => {
+      let data: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(xhr.responseText || "{}");
+        if (parsed && typeof parsed === "object") data = parsed as Record<string, unknown>;
+      } catch {
+        /* a proxy's HTML page */
+      }
+      resolve({ status: xhr.status, data, text: xhr.responseText.slice(0, 200) });
+    };
+    xhr.onerror = () => resolve({ status: 0, data: {}, text: "" });
+    xhr.ontimeout = () => resolve({ status: 0, data: {}, text: "" });
+    xhr.send(blob);
+  });
+}
+
+/** Why an upload stopped, in words, from what came back. */
+function uploadFailure(
+  status: number,
+  data: Record<string, unknown>,
+  text: string,
+  attempts: number
+): string {
+  if (typeof data.error === "string" && data.error && data.error !== "piece out of place") {
+    return data.error;
+  }
+  const tried = attempts > 1 ? ` (tried ${attempts} times)` : "";
+  if (status === 0) {
+    return `The connection to the server dropped${tried}. Check the network or VPN; the part already sent is kept for a day.`;
+  }
+  if (status === 413) {
+    return "Something in front of the server (a reverse proxy) refused a request this large (HTTP 413). Allow at least 64 MB per request, e.g. nginx `client_max_body_size 128m;`.";
+  }
+  if (status === 401) return "Your session expired; sign in again and retry.";
+  if (status === 502 || status === 503 || status === 504 || status === 524) {
+    return `The server did not answer (HTTP ${status}${tried}); it may be restarting.`;
+  }
+  const detail = text && !text.trimStart().startsWith("<") ? `: ${text}` : "";
+  return `The upload failed with HTTP ${status}${detail}${tried}.`;
 }
 
 function uploadBinary(

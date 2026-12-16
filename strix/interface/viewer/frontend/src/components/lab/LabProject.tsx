@@ -483,14 +483,17 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState("");
   const dists = Object.values(project.dists ?? {});
 
   const send = async (file: File) => {
     setBusy(true);
     setError(null);
+    setNote("");
     setProgress(0);
-    const res = await uploadLabDist(project.id, file, setProgress);
+    const res = await uploadLabDist(project.id, file, setProgress, setNote);
     setBusy(false);
+    setNote("");
     if (!res.ok) setError(res.error);
     else await reload();
     if (input.current) input.current.value = "";
@@ -534,6 +537,15 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
           </div>
         )}
       </div>
+      {note && <div className="text-[12px] text-[#eab308]">{note}</div>}
+      {busy && progress >= 0.999 && !note && (
+        <div className="text-[12px] text-[#888]">Sent; the server is checking the archive…</div>
+      )}
+      {busy && (
+        <div className="text-[11px] text-[#666]">
+          Keep this tab open until it finishes. A dropped connection resumes by itself.
+        </div>
+      )}
       {error && <div className="text-[12px] text-red-400">{error}</div>}
 
       {dists.length === 0 ? (
