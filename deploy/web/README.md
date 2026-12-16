@@ -1,13 +1,13 @@
-# Strix web UI: install and setup
+# Roost: install and setup
 
-A permanent web panel for Strix: launch and steer scans, triage findings, and
+Roost is this fork's permanent web panel for Strix (see the [README](../../README.md)): launch and steer scans, triage findings, and
 run the research lab (0-days and 1-days in open-source projects). It runs as one
 Docker container next to the scan sandboxes.
 
 ## Quick start
 
 ```bash
-git clone <this repository> strix-web && cd strix-web
+git clone <this repository> roost && cd roost
 bash deploy/web/install.sh
 ```
 
