@@ -193,8 +193,11 @@ class LaunchRequest:
         from strix.interface.web.goals import launch_block  # noqa: PLC0415 - import cycle
 
         block = launch_block(self.goals)
-        joined = f"{self.instruction}\n\n{block}" if self.instruction else block
-        return joined[:MAX_INSTRUCTION_CHARS]
+        if not self.instruction:
+            return block[:MAX_INSTRUCTION_CHARS]
+        # The goals go last and must survive: a long lab task gives way to them.
+        room = max(0, MAX_INSTRUCTION_CHARS - len(block) - 2)
+        return f"{self.instruction[:room]}\n\n{block}"
 
     def argv(self) -> list[str]:
         # ``--flag=value`` keeps a value that starts with '-' from being parsed
@@ -256,6 +259,9 @@ class JobManager:
         # ``exit_hooks`` see every scan process that ends.
         self.preparer: Callable[[str, dict[str, Any], Callable[[], None]], None] | None = None
         self.exit_hooks: list[Callable[[str], None]] = []
+        # ``launch_hooks`` see every scan recorded for launch, before it starts,
+        # however it was launched (the page, the lab, a schedule, a retry).
+        self.launch_hooks: list[Callable[[str], None]] = []
         self._mark_orphans()
 
     # -- bookkeeping ---------------------------------------------------------
@@ -451,6 +457,11 @@ class JobManager:
     def launch(self, request: LaunchRequest, **links: Any) -> str:
         """Start a scan. ``links`` (``retry_of``, ``follow_up``) are recorded as-is."""
         name = self.reserve(request, **links)
+        for hook in list(self.launch_hooks):
+            try:
+                hook(name)
+            except Exception:
+                logger.exception("launch hook failed for %s", name)
         if request.lab and self.preparer is not None:
             self.preparer(name, request.lab, lambda: self.start(name, request))
         else:

@@ -19,9 +19,11 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 import yaml
 
+from strix.interface.web import lab as lab_module
 from strix.interface.web import lab_advisory, lab_campaign, lab_memory, lab_oob, lab_sast
 from strix.interface.web.auth import WebAuth
-from strix.interface.web.jobs import JobManager
+from strix.interface.web.goals import MAX_GOAL_CHARS, launch_block
+from strix.interface.web.jobs import MAX_INSTRUCTION_CHARS, JobManager, LaunchRequest
 from strix.interface.web.lab import _DELIVERABLE, _RULES, Lab
 from strix.interface.web.lab_autodeploy import check_compose, parse_reply
 from strix.interface.web.lab_campaign import Campaigns
@@ -1991,3 +1993,93 @@ def test_distributions_are_offered_as_versions(lab_web: _LabWeb, tmp_path: Path)
     names = [t["name"] for t in refs["tags"]]
     assert names == ["confluence-8.5.5.zip", "8.5.4"], "the upload is the likely pick, so first"
     assert refs["branches"] == []
+
+
+# -- goals on lab runs ------------------------------------------------------------------
+
+
+def test_a_lab_run_keeps_going_until_its_goals_are_met(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    """Without goals a hunt stops at its first dead end; with them it is resumed."""
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream, mode="image", image="nginx:alpine", port=80)
+
+    status, payload = client.post("/api/lab/launch", {"id": project_id, "kind": "zero_day"})
+    assert status == 200, payload
+
+    goals = state.goals.status(payload["run"])
+    assert goals is not None, "picked up at launch, whichever path launched it"
+    assert goals["total"] == 2
+    assert goals["max_rounds"] == lab_module.LAB_GOAL_ROUNDS
+    request = state.jobs.read_job(payload["run"])["request"]
+    assert "OPERATOR GOALS" not in request["instruction"], "the goals ride beside the task"
+
+
+def test_a_lab_run_can_be_launched_without_goals(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path
+) -> None:
+    client, state, _ = lab_web
+    project_id = _add_project(client, upstream, mode="image", image="nginx:alpine", port=80)
+
+    _, payload = client.post(
+        "/api/lab/launch", {"id": project_id, "kind": "zero_day", "goals": []}
+    )
+
+    assert state.goals.status(payload["run"]) is None
+
+
+@pytest.mark.parametrize(
+    ("lab", "count"),
+    [
+        ({"kind": "one_day", "slots": {"vulnerable": "a", "patched": "b"}}, 2),
+        ({"kind": "one_day", "slots": {"patched": "b"}}, 1),
+        ({"kind": "zero_day", "phase": ""}, 2),
+        ({"kind": "zero_day", "phase": "review"}, 2),
+        ({"kind": "zero_day", "phase": "map"}, 0),
+        ({"kind": "zero_day", "phase": "verify"}, 0),
+        ({"kind": "watch_diff"}, 1),
+        ({"kind": "silent_fix"}, 2),
+    ],
+)
+def test_which_lab_runs_get_goals(lab: dict[str, Any], count: int) -> None:
+    goals = lab_module.lab_goals(lab, "api/import")
+    assert len(goals) == count
+    assert all(len(goal) <= MAX_GOAL_CHARS for goal in goals)
+
+
+def test_the_goals_survive_a_long_task() -> None:
+    request = LaunchRequest.from_payload(
+        {"targets": ["https://example.com"], "instruction": "x" * 19_000, "goals": ["Do it all."]}
+    )
+    task = request.task()
+    assert task.endswith(launch_block(["Do it all."]))
+    assert len(task) <= MAX_INSTRUCTION_CHARS
+
+
+def test_the_app_stays_up_while_the_goals_resume_the_run(
+    lab_web: tuple[Client, WebState, FakeDocker], upstream: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tearing the app down between rounds only to bring it back helps nobody."""
+    client, state, docker = lab_web
+    monkeypatch.setenv("FAKE_SCAN_SECONDS", "0.5")
+    # Nothing filed, ever: the goals loop resumes it, then gives up as stuck.
+    reply = {"goals": [{"id": "g1", "met": False}, {"id": "g2", "met": False}], "progress": "no"}
+
+    def ask(system: str, question: str) -> str:
+        del system, question
+        return json.dumps(reply)
+
+    state.goals._ask = ask
+    project_id = _add_project(client, upstream, mode="image", image="nginx:alpine", port=80)
+
+    _, payload = client.post("/api/lab/launch", {"id": project_id, "kind": "zero_day"})
+    run = payload["run"]
+
+    _wait(lambda: (state.goals.status(run) or {}).get("round") == 2, timeout=40.0)
+    assert "keeping the app up" in state.jobs.read_log(run)
+    assert "tore down" not in state.jobs.read_log(run)
+
+    _wait(lambda: (state.goals.status(run) or {}).get("state") == "stopped", timeout=60.0)
+    _wait(lambda: "tore down" in state.jobs.read_log(run), timeout=40.0)
+    del docker

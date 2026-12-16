@@ -594,6 +594,11 @@ class GoalKeeper:
         self._stop = threading.Event()
         self._poller: threading.Thread | None = None
         jobs.exit_hooks.append(self.on_scan_exit)
+        # Called once a run's goals stop driving it (met, given up, paused):
+        # the lab holds a run's app and its verifier until then.
+        self.settle_hooks: list[Callable[[str], None]] = []
+        # Every launch path, the lab's included, gets its goals picked up.
+        jobs.launch_hooks.append(self.adopt)
 
     def watch(self) -> None:
         """Begin looking at running scans, so leads reach them while they work."""
@@ -630,6 +635,20 @@ class GoalKeeper:
 
     def forget(self, run: str) -> None:
         self.store.delete(run)
+
+    def will_continue(self, run: str) -> bool:
+        """Whether this run, just exited, is about to be judged and maybe resumed."""
+        state = self.store.read(run)
+        if state is None or state.get("state") not in LIVE_STATES or not open_goals(state):
+            return False
+        return (self.jobs.read_job(run) or {}).get("state") != "stopped"
+
+    def _settled(self, run: str) -> None:
+        for hook in list(self.settle_hooks):
+            try:
+                hook(run)
+            except Exception:
+                logger.exception("goal settle hook failed for %s", run)
 
     def status(self, run: str) -> dict[str, Any] | None:
         return public(self.store.read(run))
@@ -710,6 +729,8 @@ class GoalKeeper:
             state["state"] = "paused"
             state["updated_at"] = _now()
             self.store.write(run, state)
+            if not self.jobs.is_active(run):
+                self._settled(run)  # it had exited and was waiting on us
         return {"ok": True, "goals": public(state)}
 
     def resume_pursuit(self, run: str, *, extra_rounds: int = 0) -> dict[str, Any]:
@@ -776,6 +797,7 @@ class GoalKeeper:
                 state["error"] = _text(exc, 300) or exc.__class__.__name__
                 state["updated_at"] = _now()
                 self.store.write(run, state)
+            self._settled(run)
 
     def _judge_and_resume(self, run: str) -> None:
         run_dir = self.jobs.runs_dir / run
@@ -795,6 +817,7 @@ class GoalKeeper:
             state["state"] = "reached"
             self.store.write(run, state)
             logger.info("goals reached for %s", run)
+            self._settled(run)
             return
 
         reason = self._stop_reason(state)
@@ -803,6 +826,7 @@ class GoalKeeper:
             state["error"] = reason
             self.store.write(run, state)
             logger.info("goal pursuit stopped for %s: %s", run, reason)
+            self._settled(run)
             return
 
         state["round"] = int(state.get("round") or 1) + 1
@@ -818,6 +842,7 @@ class GoalKeeper:
             state["error"] = str(exc)
             state["updated_at"] = _now()
             self.store.write(run, state)
+            self._settled(run)
 
     @staticmethod
     def _mark_progress(state: dict[str, Any], counts: dict[str, int]) -> None:

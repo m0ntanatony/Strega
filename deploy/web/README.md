@@ -135,6 +135,25 @@ verdict while its wording is unchanged, and leads survive the edit.
 Reviews of a running scan are model calls, one per scan at most every five
 minutes.
 
+**Lab runs get goals too**, so a hunt no longer stops at its first dead end:
+
+- a 1-day: reproduce it on the vulnerable build and file it; test the patched
+  build with the exploit and its variants, and file a bypass if one works;
+- a 0-day hunt or a campaign's area review: every entry point that reaches a
+  dangerous sink has a coverage verdict or a finding, and every server-side
+  high/critical candidate is either proven and filed or recorded with why it
+  is not exploitable;
+- a commit-watch review: every security-relevant change has a finding or a
+  verdict;
+- a silent fix: a verdict on whether it is a fix, and if so a reproduction.
+
+Each is a verdict per surface rather than "find a bug", so it can actually be
+closed. Map and verify runs get none: a map is a quick inventory by design,
+and a verifier pushed to try again is a verifier pushed to say yes. Lab runs
+are capped at 8 rounds, on top of the stuck rule. While a run is between
+rounds its app stays up and its verifier waits; both happen once the goals
+settle. `STRIX_LAB_GOALS=0` turns this off.
+
 Goals are a web-UI loop: the engine only ever sees them as instructions and
 steering messages.
 

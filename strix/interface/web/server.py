@@ -231,6 +231,9 @@ class WebState:
         self.updater = Updater(data_dir, jobs, self.versions)
         # Goals: what a scan must reach before it is allowed to stop.
         self.goals = goals.GoalKeeper(data_dir, jobs)
+        # A lab run with open goals keeps its app until they settle.
+        self.lab.goals_pending = self.goals.will_continue
+        self.goals.settle_hooks.append(self.lab.on_scan_exit)
         # The exploit feed: the only part of the UI that reaches the network.
         self.feeds = feeds.FeedService(data_dir)
         # Shells opened into running scans' sandboxes, one set per run.
@@ -1055,7 +1058,6 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 except LaunchError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
-                state.goals.adopt(name)
                 self._send_json(HTTPStatus.OK, {"ok": True, "run": name})
             elif path in {"/api/scans/stop", "/api/scans/resume", "/api/scans/delete",
                           "/api/scans/retry", "/api/scans/rename"}:  # fmt: skip
@@ -1232,7 +1234,6 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                         return
                 elif action == "retry":
                     result["run"] = state.jobs.retry(name)
-                    state.goals.adopt(str(result["run"]))
                 elif action == "rename":
                     state.jobs.rename(name, str(body.get("title") or ""))
                 elif action == "resume":

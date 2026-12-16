@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import secrets
 import threading
 import time
@@ -45,6 +46,66 @@ logger = logging.getLogger(__name__)
 _MAX_INSTRUCTION = 19_000
 ONE_DAY_SKILLS = ["research/one_day"]
 ZERO_DAY_SKILLS = ["research/zero_day", "custom/source_aware_sast"]
+#: Rounds a lab run's goals may take it back to work before it settles. The
+#: goals loop also stops by itself after three rounds that filed nothing new.
+LAB_GOAL_ROUNDS = 8
+_HIGH_CRIT = (
+    "server-side high or critical (path traversal to RCE, SSRF and SSRF to RCE, RCE, LFI "
+    "and LFI to RCE, SQL injection)"
+)
+
+
+def lab_goals(lab: dict[str, Any], focus: str = "") -> list[str]:
+    """What a lab run must reach before it may stop.
+
+    A goal is met only by citing a finding or a coverage row that exists, so
+    each one is something the run can actually close: a verdict per surface,
+    not "find a bug". That is the point -- without goals a run stops the first
+    time its agent decides it is done, which is usually the first dead end.
+
+    Mapping and verifying runs get none: a map is a quick inventory by design,
+    and a verifier pushed to try again is a verifier pushed to say yes.
+    """
+    kind, phase = str(lab.get("kind") or ""), str(lab.get("phase") or "")
+    if kind == "one_day":
+        name = str(lab.get("advisory_id") or "") or f"the fix in {str(lab.get('fix') or '')[:10]}"
+        goals = [
+            f"Reproduce the vulnerability behind {name} on the vulnerable build with a working "
+            "exploit, and file it as a finding with the request and response as evidence.",
+            "Run the same exploit, and its obvious variants, against the patched build and "
+            "record in coverage whether the fix holds; a variant that still works is filed as "
+            "a finding.",
+        ]
+        if "vulnerable" not in (lab.get("slots") or {}):
+            goals = goals[1:]
+        return goals
+    if kind == "zero_day" and phase not in {"map", "verify"}:
+        where = f"the area named in the task ({focus.strip()[:200]})" if focus.strip() else (
+            "the application"
+        )
+        return [
+            f"Every entry point in {where} that reaches a dangerous sink (file access, command "
+            "execution, outbound request, SQL, deserialization, template rendering) has a "
+            "coverage row saying how it was tested and what stopped it -- or a finding.",
+            f"Every candidate {_HIGH_CRIT} that came up is either proven end to end on the "
+            "running instance and filed, or recorded in coverage with the exact reason it is "
+            "not exploitable.",
+        ]
+    if kind == "watch_diff":
+        return [
+            "Every security-relevant change in the diff is either filed as a finding or "
+            "recorded in coverage with why it is safe.",
+        ]
+    if kind == "silent_fix":
+        return [
+            "Record in coverage whether this commit fixes a vulnerability, citing the code "
+            "that shows it.",
+            "If it does, the vulnerability is reproduced on the parent commit and filed as a "
+            "finding, and the fixed build is tested for a bypass.",
+        ]
+    return []
+
+
 #: A phased hunt (see :mod:`lab_campaign`) runs the same lab three ways. One
 #: agent given "find 0-days in this monorepo" is a lottery; these are not.
 PHASES = {
@@ -168,6 +229,9 @@ class Lab:
         self._advisories: dict[str, tuple[float, list[dict[str, str]]]] = {}
         jobs.preparer = self.prepare
         jobs.exit_hooks.append(self.on_scan_exit)
+        #: Set by the web server: whether a run that just exited is about to
+        #: be resumed by its goals (see ``GoalKeeper.will_continue``).
+        self.goals_pending: Callable[[str], bool] | None = None
 
     # -- advisories ----------------------------------------------------------------
 
@@ -360,6 +424,14 @@ class Lab:
             "mcp_servers": body.get("mcp_servers") or [],
             "title": body.get("title") or title,
         }
+        # Lab runs keep going until their goals are met, like an operator's
+        # scan with goals; ``"goals": []`` in the body turns that off.
+        goals = body.get("goals")
+        if goals is None and os.environ.get("STRIX_LAB_GOALS", "1") != "0":
+            goals = lab_goals(lab, str(body.get("focus") or ""))
+        if goals:
+            payload["goals"] = goals
+            payload["goal_rounds"] = body.get("goal_rounds") or LAB_GOAL_ROUNDS
         kind = {"one_day": "1day", "zero_day": "0day"}.get(
             lab["kind"], lab["kind"].replace("_", "-")
         )
@@ -517,6 +589,12 @@ class Lab:
         job = self.jobs.read_job(name) or {}
         lab = (job.get("request") or {}).get("lab")
         if not isinstance(lab, dict):
+            return
+        if self.goals_pending is not None and self.goals_pending(name):
+            # Its goals are open and it is about to be resumed: tearing the
+            # app down only to bring it back, or verifying half the work,
+            # helps nobody. This runs again once the goals settle.
+            self.jobs.note(name, "Lab: keeping the app up while the goals are judged.")
             return
         project_id = str(lab.get("project") or "")
         # Before anything is torn down: keep what this run learned.
