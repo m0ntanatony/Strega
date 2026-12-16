@@ -69,9 +69,17 @@ def docker_available() -> bool:
 
 
 def _run(argv: list[str], *, timeout: float = _TIMEOUT, stdin: bytes | None = None) -> bytes:
-    result = subprocess.run(  # noqa: S603 - fixed argv, never a shell
-        argv, capture_output=True, timeout=timeout, input=stdin, check=False
-    )
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed argv, never a shell
+            argv, capture_output=True, timeout=timeout, input=stdin, check=False
+        )
+    except FileNotFoundError as exc:
+        raise SandboxUnavailableError("docker is not installed on the server") from exc
+    except subprocess.TimeoutExpired as exc:
+        msg = f"docker did not answer within {int(timeout)}s"
+        raise SandboxUnavailableError(msg) from exc
+    except OSError as exc:
+        raise SandboxUnavailableError(f"could not run docker: {exc}") from exc
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()[:300]
         raise SandboxUnavailableError(detail or "that command failed in the sandbox")
@@ -208,11 +216,14 @@ def archive(run: str) -> Iterator[bytes]:
     """The whole workspace as a gzipped tar, streamed rather than buffered."""
     container = container_for(run)
     argv = ["docker", "exec", container, "tar", "-czf", "-", "-C", WORKSPACE, "."]
-    proc = subprocess.Popen(  # noqa: S603 - fixed argv, never a shell
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv, never a shell
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise SandboxUnavailableError(f"could not run docker: {exc}") from exc
     stream = proc.stdout
     try:
         while stream is not None and (chunk := stream.read(64 * 1024)):
@@ -268,14 +279,19 @@ class Shell:
         self.resize(DEFAULT_ROWS, DEFAULT_COLS)
         argv = ["docker", "exec", "-i", "-t", "-e", "TERM=xterm-256color"]
         argv += ["-w", WORKSPACE, container, SHELL_BIN, "-l"]
-        self.proc = subprocess.Popen(  # noqa: S603 - fixed argv, never a shell
-            argv,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            preexec_fn=_own_the_terminal,  # noqa: PLW1509 - see the helper
-        )
-        os.close(slave)
+        try:
+            self.proc = subprocess.Popen(  # noqa: S603 - fixed argv, never a shell
+                argv,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                preexec_fn=_own_the_terminal,  # noqa: PLW1509 - see the helper
+            )
+        except OSError as exc:
+            os.close(self._master)
+            raise SandboxUnavailableError(f"could not run docker: {exc}") from exc
+        finally:
+            os.close(slave)
         self._reader = threading.Thread(target=self._pump, name=f"shell-{shell_id}", daemon=True)
         self._reader.start()
 

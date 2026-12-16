@@ -1,3 +1,4 @@
+import { failureMessage, serverFetch, UNREACHABLE_MESSAGE } from "@/lib/connection";
 import { forgetCached, getJsonCached } from "@/lib/etagFetch";
 import type { Vulnerability } from "@/types/issues";
 import {
@@ -135,9 +136,9 @@ function noteUnauthorized(res: Response): void {
 }
 
 async function getJson(path: string): Promise<unknown> {
-  const res = await fetch(path, { cache: "no-store" });
+  const res = await serverFetch(path, { cache: "no-store" });
   noteUnauthorized(res);
-  if (!res.ok) throw new Error(`${path} responded ${res.status}`);
+  if (!res.ok) throw new Error(await failureMessage(res, path));
   return res.json();
 }
 
@@ -548,12 +549,19 @@ async function postJson(
   path: string,
   body: Record<string, unknown>
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
-  const res = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    cache: "no-store",
-  });
+  let res: Response;
+  try {
+    res = await serverFetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    });
+  } catch (err) {
+    // Every caller already handles a failed reply; a thrown one would leave
+    // its button busy and the reason unseen.
+    return { ok: false, status: 0, data: { error: (err as Error).message || UNREACHABLE_MESSAGE } };
+  }
   if (!path.startsWith("/api/web/")) noteUnauthorized(res);
   let data: Record<string, unknown> = {};
   try {
@@ -675,10 +683,21 @@ export interface WebSession {
   username: string | null;
 }
 
-export async function fetchWebSession(): Promise<WebSession> {
+/**
+ * Which server this is, and who is signed in. ``null`` when the server could
+ * not be reached (restarting, down): the caller retries rather than guessing,
+ * since only a server that answers "no such route" is the single-run viewer.
+ */
+export async function fetchWebSession(): Promise<WebSession | null> {
+  let res: Response;
   try {
-    const res = await fetch("/api/web/session", { cache: "no-store" });
-    if (!res.ok) return { web: false, authenticated: false, username: null };
+    res = await fetch("/api/web/session", { cache: "no-store" });
+  } catch {
+    return null;
+  }
+  if (res.status === 404) return { web: false, authenticated: false, username: null };
+  if (!res.ok) return null;
+  try {
     const data = (await res.json()) as Partial<WebSession>;
     return {
       web: true,
@@ -686,7 +705,8 @@ export async function fetchWebSession(): Promise<WebSession> {
       username: typeof data.username === "string" ? data.username : null,
     };
   } catch {
-    return { web: false, authenticated: false, username: null };
+    // A proxy's HTML error page, say: not an answer from this server.
+    return null;
   }
 }
 
@@ -786,7 +806,7 @@ export interface ShellChunk {
 }
 
 async function sandboxGet(path: string): Promise<Record<string, unknown>> {
-  const res = await fetch(path, { cache: "no-store" });
+  const res = await serverFetch(path, { cache: "no-store" });
   noteUnauthorized(res);
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) throw new Error(String(data?.error ?? `responded ${res.status}`));

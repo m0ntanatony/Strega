@@ -14,6 +14,7 @@ their own session, so a stop signals the whole process group.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -637,18 +638,27 @@ class JobManager:
             env.pop(key, None)
 
         log_path = self.log_path(name)
-        with log_path.open("ab") as log:
-            log.write(f"\n=== {_now_iso()} strix {' '.join(argv[:3])} ...\n".encode())
-            log.flush()
-            proc = subprocess.Popen(  # noqa: S603 - fixed interpreter + validated args, no shell
-                [*self.strix_command, *argv],
-                cwd=self.data_dir,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+        try:
+            with log_path.open("ab") as log:
+                log.write(f"\n=== {_now_iso()} strix {' '.join(argv[:3])} ...\n".encode())
+                log.flush()
+                proc = subprocess.Popen(  # noqa: S603 - fixed interpreter + validated args, no shell
+                    [*self.strix_command, *argv],
+                    cwd=self.data_dir,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            # The engine is missing, or the log cannot be written (a full
+            # disk): the scan never ran. Say so instead of leaving it starting.
+            message = _start_failure(exc)
+            with contextlib.suppress(OSError):
+                self._update_job(name, state="failed", error=message, ended_at=_now_iso())
+            self._run_exit_hooks(name)
+            raise LaunchError(message) from exc
         with self._lock:
             self._procs[name] = proc
         self._update_job(name, pid=proc.pid, state="running")
@@ -657,17 +667,26 @@ class JobManager:
 
     def _reap(self, name: str, proc: subprocess.Popen[bytes]) -> None:
         code = proc.wait()
-        job = self.read_job(name) or {}
-        state = (
-            "stopped"
-            if job.get("state") == "stopping"
-            else ("exited" if code in (0, 2) else "failed")
-        )
-        self._update_job(name, state=state, exit_code=code, ended_at=_now_iso())
-        with self._lock:
-            if self._procs.get(name) is proc:
-                self._procs.pop(name, None)
+        try:
+            job = self.read_job(name) or {}
+            state = (
+                "stopped"
+                if job.get("state") == "stopping"
+                else ("exited" if code in (0, 2) else "failed")
+            )
+            self._update_job(name, state=state, exit_code=code, ended_at=_now_iso())
+        except Exception:
+            # The record could not be written (a full disk, say). The hooks
+            # still run: the lab app comes down and the goals see the exit.
+            logger.exception("could not record the exit of %s", name)
+        finally:
+            with self._lock:
+                if self._procs.get(name) is proc:
+                    self._procs.pop(name, None)
         logger.info("scan %s exited with %s", name, code)
+        self._run_exit_hooks(name)
+
+    def _run_exit_hooks(self, name: str) -> None:
         for hook in list(self.exit_hooks):
             try:
                 hook(name)
@@ -764,3 +783,12 @@ def _pid_alive(pid: int) -> bool:
 
 
 __all__ = ["JobManager", "LaunchError", "LaunchRequest", "valid_run_name"]
+
+
+def _start_failure(exc: OSError) -> str:
+    """Why a scan process could not be started, in words."""
+    if exc.errno == errno.ENOSPC:
+        return "Could not start the scan: the server's disk is full."
+    if isinstance(exc, FileNotFoundError) and exc.filename:
+        return f"Could not start the scan: {exc.filename} was not found."
+    return f"Could not start the scan: {exc.strerror or exc}."

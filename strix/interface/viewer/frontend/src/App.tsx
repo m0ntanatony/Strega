@@ -70,6 +70,8 @@ import { GoalsPanel } from "@/components/web/GoalsPanel";
 import { ScanHeader, ScanTabs } from "@/components/web/ScanHeader";
 import "@/components/web/motion.css";
 import WebSidebar from "@/components/web/WebSidebar";
+import { ConnectionBanner } from "@/components/web/ConnectionBanner";
+import { ErrorBoundary } from "@/components/web/ErrorBoundary";
 import { ActivityView } from "@/components/web/activity/ActivityView";
 
 // Views off the first screen load on first use, keeping the initial bundle small.
@@ -547,6 +549,7 @@ export default function App() {
   return (
     <ActionApprovalsProvider key={activeRun ?? "current"} runName={activeRun} enabled={!!run && !run.finished} transcript={run?.transcript}>
     <div className="min-h-screen bg-black text-white flex">
+      {web && <ConnectionBanner />}
       {web ? (
         <WebSidebar
           runs={runs}
@@ -674,6 +677,7 @@ export default function App() {
               : "max-w-[88rem] mx-auto px-3 sm:px-6 py-8 sm:py-12 space-y-6"
           }
         >
+          <ErrorBoundary scope="page" resetKey={`${view}:${activeRun ?? ""}:${selectedId ?? ""}`}>
           {error && !run && !STANDALONE_VIEWS.has(view) && (
             web ? (
               <WebNoRunData
@@ -984,6 +988,7 @@ export default function App() {
             </>
           ) : null}
           </div>
+          </ErrorBoundary>
         </div>
       </div>
       {!web && <TrustToast message={TRUST_BANNER} />}

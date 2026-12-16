@@ -10,6 +10,8 @@
  * Values returned are shared between callers: treat them as read-only.
  */
 
+import { failureMessage, serverFetch } from "@/lib/connection";
+
 const MAX_ENTRIES = 64;
 const cache = new Map<string, { etag: string; value: unknown }>();
 
@@ -19,7 +21,7 @@ export async function getJsonCached<T>(
   onResponse?: (res: Response) => void
 ): Promise<T> {
   const prev = cache.get(path);
-  const res = await fetch(path, {
+  const res = await serverFetch(path, {
     cache: "no-store",
     headers: prev ? { "If-None-Match": prev.etag } : undefined,
   });
@@ -30,7 +32,7 @@ export async function getJsonCached<T>(
     cache.set(path, prev);
     return prev.value as T;
   }
-  if (!res.ok) throw new Error(`${path} responded ${res.status}`);
+  if (!res.ok) throw new Error(await failureMessage(res, path));
   const value = parse(await res.json());
   const etag = res.headers.get("ETag");
   cache.delete(path);

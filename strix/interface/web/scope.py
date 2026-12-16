@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import json
 import logging
 import re
 from typing import Any
@@ -55,23 +54,12 @@ vulnerability types that are not accepted).
 Do not invent assets that are not in the text."""
 
 
-def _strip_fences(text: str) -> str:
-    text = text.strip()
-    match = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    start, end = text.find("{"), text.rfind("}")
-    return text[start : end + 1] if start != -1 and end > start else text
-
-
 async def _ask_model(text: str) -> dict[str, Any]:
     from strix.interface.web import llm
 
     reply = await llm.ask(_SYSTEM_PROMPT, f"Program scope text:\n\n<<<\n{text}\n>>>")
-    data = json.loads(_strip_fences(reply))
-    if not isinstance(data, dict):
-        raise TypeError("model did not return a JSON object")
-    return data
+    # Repairs the small JSON mistakes local models make (see llm.json_object).
+    return llm.json_object(reply)
 
 
 # -- heuristic fallback ----------------------------------------------------------

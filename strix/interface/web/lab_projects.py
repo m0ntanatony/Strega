@@ -482,9 +482,9 @@ class Projects:
             git(None, "clone", "--filter=blob:none", "--no-checkout", "--no-recurse-submodules",
                 "--", project["repo_url"], str(repo), allow_file=local)  # fmt: skip
             branch = self.default_branch(project_id)
-        except LabError as exc:
+        except Exception as exc:  # noqa: BLE001 - anything left uncaught strands it at "cloning"
             logger.warning("lab clone of %s failed: %s", project_id, exc)
-            message = str(exc)
+            message = str(exc) if isinstance(exc, LabError) else f"Clone failed: {exc}"
             self.update(project_id, lambda p: p.update(state="error", error=message))
             return
         self.update(

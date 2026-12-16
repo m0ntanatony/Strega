@@ -343,6 +343,10 @@ class Updater:
                 except (StepError, OSError, subprocess.SubprocessError) as exc:
                     helper.say(f"FAILED: {exc}")
                     helper.save(state="failed", error=str(exc), finished_at=_now())
+                except Exception as exc:
+                    logger.exception("update failed")
+                    helper.say(f"FAILED: {exc!r}")
+                    helper.save(state="failed", error=repr(exc)[:300], finished_at=_now())
         except OSError:
             logger.exception("update failed")
         finally:

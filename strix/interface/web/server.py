@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import errno
 import gzip
 import json
 import logging
@@ -707,7 +709,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 pass
 
         def _read_body(self, limit: int = _MAX_BODY_BYTES) -> dict[str, Any] | None:
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_length = self.headers.get("Content-Length") or "0"
+            length = int(raw_length) if raw_length.isdigit() else limit + 1
             if length > limit:
                 return None
             raw = self.rfile.read(length) if length else b""
@@ -773,30 +776,47 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
 
         # -- dispatch --------------------------------------------------------------
 
+        def send_response(self, code: int, message: str | None = None) -> None:
+            # Remembered so a failure after the reply began is not answered twice
+            # (a second status line in the middle of a body corrupts both).
+            self._responded = True
+            super().send_response(code, message)
+
         def do_GET(self) -> None:
             self._started = time.perf_counter()
+            self._responded = False
             parts = urlsplit(self.path)
             try:
                 if parts.path.startswith("/api/"):
                     self._get_api(parts.path, parse_qs(parts.query))
                 else:
                     self._static(parts.path)
-            except BrokenPipeError:
+            except ConnectionError:
                 logger.debug("web client disconnected during %s", parts.path)
-            except Exception:
-                logger.exception("web GET failed: %s", parts.path)
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
+            except Exception as exc:  # noqa: BLE001 - every failure gets an answer
+                self._fail(f"GET {parts.path}", exc)
 
         def do_POST(self) -> None:
             self._started = time.perf_counter()
+            self._responded = False
             path = urlsplit(self.path).path
             try:
                 self._post_api(path)
-            except BrokenPipeError:
+            except ConnectionError:
                 logger.debug("web client disconnected during POST %s", path)
-            except Exception:
-                logger.exception("web POST failed: %s", path)
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"})
+            except Exception as exc:  # noqa: BLE001 - every failure gets an answer
+                self._fail(f"POST {path}", exc)
+
+        def _fail(self, what: str, exc: Exception) -> None:
+            """Answer an unexpected failure in words the UI can show, once."""
+            ref = secrets.token_hex(3)
+            logger.error("web %s failed [ref %s]", what, ref, exc_info=exc)
+            if self._responded:
+                self.close_connection = True  # the reply was cut short; drop it
+                return
+            status, message = server_error(exc)
+            with contextlib.suppress(ConnectionError):
+                self._send_json(status, {"error": f"{message} (ref {ref} in the server log)"})
 
         # -- GET -------------------------------------------------------------------
 
@@ -1845,6 +1865,35 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             return candidate if candidate.is_file() else None
 
     return WebHandler
+
+
+def server_error(exc: BaseException) -> tuple[HTTPStatus, str]:
+    """An unexpected failure as a status and a sentence for the operator."""
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return (
+            HTTPStatus.INSUFFICIENT_STORAGE,
+            "The server's disk is full. Free some space (old runs, lab images, "
+            "docker system prune) and try again.",
+        )
+    if isinstance(exc, PermissionError):
+        where = f" ({exc.filename})" if exc.filename else ""
+        return (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            f"The server is not allowed to read or write a file it needs{where}.",
+        )
+    if isinstance(exc, json.JSONDecodeError):
+        return (
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            f"A data file on the server is damaged and could not be read ({exc.msg}).",
+        )
+    if isinstance(exc, TimeoutError):
+        return HTTPStatus.GATEWAY_TIMEOUT, "Something the server waited on did not answer in time."
+    detail = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else ""
+    name = exc.__class__.__name__
+    return (
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        f"Something went wrong on the server: {name}{': ' + detail if detail else ''}.",
+    )
 
 
 def create_server(state: WebState, host: str, port: int) -> ThreadingHTTPServer:
