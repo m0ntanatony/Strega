@@ -702,6 +702,8 @@ class Hunts:
     ) -> str:
         """One version's archive, as a distribution of the project; its name."""
         url, version = str(item["url"]), str(item["version"])
+        if not vendor_downloads.allowed(url, self.tracker.detail(str(hunt["cve"]))):
+            raise LabError(f"Not downloading {url}: it is not on the vendor's own site.")
         base = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
         # jenkins.war is jenkins.war in every version: the name must tell them apart.
         name = base if version in base else f"{version}-{base}"

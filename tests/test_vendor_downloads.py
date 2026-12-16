@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import urllib.request
 from typing import TYPE_CHECKING, Any
+
+import pytest
 
 from strix.interface.web import cvedb, vendor_downloads, vendor_lookup
 from strix.interface.web.vendor_downloads import CATALOG
@@ -11,8 +14,6 @@ from strix.interface.web.vendor_downloads import CATALOG
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def test_each_kind_of_listing_is_read() -> None:
@@ -85,13 +86,17 @@ def test_wordpress_plugins_are_known_by_their_slug() -> None:
 
 
 def test_a_link_from_the_model_must_be_on_the_vendors_own_site() -> None:
-    detail = {"references": [{"url": "https://confluence.example-vendor.com/security/x"}]}
+    vendor_ref = {
+        "url": "https://confluence.example-vendor.com/security/x",
+        "tags": ["Vendor Advisory"],
+    }
+    detail = {"references": [vendor_ref]}
     assert vendor_downloads.allowed("https://downloads.example-vendor.com/p-1.2.tar.gz", detail)
     assert vendor_downloads.allowed("https://archive.apache.org/dist/x/1.2/x.tgz", {})
     assert not vendor_downloads.allowed("http://downloads.example-vendor.com/p.tgz", detail)
     assert not vendor_downloads.allowed("https://evil.test/p-1.2.tar.gz", detail)
     # A reference on a site anyone can publish to vouches for nothing.
-    shared = {"references": [{"url": "https://someone.github.io/writeup"}]}
+    shared = {"references": [{"url": "https://someone.github.io/writeup", "tags": ["Patch"]}]}
     assert not vendor_downloads.allowed("https://other.github.io/p-1.2.tar.gz", shared)
     assert vendor_downloads.template_from("https://v.test/p/1.2.3/p_1_2_3.zip", "1.2.3") == (
         "https://v.test/p/{version}/p_{version_}.zip"
@@ -164,7 +169,9 @@ def test_the_models_download_link_becomes_a_checked_pattern(
         size=lambda url: 5 if url in there else None,
         ask=None,
     )
-    detail = {"references": [{"url": "https://www.vendor.test/advisory/1"}]}
+    detail = {
+        "references": [{"url": "https://www.vendor.test/advisory/1", "tags": ["Vendor Advisory"]}]
+    }
     reply = {
         "download_url": "https://dl.vendor.test/p/2.4.1/p-2.4.1.tar.gz",
         "download_version": "2.4.1",
@@ -181,3 +188,32 @@ def test_the_models_download_link_becomes_a_checked_pattern(
     assert found["source"] == "vendor-site" and found["listed"] == 0
     assert found["vulnerable"]["version"] == "2.4.1"
     assert found["fixed"] is None
+
+
+def test_a_model_link_cannot_choose_its_own_host() -> None:
+    # Only a reference NVD tags as the vendor's names the vendor's site.
+    blog = {"references": [{"url": "https://blog.attacker.test/cve", "tags": ["Exploit"]}]}
+    assert not vendor_downloads.allowed("https://dl.attacker.test/p-1.2.tgz", blog)
+    # The registrable domain, not the public suffix: vendor.co.uk vouches for
+    # itself, not for everything under co.uk.
+    uk = {"references": [{"url": "https://www.vendor.co.uk/sa", "tags": ["Vendor Advisory"]}]}
+    assert vendor_downloads.allowed("https://dl.vendor.co.uk/p-1.2.tgz", uk)
+    assert not vendor_downloads.allowed("https://evil.co.uk/p-1.2.tgz", uk)
+    assert vendor_downloads.site_of("10.0.0.1") == ""
+    # A "version" that is part of the host never becomes a placeholder there.
+    assert vendor_downloads.template_from("https://1.2.vendor.test/p-1.2.tgz", "1.2") == (
+        "https://1.2.vendor.test/p-{version}.tgz"
+    )
+    assert vendor_downloads.template_from("https://vendor.test/dl/p.tgz", "vendor") == ""
+    assert vendor_downloads.template_from("https://vendor.test/p-1.2.tgz?x=1.2", "1.2") == ""
+    assert not vendor_downloads.allowed("https://user@dl.vendor.co.uk/p.tgz", uk)
+
+
+def test_a_download_redirect_cannot_reach_inside_or_drop_to_http() -> None:
+    from strix.interface.web import lab_docs  # noqa: PLC0415
+
+    hop = lab_docs._CheckedRedirects()
+    request = urllib.request.Request("https://vendor.example/p.tgz")
+    for target in ("http://example.com/p.tgz", "https://127.0.0.1/p", "file:///etc/passwd"):
+        with pytest.raises(lab_docs.DocError):
+            hop.redirect_request(request, None, 302, "Found", {}, target)

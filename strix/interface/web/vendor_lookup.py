@@ -351,8 +351,8 @@ class VendorLookup:
             "page": source.page,
             "notes": source.notes,
             "listed": len(versions),
-            "vulnerable": self._first_there(source, vulnerable),
-            "fixed": self._first_there(source, fixed),
+            "vulnerable": self._first_there(source, vulnerable, detail),
+            "fixed": self._first_there(source, fixed, detail),
         }
 
     def _versions(self, what: dict[str, Any], source: Source, bounds: list[str]) -> list[str]:
@@ -373,11 +373,16 @@ class VendorLookup:
             return ordered
         return list(held.get("versions") or [])
 
-    def _first_there(self, source: Source, versions: list[str]) -> dict[str, Any] | None:
+    def _first_there(
+        self, source: Source, versions: list[str], detail: dict[str, Any]
+    ) -> dict[str, Any] | None:
         """The first of ``versions`` the vendor actually has an archive for."""
         for version in versions[: vendor_downloads.MAX_PROBES]:
             for template in source.templates:
                 url = vendor_downloads.fill(template, version)
+                # Every address, not just the one the pattern was made from.
+                if not vendor_downloads.allowed(url, detail):
+                    continue
                 size = self._there(url)
                 if size is not None:
                     return {"version": version, "url": url, "size": size}

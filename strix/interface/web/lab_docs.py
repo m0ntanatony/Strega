@@ -240,7 +240,7 @@ def download(url: str, into: Path, *, max_bytes: int) -> str:
         url, headers={"User-Agent": "strix-lab", "Accept": "*/*"}
     )
     written = 0
-    with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310
+    with _OPENER.open(request, timeout=120) as response:
         name = _filename(response.headers.get("Content-Disposition"), parts.path)
         with into.open("wb") as handle:
             while chunk := response.read(1024 * 1024):
@@ -251,6 +251,29 @@ def download(url: str, into: Path, *, max_bytes: int) -> str:
     if not written:
         raise DocError("That address returned an empty file.")
     return name
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Each hop of a redirect is held to the rule the first address was.
+
+    A vendor's download link may bounce to a mirror or a CDN, which is fine;
+    it may not bounce to plain http, or into the server's own network.
+    """
+
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> urllib.request.Request | None:
+        parts = urllib.parse.urlsplit(newurl)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise DocError("The download redirected somewhere the lab will not follow.")
+        if urllib.parse.urlsplit(req.full_url).scheme == "https" and parts.scheme != "https":
+            raise DocError("The download redirected from https to plain http.")
+        if _private(parts.hostname):
+            raise DocError("The download redirected to a private network address.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_CheckedRedirects)
 
 
 def _filename(disposition: str | None, path: str) -> str:

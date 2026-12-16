@@ -333,25 +333,64 @@ def _before(version: str) -> list[str]:
 
 
 def template_from(url: str, version: str) -> str:
-    """A link the model gave for one version, as a pattern for every version."""
-    if not version or version not in url:
+    """A link the model gave for one version, as a pattern for every version.
+
+    The version must look like one, and only the path is turned into a
+    pattern: a placeholder in the host would let a "version" choose where
+    the download comes from.
+    """
+    if not re.fullmatch(_NUMBER, version or ""):
         return ""
-    pattern = url.replace(version.replace(".", "_"), "{version_}") if "." in version else url
-    return pattern.replace(version, "{version}")
+    parts = urllib.parse.urlsplit(url)
+    if version not in parts.path:
+        return ""
+    path = parts.path.replace(version.replace(".", "_"), "{version_}")
+    path = path.replace(version, "{version}")
+    if parts.query or parts.fragment:
+        return ""
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+# References whose host is the vendor's: NVD tags them so.
+_VENDOR_TAGS = frozenset({"Vendor Advisory", "Patch", "Release Notes", "Product"})
+# Public suffixes of two labels, so "vendor.co.uk" is the site and not "co.uk".
+_TWO_LABEL_SUFFIXES = frozenset(
+    {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp",
+        "ne.jp", "or.jp", "com.cn", "net.cn", "org.cn", "com.br", "com.tw", "co.kr",
+        "co.in", "co.nz", "co.za", "com.mx", "com.tr", "com.sg", "com.hk", "co.il",
+    }
+)  # fmt: skip
+
+
+def site_of(host: str) -> str:
+    """The registrable domain of a host: ``downloads.vendor.co.uk`` -> ``vendor.co.uk``."""
+    labels = host.lower().strip(".").split(".")
+    if len(labels) < 2 or all(label.isdigit() for label in labels) or ":" in host:
+        return ""
+    take = 3 if ".".join(labels[-2:]) in _TWO_LABEL_SUFFIXES else 2
+    return ".".join(labels[-take:]) if len(labels) >= take else ""
 
 
 def allowed(url: str, detail: dict[str, Any]) -> bool:
-    """A download link on the vendor's own site, or a catalog host. HTTPS only."""
+    """A download link on the vendor's own site, or a catalog host. HTTPS only.
+
+    The vendor's site is one NVD's references name *as the vendor's*: an
+    advisory, patch, release notes or product page -- not any third-party
+    write-up the CVE happens to cite.
+    """
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
-    if parts.scheme != "https" or not host:
+    if parts.scheme != "https" or not host or parts.username or parts.password:
         return False
     if host in CATALOG_HOSTS:
         return True
     for ref in detail.get("references") or []:
+        if not _VENDOR_TAGS & {str(t) for t in ref.get("tags") or []}:
+            continue
         ref_host = (urllib.parse.urlsplit(str(ref.get("url") or "")).hostname or "").lower()
-        site = ".".join(ref_host.split(".")[-2:])
-        if site.count(".") != 1 or site in _SHARED:
+        site = site_of(ref_host)
+        if not site or site in _SHARED or site in CATALOG_HOSTS:
             continue
         if host == site or host.endswith("." + site):
             return True
@@ -435,6 +474,7 @@ __all__ = [
     "is_archive",
     "listing_urls",
     "parse_versions",
+    "site_of",
     "size_of",
     "source_for",
     "template_from",
