@@ -386,6 +386,27 @@ export default function App() {
     setView(v);
   }, []);
 
+  // "Back to the Overview": shown on a page reached from the Overview (one of
+  // its cards or rows), until the operator goes back or picks a new path in
+  // the sidebar, which has its own Overview entry.
+  const [fromOverview, setFromOverview] = useState(false);
+  const sidebarNavRef = useRef(false);
+  const lastViewRef = useRef(view);
+  useEffect(() => {
+    const previous = lastViewRef.current;
+    lastViewRef.current = view;
+    if (view === "dashboard") setFromOverview(false);
+    else if (sidebarNavRef.current) setFromOverview(false);
+    else if (previous === "dashboard") setFromOverview(true);
+    sidebarNavRef.current = false;
+  }, [view, activeRun]);
+  const viaSidebar = useCallback(<A extends unknown[]>(fn: (...args: A) => void) => {
+    return (...args: A) => {
+      sidebarNavRef.current = true;
+      fn(...args);
+    };
+  }, []);
+
   const selectRun = useCallback((name: string) => {
     navigatedRef.current = true;
     setActiveRun(name);
@@ -558,35 +579,35 @@ export default function App() {
           settingsActive={view === "settings"}
           labActive={view === "lab"}
           cvesActive={view === "cves"}
-          onCves={() => {
+          onCves={viaSidebar(() => {
             setSelectedId(null);
             userSetView("cves");
-          }}
+          })}
           dashboardActive={view === "dashboard"}
           onDashboard={() => {
             setSelectedId(null);
             userSetView("dashboard");
           }}
-          onLab={() => {
+          onLab={viaSidebar(() => {
             setSelectedId(null);
             userSetView("lab");
-          }}
+          })}
           username={username}
-          onSelectRun={openRunFromList}
-          onNewScan={() => {
+          onSelectRun={viaSidebar(openRunFromList)}
+          onNewScan={viaSidebar(() => {
             setSelectedId(null);
             userSetView("launch");
-          }}
-          onSettings={() => {
+          })}
+          onSettings={viaSidebar(() => {
             setSelectedId(null);
             userSetView("settings");
-          }}
+          })}
           onLogout={() => void onForget()}
           onChanged={onRunChanged}
-          onOpenLog={(name) => {
+          onOpenLog={viaSidebar((name: string) => {
             if (name !== shownRunName || activeRun !== name) selectRun(name);
             userSetView("log");
-          }}
+          })}
           onDeleted={(name) => {
             if (name === shownRunName) onScanGone();
           }}
@@ -678,6 +699,21 @@ export default function App() {
           }
         >
           <ErrorBoundary scope="page" resetKey={`${view}:${activeRun ?? ""}:${selectedId ?? ""}`}>
+          {web && fromOverview && view !== "dashboard" && (
+            <button
+              type="button"
+              onClick={() => {
+                sidebarNavRef.current = true;
+                setSelectedId(null);
+                userSetView("dashboard");
+              }}
+              className="-mb-2 inline-flex items-center gap-1.5 rounded-md py-1 pr-2 text-[12px] text-[#888] transition-colors hover:text-white"
+              title="Back to the Overview"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Overview
+            </button>
+          )}
           {error && !run && !STANDALONE_VIEWS.has(view) && (
             web ? (
               <WebNoRunData
