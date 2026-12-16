@@ -1024,6 +1024,83 @@ def test_a_failed_attempt_comes_back_if_its_replacement_is_deleted(
     assert first in listed
 
 
+def test_a_run_deleted_while_its_exit_is_being_recorded_stays_deleted(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The process is gone a moment before its exit is written down.
+
+    Deleting in that moment used to remove the record, then the exit was
+    written into a fresh one: the deleted run came back, and the attempt it
+    had replaced stayed hidden behind it.
+    """
+    client, state = web
+    client.login()
+    jobs = state.jobs
+    go = threading.Event()
+    record = JobManager._update_job
+
+    def slow_exit_record(self: JobManager, name: str, **changes: Any) -> None:
+        if "exit_code" in changes:
+            go.wait(10)
+        record(self, name, **changes)
+
+    monkeypatch.setattr(JobManager, "_update_job", slow_exit_record)
+    _, body = client.post("/api/scans", {"targets": ["https://example.com"]})
+    run = body["run"]
+    _wait(lambda: jobs.is_active(run))
+    jobs.stop(run)
+    with jobs._lock:
+        proc = jobs._procs[run]
+    _wait(lambda: proc.poll() is not None)
+    # The process has exited but its exit is not recorded: still active.
+    assert jobs.is_active(run)
+
+    deleted: list[bool] = []
+    deleting = threading.Thread(target=lambda: deleted.append(jobs.delete(run)))
+    deleting.start()
+    time.sleep(0.3)
+    assert deleting.is_alive()  # waiting for the exit to be recorded
+    go.set()
+    deleting.join(10)
+    assert deleted == [True]
+    time.sleep(0.3)
+    assert jobs.read_job(run) is None
+    assert not (state.runs_dir / run).exists()
+    payload = client.get("/api/runs")[1]
+    listed = {r["name"] for r in payload["runs"]} | {p["name"] for p in payload["pending"]}
+    assert run not in listed
+
+
+def test_deleting_waits_for_a_finished_runs_exit_hooks(web: tuple[Client, WebState]) -> None:
+    """Teardown and harvesting run after the exit is recorded; delete waits for them."""
+    client, state = web
+    client.login()
+    jobs = state.jobs
+    release, hooked = threading.Event(), threading.Event()
+    seen: list[bool] = []
+
+    def hook(name: str) -> None:
+        hooked.set()
+        release.wait(10)
+        seen.append((state.runs_dir / name).is_dir() or jobs.read_job(name) is not None)
+
+    jobs.exit_hooks.append(hook)
+    _, body = client.post("/api/scans", {"targets": ["https://example.com"]})
+    run = body["run"]
+    _wait(lambda: jobs.is_active(run))
+    jobs.stop(run)
+    assert hooked.wait(30)
+    deleting = threading.Thread(target=jobs.delete, args=(run,))
+    deleting.start()
+    time.sleep(0.3)
+    assert deleting.is_alive()
+    release.set()
+    deleting.join(10)
+    # The hook ran on the run while it still existed; then it was deleted.
+    assert seen == [True]
+    assert jobs.read_job(run) is None
+
+
 def test_rename_shows_in_the_run_list(web: tuple[Client, WebState]) -> None:
     client, state = web
     client.login()

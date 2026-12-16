@@ -46,6 +46,8 @@ SCOPE_MODES = ("auto", "diff", "full")
 MAX_TARGETS = 100
 MAX_INSTRUCTION_CHARS = 20_000
 _RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# How long deleting waits for a just-exited scan's exit to be recorded.
+_REAP_WAIT_SECONDS = 15
 _STOP_GRACE_SECONDS = 45.0
 _LOG_TAIL_MAX_BYTES = 512 * 1024
 
@@ -254,6 +256,10 @@ class JobManager:
             directory.mkdir(parents=True, exist_ok=True)
         self.strix_command = strix_command or _default_strix_command()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        # Set once a scan's exit is written down and its exit hooks have run.
+        # Until then the scan still counts as running, and deleting it waits:
+        # see _reap.
+        self._reaped: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
         # Set by the research lab. ``preparer(name, lab, start)`` brings the
         # run's deployments up and then calls ``start`` (or fails the job);
@@ -288,9 +294,13 @@ class JobManager:
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         tmp.replace(path)
 
-    def _update_job(self, name: str, **changes: Any) -> None:
+    def _update_job(self, name: str, *, create: bool = True, **changes: Any) -> None:
+        """Change a run's record; with ``create=False``, only one that still exists."""
         with self._lock:
-            data = self.read_job(name) or {"run_name": name}
+            data = self.read_job(name)
+            if data is None and not create:
+                return
+            data = data or {"run_name": name}
             data.update(changes)
             self._write_job(name, data)
 
@@ -322,7 +332,10 @@ class JobManager:
         with self._lock:
             proc = self._procs.get(name)
         if proc is not None:
-            return proc.poll() is None
+            # Held until its exit is recorded, not just until the process is
+            # gone: in between, its record still says running and a delete
+            # would race the exit being written into it.
+            return True
         pid = job.get("pid") if job else None
         return bool(
             job and job.get("state") in {"starting", "running", "stopping"}
@@ -661,6 +674,7 @@ class JobManager:
             raise LaunchError(message) from exc
         with self._lock:
             self._procs[name] = proc
+            self._reaped[name] = threading.Event()
         self._update_job(name, pid=proc.pid, state="running")
         threading.Thread(target=self._reap, args=(name, proc), daemon=True).start()
         logger.info("launched scan %s (pid %d)", name, proc.pid)
@@ -674,7 +688,8 @@ class JobManager:
                 if job.get("state") == "stopping"
                 else ("exited" if code in (0, 2) else "failed")
             )
-            self._update_job(name, state=state, exit_code=code, ended_at=_now_iso())
+            # A run deleted meanwhile stays deleted: no record is made for it.
+            self._update_job(name, create=False, state=state, exit_code=code, ended_at=_now_iso())
         except Exception:
             # The record could not be written (a full disk, say). The hooks
             # still run: the lab app comes down and the goals see the exit.
@@ -684,7 +699,13 @@ class JobManager:
                 if self._procs.get(name) is proc:
                     self._procs.pop(name, None)
         logger.info("scan %s exited with %s", name, code)
-        self._run_exit_hooks(name)
+        try:
+            self._run_exit_hooks(name)
+        finally:
+            with self._lock:
+                done = self._reaped.pop(name, None)
+            if done is not None:
+                done.set()
 
     def _run_exit_hooks(self, name: str) -> None:
         for hook in list(self.exit_hooks):
@@ -726,6 +747,14 @@ class JobManager:
     def delete(self, name: str) -> bool:
         if not valid_run_name(name):
             return False
+        with self._lock:
+            reaping = self._reaped.get(name)
+            proc = self._procs.get(name)
+        if reaping is not None and (proc is None or proc.poll() is not None):
+            # The process is gone and its exit is being written down, or its
+            # exit hooks (lab teardown, findings harvest) are running: wait
+            # for that rather than race it. Normally milliseconds.
+            reaping.wait(_REAP_WAIT_SECONDS)
         if self.is_active(name):
             raise LaunchError("Stop the run before deleting it.")
         removed = False
