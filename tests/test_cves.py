@@ -1293,19 +1293,13 @@ def test_proof_of_concept_repos_are_asked_for_once(
     tracker.db.store([{"cve": "CVE-2021-44228", "published": "2021-12-10"}])
     asked = []
 
-    def finder(cve: str) -> list[dict[str, Any]]:
+    def finder(cve: str, **_: Any) -> dict[str, Any]:
         asked.append(cve)
-        return [
-            {
-                "name": "a/one",
-                "url": "https://github.com/a/one",
-                "stars": 4,
-                "created": "2021-12-11",
-            }
-        ]
+        repo = {"name": "a/one", "url": "https://github.com/a/one", "stars": 4}
+        return {"repos": [repo], "files": [], "notes": [], "complete": True}
 
     monkeypatch.setattr(cves, "enabled", lambda: True)
-    monkeypatch.setattr(cves, "fetch_pocs_for", finder)
+    monkeypatch.setattr(cves.exploit_index, "lookup", finder)
 
     first = tracker.exploits("CVE-2021-44228")
     second = tracker.exploits("CVE-2021-44228")
@@ -1325,7 +1319,7 @@ def test_offline_says_it_did_not_look_rather_than_nobody_wrote_one(
 
     found = tracker.exploits("CVE-2021-44228")
 
-    assert found["pocs"] == {"repos": [], "fetched": "", "asked": False}
+    assert found["pocs"] == {"repos": [], "files": [], "notes": [], "fetched": "", "asked": False}
 
 
 def test_a_lookup_that_fails_is_not_cached_as_nothing_found(
@@ -1335,16 +1329,20 @@ def test_a_lookup_that_fails_is_not_cached_as_nothing_found(
     tracker.db.store([{"cve": "CVE-2021-44228", "published": "2021-12-10"}])
     monkeypatch.setattr(cves, "enabled", lambda: True)
 
-    def broken(_cve: str) -> list[dict[str, Any]]:
-        raise OSError("the index is down")
+    def broken(_cve: str, **_: Any) -> dict[str, Any]:
+        return {"repos": [], "files": [], "notes": ["PoC-in-GitHub unreachable"],
+                "complete": False}  # fmt: skip
 
-    monkeypatch.setattr(cves, "fetch_pocs_for", broken)
-    assert tracker.exploits("CVE-2021-44228")["pocs"]["asked"] is False
+    monkeypatch.setattr(cves.exploit_index, "lookup", broken)
+    down = tracker.exploits("CVE-2021-44228")["pocs"]
+    assert down["asked"] is False
+    assert down["notes"] == ["PoC-in-GitHub unreachable"]
 
+    repo = {"name": "a/one", "url": "https://github.com/a/one", "stars": 1}
     monkeypatch.setattr(
-        cves,
-        "fetch_pocs_for",
-        lambda _cve: [{"name": "a/one", "url": "https://github.com/a/one", "stars": 1}],
+        cves.exploit_index,
+        "lookup",
+        lambda _cve, **_: {"repos": [repo], "files": [], "notes": [], "complete": True},
     )
     assert len(tracker.exploits("CVE-2021-44228")["pocs"]["repos"]) == 1
 

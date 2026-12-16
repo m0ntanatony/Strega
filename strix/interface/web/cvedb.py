@@ -125,6 +125,22 @@ CREATE TABLE IF NOT EXISTS epss (
 );
 CREATE INDEX IF NOT EXISTS epss_by_score ON epss (score);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+-- Published exploits from the curated indexes (Exploit-DB, Metasploit,
+-- Vulhub), replaced source by source once a day. See exploit_index.
+CREATE TABLE IF NOT EXISTS exploits (
+    cve       TEXT NOT NULL,
+    source    TEXT NOT NULL,
+    ref       TEXT NOT NULL,
+    title     TEXT,
+    url       TEXT,
+    raw       TEXT,
+    kind      TEXT,
+    rank      INTEGER,
+    published TEXT,
+    PRIMARY KEY (cve, source, ref)
+) WITHOUT ROWID;
+-- Every CVE with at least one proof-of-concept repository on GitHub.
+CREATE TABLE IF NOT EXISTS poc_index (cve TEXT PRIMARY KEY) WITHOUT ROWID;
 """
 
 # Columns the list view needs, plus the three badges, in one query.
@@ -132,7 +148,9 @@ _LIST_COLUMNS = """
     c.cve, c.published, c.severity, c.score, c.vendor,
     substr(c.description, 1, 400) AS description,
     (k.cve IS NOT NULL) AS kev, (n.cve IS NOT NULL) AS nuclei,
-    e.score AS epss_score, e.percentile AS epss_percentile
+    e.score AS epss_score, e.percentile AS epss_percentile,
+    EXISTS (SELECT 1 FROM exploits x WHERE x.cve = c.cve) AS exploit,
+    EXISTS (SELECT 1 FROM poc_index p WHERE p.cve = c.cve) AS poc
 """
 _LIST_JOINS = """
     LEFT JOIN kev k ON k.cve = c.cve
@@ -396,19 +414,66 @@ class CveDb:
         if not found:
             return None
         try:
-            repos = json.loads(found[0] or "[]")
+            held = json.loads(found[0] or "[]")
         except ValueError:
             return None
-        return {"repos": repos if isinstance(repos, list) else [], "fetched": found[1] or ""}
+        if isinstance(held, dict):
+            # What exploit_index.lookup answers: repositories, files and notes.
+            return {**held, "fetched": found[1] or ""}
+        # An answer from before there was more than one source: shown, but
+        # asked again at once (version 1 is always stale).
+        return {"repos": held if isinstance(held, list) else [], "files": [], "notes": [],
+                "v": 1, "fetched": found[1] or ""}  # fmt: skip
 
-    def store_pocs(self, cve: str, repos: list[dict[str, Any]], *, when: str) -> None:
+    def store_pocs(
+        self, cve: str, repos: list[dict[str, Any]] | dict[str, Any], *, when: str
+    ) -> None:
+        found = repos if isinstance(repos, dict) else {"repos": repos, "files": [], "notes": []}
         self._wrote()
         db = self._connect()
         with self._lock, db:
             db.execute(
                 "INSERT OR REPLACE INTO pocs (cve, found, fetched) VALUES (?, ?, ?)",
-                (cve, json.dumps(repos), when),
+                (cve, json.dumps({**found, "v": 2}), when),
             )
+
+    def replace_exploits(self, source: str, rows: list[dict[str, Any]]) -> int:
+        """Swap in one curated index's rows (see exploit_index)."""
+        fields = ("cve", "source", "ref", "title", "url", "raw", "kind", "rank", "published")
+        values = [tuple(row.get(f) for f in fields) for row in rows if row.get("source") == source]
+        self._wrote()
+        db = self._connect()
+        with self._lock, db:
+            db.execute("DELETE FROM exploits WHERE source = ?", (source,))
+            db.executemany(
+                "INSERT OR REPLACE INTO exploits (cve, source, ref, title, url, raw, kind, rank, "
+                "published) VALUES (?,?,?,?,?,?,?,?,?)",
+                values,
+            )
+        return len(values)
+
+    def exploits_for(self, cve: str) -> list[dict[str, Any]]:
+        with self._reader() as db:
+            rows = db.execute(
+                "SELECT source, ref, title, url, raw, kind, rank, published FROM exploits "
+                "WHERE cve = ?",
+                (cve,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def replace_poc_index(self, cves: Iterable[str]) -> int:
+        rows = sorted({(str(c).upper(),) for c in cves})
+        self._wrote()
+        db = self._connect()
+        with self._lock, db:
+            db.execute("DELETE FROM poc_index")
+            db.executemany("INSERT OR IGNORE INTO poc_index (cve) VALUES (?)", rows)
+        return len(rows)
+
+    def in_poc_index(self, cve: str) -> bool:
+        with self._reader() as db:
+            found = db.execute("SELECT 1 FROM poc_index WHERE cve = ?", (cve,)).fetchone()
+        return found is not None
 
     def store_epss(self, scores: dict[str, dict[str, float]]) -> int:
         """Add or update a handful of scores."""
@@ -594,10 +659,12 @@ class Where:
         kev: bool = False,
         ransomware: bool = False,
         nuclei: bool = False,
+        exploit: bool = False,
         since: str = "",
         min_score: float = 0.0,
         min_epss: float = 0.0,
     ) -> None:
+        self.exploit = bool(exploit)
         self.text = " ".join(str(text or "").split())
         self.vendor = _name(vendor)
         self.product = _name(product)
@@ -658,6 +725,10 @@ class Where:
             clauses.append("c.cve IN (SELECT cve FROM kev)")
         if self.nuclei:
             clauses.append("c.cve IN (SELECT cve FROM nuclei)")
+        if self.exploit:
+            clauses.append(
+                "c.cve IN (SELECT cve FROM exploits UNION SELECT cve FROM poc_index)"
+            )
         if self.min_epss > 0:
             clauses.append("c.cve IN (SELECT cve FROM epss WHERE score >= ?)")
             args.append(self.min_epss)
@@ -784,4 +855,6 @@ def _list_row(row: sqlite3.Row) -> dict[str, Any]:
     data["epss"] = {"score": score, "percentile": percentile} if score is not None else None
     data["kev"] = bool(data["kev"])
     data["nuclei"] = bool(data["nuclei"])
+    data["exploit"] = bool(data.get("exploit"))
+    data["poc"] = bool(data.get("poc"))
     return data

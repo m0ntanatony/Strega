@@ -30,8 +30,8 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web import cvedb, nvdfeeds, vendors
-from strix.interface.web.feeds import _get_json, enabled, fetch_pocs_for
+from strix.interface.web import cvedb, exploit_index, nvdfeeds, vendors
+from strix.interface.web.feeds import _get_json, enabled
 
 
 if TYPE_CHECKING:
@@ -348,10 +348,12 @@ class Query:
         kev: bool = False,
         ransomware: bool = False,
         nuclei: bool = False,
+        exploit: bool = False,
         since: str = "",
         min_score: float = 0.0,
         min_epss: float = 0.0,
     ) -> None:
+        self.exploit = bool(exploit)
         self.text = " ".join(str(text or "").split())[:200]
         self.vendor = str(vendor or "")
         self.product = str(product or "")
@@ -376,7 +378,7 @@ class Query:
         return bool(
             self.text or self.vendor or self.product or self.severity or self.cwe or self.days
             or self.kev or self.ransomware or self.nuclei or self.since or self.min_score
-            or self.min_epss
+            or self.min_epss or self.exploit
         )  # fmt: skip
 
     def where(self) -> cvedb.Where:
@@ -394,6 +396,7 @@ class Query:
             kev=self.kev,
             ransomware=self.ransomware,
             nuclei=self.nuclei,
+            exploit=self.exploit,
             since=since,
             min_score=self.min_score,
             min_epss=self.min_epss,
@@ -492,6 +495,12 @@ class CveSync:
             logger.warning("Could not load EPSS: %s", exc)
             failures.append(f"epss: {exc}")
 
+        if exploit_index.due(self.db) and not self._stop.is_set():
+            # Its own daily schedule, and its own failures: an Exploit-DB
+            # outage is not an NVD sync failure.
+            self._set(current="exploit indexes")
+            exploit_index.load_all(self.db, token=exploit_index.github_token())
+
         now = datetime.now(UTC).isoformat(timespec="seconds")
         if not failures:
             if rebuild:
@@ -562,18 +571,21 @@ class CveTracker:
     def exploits(self, raw: Any) -> dict[str, Any]:
         """What somebody has already written for this CVE.
 
-        Three different things, and the difference matters when the 1-lab is
+        Four different things, and the difference matters when the 1-lab is
         deciding how to reproduce one:
 
         * a **nuclei template** -- a check that has been reviewed and is known
           to run, but which usually only proves the version is affected;
-        * **proof-of-concept repositories** -- somebody's working exploit,
-          of wildly varying quality, best read before writing another;
-        * **references NVD itself tagged as an exploit** -- the advisory's own
-          pointer, normally the most reliable of the three.
+        * **curated exploits** -- Metasploit modules (ranked for reliability),
+          Exploit-DB entries (some verified) and Vulhub environments (the
+          vulnerable version, ready to run);
+        * **proof-of-concept repositories and files** on GitHub -- somebody's
+          working exploit, of wildly varying quality, best read before writing
+          another;
+        * **references NVD itself tagged as an exploit**.
 
-        The repository list is asked once per CVE and then remembered, "none
-        found" included, so opening the same CVE again costs nothing.
+        GitHub is asked once per CVE and the answer remembered for a week,
+        "none found" included, so opening the same CVE again costs nothing.
         """
         cve = clean_cve(raw)
         template = self.db.nuclei_path(cve)
@@ -586,26 +598,27 @@ class CveTracker:
         return {
             "cve": cve,
             "nuclei": _template(template),
+            "curated": exploit_index.curated(self.db.exploits_for(cve)),
             "pocs": self._pocs(cve),
             "references": tagged[:20],
         }
 
     def _pocs(self, cve: str) -> dict[str, Any]:
         held = self.db.pocs_for(cve)
-        fresh_enough = held is not None and not _stale(held.get("fetched"), POC_DAYS)
-        if fresh_enough and held is not None:
-            return {"repos": held["repos"], "fetched": held["fetched"], "asked": True}
+        current = held is not None and held.get("v") == 2
+        if current and held is not None and not _stale(held.get("fetched"), POC_DAYS):
+            return {**_shown(held), "fetched": held["fetched"], "asked": True}
         if not enabled():
             # Offline: say so rather than claiming nobody has written one.
-            return {"repos": (held or {}).get("repos", []), "fetched": "", "asked": False}
-        try:
-            repos = fetch_pocs_for(cve)
-        except (OSError, ValueError) as exc:
-            logger.debug("PoC lookup failed for %s: %s", cve, exc)
-            return {"repos": (held or {}).get("repos", []), "fetched": "", "asked": False}
+            return {**_shown(held or {}), "fetched": "", "asked": False}
+        found = exploit_index.lookup(cve, token=exploit_index.github_token())
+        if not found.get("complete") and not found["repos"]:
+            # The index could not be asked: that is not "nobody wrote one", so
+            # nothing is remembered and the last good answer stays on show.
+            return {**_shown(held or {}), "notes": found["notes"], "fetched": "", "asked": False}
         when = datetime.now(UTC).isoformat(timespec="seconds")
-        self.db.store_pocs(cve, repos, when=when)
-        return {"repos": repos, "fetched": when, "asked": True}
+        self.db.store_pocs(cve, found, when=when)
+        return {**_shown(found), "fetched": when, "asked": True}
 
     def osv_fresh(self, raw: Any) -> bool:
         """Would :meth:`osv` answer from what is stored, without asking OSV?"""
@@ -703,6 +716,14 @@ class CveTracker:
             "advisory": str(osv.get("id") or record.get("cve") or ""),
             "alternatives": fixes[1:],
         }
+
+
+def _shown(held: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "repos": list(held.get("repos") or []),
+        "files": list(held.get("files") or []),
+        "notes": list(held.get("notes") or []),
+    }
 
 
 def _subject_first(affected: list[dict[str, str]], vendor: str) -> list[dict[str, str]]:

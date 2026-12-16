@@ -11,6 +11,7 @@ import {
   Loader2,
   Search,
   SlidersHorizontal,
+  Swords,
   ShieldAlert,
   X,
   Zap,
@@ -35,6 +36,7 @@ import {
   type CveOneDay,
   type CveRow,
   type CveSyncStatus,
+  type CuratedExploit,
   type FeedPayload,
 } from "@/data/serverSource";
 import { Globe } from "@/components/web/Globe";
@@ -258,6 +260,10 @@ function Browse({
           <Toggle on={Boolean(filters.nuclei)} onClick={() => set({ nuclei: !filters.nuclei })}>
             <Zap className="h-3 w-3" aria-hidden="true" />
             Has nuclei template
+          </Toggle>
+          <Toggle on={Boolean(filters.exploit)} onClick={() => set({ exploit: !filters.exploit })}>
+            <Swords className="h-3 w-3" aria-hidden="true" />
+            Has public exploit
           </Toggle>
           <button
             type="button"
@@ -511,6 +517,20 @@ function Row({
               nuclei
             </Tag>
           )}
+          {(row.exploit || row.poc) && (
+            <Tag
+              tone="rose"
+              icon={Swords}
+              onClick={filter({ exploit: true })}
+              title={
+                row.exploit
+                  ? "In Exploit-DB, Metasploit or Vulhub. Only CVEs with a public exploit"
+                  : "A proof-of-concept repository on GitHub. Only CVEs with a public exploit"
+              }
+            >
+              {row.exploit ? "exploit" : "PoC"}
+            </Tag>
+          )}
         </span>
       </div>
     </li>
@@ -621,6 +641,7 @@ function activeChips(f: CveFilters): { key: string; label: string; clear: CveFil
   if (f.kev) chips.push({ key: "kev", label: "known exploited", clear: { kev: false } });
   if (f.ransomware) chips.push({ key: "ransomware", label: "ransomware", clear: { ransomware: false } });
   if (f.nuclei) chips.push({ key: "nuclei", label: "nuclei template", clear: { nuclei: false } });
+  if (f.exploit) chips.push({ key: "exploit", label: "public exploit", clear: { exploit: false } });
   if (f.product) chips.push({ key: "product", label: `product: ${f.product}`, clear: { product: "" } });
   if (f.vendor) chips.push({ key: "vendor", label: `vendor: ${f.vendor}`, clear: { vendor: "" } });
   if (f.version) chips.push({ key: "version", label: `version ${f.version}`, clear: { version: "" } });
@@ -1387,11 +1408,13 @@ function OneDay({ cve, onOpenRun }: { cve: CveDetail; onOpenRun: (run: string) =
 function ExploitsCard({ cve }: { cve: string }) {
   const [found, setFound] = useState<CveExploits | null>(null);
   const [failed, setFailed] = useState(false);
+  const [allRepos, setAllRepos] = useState(false);
 
   useEffect(() => {
     let live = true;
     setFound(null);
     setFailed(false);
+    setAllRepos(false);
     void fetchCveExploits(cve)
       .then((data) => live && setFound(data))
       .catch(() => live && setFailed(true));
@@ -1401,48 +1424,107 @@ function ExploitsCard({ cve }: { cve: string }) {
   }, [cve]);
 
   if (failed) return null;
+  const curated = found?.curated ?? [];
   const repos = found?.pocs.repos ?? [];
+  const files = found?.pocs.files ?? [];
+  const notes = found?.pocs.notes ?? [];
+  const shownRepos = allRepos ? repos : repos.slice(0, 10);
   const nothing =
-    found !== null && !found.nuclei && !repos.length && !found.references.length;
+    found !== null &&
+    !found.nuclei &&
+    !curated.length &&
+    !repos.length &&
+    !files.length &&
+    !found.references.length;
+  const count = curated.length + repos.length + files.length + (found?.nuclei ? 1 : 0);
 
   return (
-    <Card title="Exploits and templates">
-      {found === null && <p className="text-xs text-[#777]">Looking…</p>}
+    <Card title={found && count ? `Exploits and templates · ${count}` : "Exploits and templates"}>
+      {found === null && <p className="text-xs text-[#777]">Looking in Exploit-DB, Metasploit, Vulhub and GitHub…</p>}
 
-      {found?.nuclei && (
-        <a
-          href={found.nuclei.url}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="flex items-center gap-2 rounded-lg border border-white/[0.08] px-3 py-2 text-xs text-[#bbb] transition-colors hover:border-white/20 hover:text-white"
-        >
-          <Zap className="h-3.5 w-3.5 flex-shrink-0 text-sky-300" aria-hidden="true" />
-          <span className="flex-1 truncate font-mono text-[11px]">
-            {found.nuclei.path || "nuclei-templates"}
-          </span>
-          <span className="text-[10px] text-[#666]">a check that already runs</span>
-        </a>
+      {(found?.nuclei || curated.length > 0) && (
+        <div className="space-y-1.5">
+          {found?.nuclei && (
+            <ExploitRow
+              href={found.nuclei.url}
+              icon={<Zap className="h-3.5 w-3.5 flex-shrink-0 text-sky-300" aria-hidden="true" />}
+              source="nuclei"
+              title={found.nuclei.path || "nuclei-templates"}
+              note="a check that already runs"
+            />
+          )}
+          {curated.map((entry) => (
+            <ExploitRow
+              key={`${entry.source}:${entry.ref}`}
+              href={entry.url}
+              icon={<Swords className="h-3.5 w-3.5 flex-shrink-0 text-rose-300" aria-hidden="true" />}
+              source={CURATED_SOURCE[entry.source]}
+              title={entry.title}
+              note={curatedNote(entry)}
+              strong={
+                (entry.source === "metasploit" && entry.rank >= 500) ||
+                entry.source === "vulhub" ||
+                entry.rank_label === "verified"
+              }
+            />
+          ))}
+        </div>
       )}
 
       {repos.length > 0 && (
-        <div className="mt-3 space-y-1.5">
-          <p className="text-[11px] text-[#666]">
-            Published proof of concept{repos.length === 1 ? "" : "s"}, most-starred first. Somebody
-            else&rsquo;s code: read it before running it.
+        <div className="mt-3 space-y-0.5">
+          <p className="mb-1 text-[11px] text-[#666]">
+            {repos.length}
+            {repos.length >= 100 ? "+" : ""} proof-of-concept repositor{repos.length === 1 ? "y" : "ies"} on
+            GitHub, the ones written for this CVE first, then by stars. Somebody else&rsquo;s code:
+            read it before running it.
           </p>
-          {repos.slice(0, 8).map((repo) => (
+          {shownRepos.map((repo) => (
             <a
               key={repo.url}
               href={repo.url}
               target="_blank"
               rel="noreferrer noopener"
+              title={repo.summary || repo.name}
               className="flex items-baseline gap-2 rounded px-1.5 py-1 text-xs text-[#bbb] transition-colors hover:bg-white/[0.04] hover:text-white"
             >
-              <span className="font-mono text-[11px]">{repo.name}</span>
+              <span className="shrink-0 font-mono text-[11px]">{repo.name}</span>
               {repo.stars > 0 && (
-                <span className="tabular-nums text-[10px] text-[#777]">★ {repo.stars}</span>
+                <span className="shrink-0 tabular-nums text-[10px] text-[#777]">★ {repo.stars}</span>
               )}
-              <span className="ml-auto flex-shrink-0 text-[10px] text-[#666]">{repo.created}</span>
+              <span className="min-w-0 flex-1 truncate text-[10px] text-[#666]">{repo.summary}</span>
+              <span className="shrink-0 text-[10px] tabular-nums text-[#555]">
+                {repo.pushed || repo.created}
+              </span>
+            </a>
+          ))}
+          {repos.length > 10 && (
+            <button
+              type="button"
+              onClick={() => setAllRepos((v) => !v)}
+              className="px-1.5 pt-1 text-[11px] text-[#888] transition-colors hover:text-white"
+            >
+              {allRepos ? "Show fewer" : `Show all ${repos.length}`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {files.length > 0 && (
+        <div className="mt-3 space-y-0.5">
+          <p className="mb-1 text-[11px] text-[#666]">
+            Exploit files inside other repositories, found by GitHub code search.
+          </p>
+          {files.map((file) => (
+            <a
+              key={file.url}
+              href={file.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="flex items-baseline gap-2 rounded px-1.5 py-1 text-[11px] text-[#bbb] transition-colors hover:bg-white/[0.04] hover:text-white"
+            >
+              <span className="shrink-0 font-mono text-[#999]">{file.repo}</span>
+              <span className="min-w-0 truncate font-mono">{file.path}</span>
             </a>
           ))}
         </div>
@@ -1468,11 +1550,62 @@ function ExploitsCard({ cve }: { cve: string }) {
       {nothing && (
         <p className="text-xs text-[#777]">
           {found?.pocs.asked
-            ? "No template, no published proof of concept, and no exploit link in the advisory. A reproduction here starts from the patch."
-            : "Nothing stored, and the lookup could not run — outbound feeds are off, or the index was unreachable."}
+            ? "No template, no exploit in Exploit-DB, Metasploit or Vulhub, no proof of concept on GitHub, and no exploit link in the advisory. A reproduction here starts from the patch."
+            : "Nothing stored, and the lookup could not run — outbound feeds are off, or GitHub was unreachable."}
         </p>
       )}
+      {notes.length > 0 && (
+        <p className="mt-3 text-[10px] text-[#666]">Not asked this time: {notes.join("; ")}.</p>
+      )}
     </Card>
+  );
+}
+
+const CURATED_SOURCE: Record<CuratedExploit["source"], string> = {
+  metasploit: "Metasploit",
+  exploitdb: "Exploit-DB",
+  vulhub: "Vulhub",
+};
+
+function curatedNote(entry: CuratedExploit): string {
+  if (entry.source === "metasploit") {
+    return [entry.rank_label && `${entry.rank_label} rank`, entry.kind].filter(Boolean).join(" · ");
+  }
+  if (entry.source === "vulhub") return "vulnerable version, ready to run";
+  return [entry.rank_label, entry.kind, entry.published].filter(Boolean).join(" · ");
+}
+
+function ExploitRow({
+  href,
+  icon,
+  source,
+  title,
+  note,
+  strong = false,
+}: {
+  href: string;
+  icon: React.ReactNode;
+  source: string;
+  title: string;
+  note: string;
+  strong?: boolean;
+}) {
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer noopener"
+      title={title}
+      className={cn(
+        "flex items-center gap-2 rounded-lg border px-3 py-2 text-xs transition-colors hover:border-white/20 hover:text-white",
+        strong ? "border-white/[0.12] text-[#ddd]" : "border-white/[0.06] text-[#aaa]"
+      )}
+    >
+      {icon}
+      <span className="w-[74px] shrink-0 text-[10px] uppercase tracking-wide text-[#777]">{source}</span>
+      <span className="min-w-0 flex-1 truncate text-[11px]">{title}</span>
+      <span className="shrink-0 text-[10px] text-[#666]">{note}</span>
+    </a>
   );
 }
 

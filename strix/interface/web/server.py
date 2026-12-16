@@ -1554,6 +1554,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                         kev=first("kev") == "1",
                         ransomware=first("ransomware") == "1",
                         nuclei=first("nuclei") == "1",
+                        exploit=first("exploit") == "1",
                         since=first("since"),
                         min_score=float(first("min_score", "0") or 0),
                         min_epss=float(first("min_epss", "0") or 0),

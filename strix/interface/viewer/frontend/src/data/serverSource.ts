@@ -903,6 +903,10 @@ export interface CveRow {
   vendor: string;
   kev: boolean;
   nuclei: boolean;
+  /** In Exploit-DB, Metasploit or Vulhub. */
+  exploit?: boolean;
+  /** At least one proof-of-concept repository on GitHub. */
+  poc?: boolean;
   epss: CveEpss | null;
 }
 
@@ -981,6 +985,8 @@ export interface CveFilters {
   kev?: boolean;
   ransomware?: boolean;
   nuclei?: boolean;
+  /** Any published exploit: curated indexes or a GitHub PoC. */
+  exploit?: boolean;
   since?: string;
   minScore?: number;
   minEpss?: number;
@@ -1005,6 +1011,7 @@ export async function searchCves(f: CveFilters): Promise<{ total: number; rows: 
   put("kev", f.kev);
   put("ransomware", f.ransomware);
   put("nuclei", f.nuclei);
+  put("exploit", f.exploit);
   put("since", f.since);
   put("min_score", f.minScore);
   put("min_epss", f.minEpss);
@@ -1043,11 +1050,38 @@ export async function fetchCveHunt(cve: string): Promise<CveHunt | null> {
 }
 
 /** Every hunt still going, whoever started it and whenever. */
+export interface CuratedExploit {
+  source: "metasploit" | "exploitdb" | "vulhub";
+  ref: string;
+  title: string;
+  url: string;
+  raw: string;
+  kind: string;
+  rank: number;
+  rank_label?: string;
+  published: string;
+}
+
+export interface PocRepo {
+  name: string;
+  url: string;
+  summary: string;
+  stars: number;
+  created: string;
+  pushed: string;
+  sources?: string[];
+}
+
 export interface CveExploits {
   cve: string;
   nuclei: { path: string; url: string } | null;
+  curated: CuratedExploit[];
   pocs: {
-    repos: { name: string; url: string; summary: string; stars: number; created: string; pushed: string }[];
+    repos: PocRepo[];
+    /** Exploit files inside other repositories (GitHub code search, with a token). */
+    files: { repo: string; path: string; url: string }[];
+    /** Sources that could not be asked this time. */
+    notes: string[];
     fetched: string;
     /** False when the lookup did not happen: offline, or the index was down. */
     asked: boolean;
