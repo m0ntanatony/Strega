@@ -123,6 +123,13 @@ export default function LabResearchPanel({
             },
           },
         });
+      } else if (typeof res.data.run === "string" && typeof res.data.project === "string") {
+        const project = res.data.project;
+        setNotice({
+          kind: "ok",
+          text: `Started a 0-day hunt in ${String(res.data.project_name || "the project")}.`,
+          open: { label: "Open the project", go: () => onOpenProject?.(project) },
+        });
       } else if (campaign?.project) {
         const project = campaign.project;
         setNotice({
@@ -553,7 +560,7 @@ function CandidateCard({
             className="inline-flex items-center gap-2 rounded-lg bg-white px-3 py-1.5 text-[13px] font-medium text-black transition-opacity hover:opacity-90 disabled:opacity-40"
           >
             {working ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FlaskConical className="h-3.5 w-3.5" />}
-            {oneDay ? "Hunt this" : "Start a campaign"}
+            {oneDay ? "Hunt this" : "Start a 0-day hunt"}
           </button>
           {candidate.project && candidate.testing && candidate.testing.mode !== "once" && (
             <button

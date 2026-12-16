@@ -305,11 +305,25 @@ class WebState:
     def approve_candidate(
         self, candidate: dict[str, Any], options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Start what a suggestion proposes: a 1-day hunt, or a 0-day campaign."""
+        """Start what a suggestion proposes: a 1-day hunt, or one 0-day run.
+
+        One run, not a phased campaign (a map run, a run per area, a verify
+        run): a suggestion is one hunt, and the operator who wants phases
+        starts them from the project.
+        """
         if candidate.get("kind") == "one_day":
             return {"hunt": self.hunts.start(candidate["cve"])}
         project, _created = cve_lab.ensure_project(self.lab, candidate["repo"])
-        return {"campaign": self.campaigns.start(project["id"], dict(options or {}))}
+        opts = dict(options or {})
+        run = self.lab.launch_zero_day(
+            project["id"],
+            {
+                "ref": str(opts.get("ref") or ""),
+                "focus": str(opts.get("focus") or "")[:4000],
+                "max_budget_usd": opts.get("max_budget_usd"),
+            },
+        )
+        return {"run": run, "project": project["id"], "project_name": project["name"]}
 
     def _hunted(self) -> set[str]:
         """CVEs and repositories the lab has already been pointed at.

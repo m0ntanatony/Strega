@@ -82,6 +82,8 @@ import { inputClass } from "@/components/web/LaunchScanView";
 import { cn } from "@/lib/utils";
 import { Badge, DiskWarning, formatBytes } from "./LabView";
 
+const PHASED_KEY = "strega.lab.phased";
+
 type Tab = "setup" | "one_day" | "zero_day" | "watch" | "runs";
 const TAB_IDS: readonly Tab[] = ["setup", "one_day", "zero_day", "watch", "runs"];
 
@@ -1648,7 +1650,23 @@ function ZeroDayTab({
   const [budget, setBudget] = useState("25");
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [phased, setPhased] = useState(true);
+  // One run by default: phases start a map run, a run per area and a verify
+  // run. Ticking the box is remembered, as is unticking it.
+  const [phased, setPhasedState] = useState(() => {
+    try {
+      return window.localStorage.getItem(PHASED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const setPhased = (on: boolean) => {
+    setPhasedState(on);
+    try {
+      window.localStorage.setItem(PHASED_KEY, on ? "1" : "0");
+    } catch {
+      /* private mode: the choice lasts this page only */
+    }
+  };
   const [parallel, setParallel] = useState("3");
   const [campaigns, setCampaigns] = useState<LabCampaign[]>([]);
 
@@ -1704,10 +1722,10 @@ function ZeroDayTab({
         <label className="flex items-start gap-2 text-[13px] text-[#ddd]">
           <input type="checkbox" checked={phased} onChange={(e) => setPhased(e.target.checked)} className="mt-0.5" />
           <span>
-            Run it in phases
+            Run it in phases (several runs)
             <span className="block text-[12px] text-[#777]">
-              One cheap run maps the attack surface, then one run per area reviews it in parallel, then the exploits
-              are re-run. A single deep run over a large project is a lottery; this is not. The campaign belongs to the
+              Off: one run. On: one cheap run maps the attack surface, then one run per area (up to 8) reviews it in
+              parallel, then one run re-runs the exploits. A single deep run over a large project is a lottery; this is not. The campaign belongs to the
               server: closing the tab does not stop it.
             </span>
           </span>

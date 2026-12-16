@@ -1101,6 +1101,31 @@ def test_deleting_waits_for_a_finished_runs_exit_hooks(web: tuple[Client, WebSta
     assert jobs.read_job(run) is None
 
 
+def test_a_zero_day_suggestion_starts_one_run_not_a_phased_campaign(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A map run, a run per area and a verify run was a crowd for one suggestion."""
+    _, state = web
+    launched: list[tuple[str, dict[str, Any]]] = []
+
+    def launch(project_id: str, body: dict[str, Any]) -> str:
+        launched.append((project_id, body))
+        return "0day-app-1"
+
+    def phased(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        pytest.fail("a suggestion started a phased campaign")
+
+    project = {"id": "p1", "name": "app"}
+    monkeypatch.setattr(cve_lab, "ensure_project", lambda _lab, _repo: (project, True))
+    monkeypatch.setattr(state.lab, "launch_zero_day", launch)
+    monkeypatch.setattr(state.campaigns, "start", phased)
+    result = state.approve_candidate(
+        {"kind": "zero_day", "repo": "https://github.com/acme/app"}, {"focus": "webhooks"}
+    )
+    assert result == {"run": "0day-app-1", "project": "p1", "project_name": "app"}
+    assert launched == [("p1", {"ref": "", "focus": "webhooks", "max_budget_usd": None})]
+
+
 def test_rename_shows_in_the_run_list(web: tuple[Client, WebState]) -> None:
     client, state = web
     client.login()
