@@ -157,6 +157,29 @@ settle. `STRIX_LAB_GOALS=0` turns this off.
 Goals are a web-UI loop: the engine only ever sees them as instructions and
 steering messages.
 
+## Not giving up
+
+Three things keep scans from stopping short:
+
+- **Revival.** The engine retries a model call that fails for a moment; it
+  cannot outlive a local model server that is down for ten minutes or a
+  provider rate-limiting for an hour. When a scan stops on one of those --
+  read from the engine's own exit reason or the last lines of its log -- the
+  server resumes it by itself after 2, then 10, then 30 minutes, at most three
+  times a day. A scan you stopped, one that completed, or one that failed for
+  any other reason is left alone, and the monthly limit (if set) postpones it.
+  While it waits it is not under Needs you.
+- **Leads survive the wind-down.** As an agent nears its turn limit it is told
+  to write every promising lead it will not finish into the coverage ledger
+  (`needs_follow_up`, with what to try next) instead of dropping it, so a
+  resume or the goals loop picks it up.
+- **Memory across scans.** A new scan of a host scanned before starts from what
+  those scans know: their findings as you triaged them (dismissed ones are not
+  carried), the surfaces they tested, and the leads they left open, newest
+  verdict first, from the last five runs. It is framed as a record, not
+  instructions. Untick **Start from what earlier scans of this target found**
+  on New scan to start clean.
+
 ## Files and Terminal: inside the scan you are looking at
 
 Two tabs on a running scan, both scoped to **that scan and nothing else**:

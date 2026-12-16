@@ -58,6 +58,7 @@ from strix.interface.web import (
     lab_docs,
     lab_routes,
     sandbox,
+    scan_memory,
     settings_store,
     stops,
 )
@@ -65,7 +66,13 @@ from strix.interface.web.attention import Attention
 from strix.interface.web.auth import SESSION_COOKIE, SESSION_TTL_SECONDS, WebAuth
 from strix.interface.web.automation import Automation
 from strix.interface.web.control import ControlUnavailableError, call_control, read_control
-from strix.interface.web.jobs import JobManager, LaunchError, LaunchRequest, valid_run_name
+from strix.interface.web.jobs import (
+    MAX_INSTRUCTION_CHARS,
+    JobManager,
+    LaunchError,
+    LaunchRequest,
+    valid_run_name,
+)
 from strix.interface.web.lab import Lab
 from strix.interface.web.lab_campaign import Campaigns
 from strix.interface.web.lab_projects import LabError
@@ -78,6 +85,7 @@ from strix.interface.web.research_harvest import Harvester
 from strix.interface.web.research_pocs import CHAINS, CLASSES, Pocs
 from strix.interface.web.research_scout import Scout
 from strix.interface.web.research_scout import policy_for as scout_policy
+from strix.interface.web.revive import Reviver
 from strix.interface.web.runcache import Encoded, EncodedCache, FileCache
 from strix.interface.web.spend import Ledger, Limit
 from strix.interface.web.transcripts import TranscriptCache
@@ -117,6 +125,8 @@ def _started_after(job: dict[str, Any] | None, end_time: Any) -> bool:
 _MAX_BODY_BYTES = 1024 * 1024
 #: A failed 1-day hunt is left alone this long before it is suggested again.
 FAILED_HUNT_RETRY_DAYS = 7
+#: Less room than this left in a task and earlier scans' memory is left out.
+MIN_MEMORY_CHARS = 500
 
 
 def _after(stamp: Any, cutoff: datetime) -> bool:
@@ -238,6 +248,11 @@ class WebState:
         # A lab run with open goals keeps its app until they settle.
         self.lab.goals_pending = self.goals.will_continue
         self.goals.settle_hooks.append(self.lab.on_scan_exit)
+        # A scan that died of a model-server outage or a rate limit is picked
+        # back up by itself, a few times, with growing waits.
+        self.reviver = Reviver(data_dir, jobs)
+        self.reviver.goals_pending = self.goals.will_continue
+        self.reviver.blocked = lambda: str(self.limit.check(self.ledger) or "")
         # The exploit feed: the only part of the UI that reaches the network.
         self.feeds = feeds.FeedService(data_dir)
         # Shells opened into running scans' sandboxes, one set per run.
@@ -260,6 +275,28 @@ class WebState:
         )
 
     # -- run helpers -----------------------------------------------------------
+
+    def remembered(self, body: dict[str, Any]) -> dict[str, Any]:
+        """A launch body with what earlier scans of the same host already know.
+
+        On unless the form says ``use_memory: false``. Only the task changes;
+        a scan that has nothing to learn from launches exactly as asked.
+        """
+        if body.get("use_memory") is False:
+            return body
+        targets = [str(t) for t in body.get("targets") or [] if isinstance(t, str)]
+        try:
+            block, runs = scan_memory.digest(self.data_dir, self.runs_dir, targets)
+        except (OSError, ValueError):
+            logger.warning("scan memory failed", exc_info=True)
+            return body
+        instruction = str(body.get("instruction") or "").strip()
+        room = MAX_INSTRUCTION_CHARS - len(instruction) - 2
+        if not block or room < MIN_MEMORY_CHARS:
+            return body
+        block = block[:room]
+        joined = f"{instruction}\n\n{block}" if instruction else block
+        return {**body, "instruction": joined, "memory_from": runs}
 
     def approve_candidate(
         self, candidate: dict[str, Any], options: dict[str, Any] | None = None
@@ -1069,7 +1106,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"instructions": build_instructions(normalized)})
             elif path == "/api/scans":
                 try:
-                    name = state.jobs.launch(LaunchRequest.from_payload(body))
+                    name = state.jobs.launch(LaunchRequest.from_payload(state.remembered(body)))
                 except LaunchError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return

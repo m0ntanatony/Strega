@@ -721,6 +721,8 @@ export interface LaunchParams {
   /** The scan is resumed until these are met with evidence (see goals.py). */
   goals?: string[];
   goal_rounds?: number | null;
+  /** Off: the scan does not hear what earlier scans of the same host found. */
+  use_memory?: boolean;
 }
 
 export async function launchScan(params: LaunchParams): Promise<ActionResult> {

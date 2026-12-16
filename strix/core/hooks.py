@@ -123,11 +123,15 @@ _ROOT_DIRECTIVES: tuple[str, ...] = (
     (
         "As the root agent, begin planning your wind-down of the whole scan: avoid "
         "starting large new lines of investigation, and keep your required objectives on "
-        "track so you can call {finish_tool} comfortably before the limit."
+        "track so you can call {finish_tool} comfortably before the limit. A promising lead "
+        "you will not finish is not dropped: record it with record_coverage, outcome "
+        "needs_follow_up, saying what to try next -- the scan can be resumed from that "
+        "ledger."
     ),
     (
         "As the root agent, prioritize wrapping up the whole scan now: stop opening new "
-        "lines of investigation, close out only what is essential, and move toward calling "
+        "lines of investigation, close out only what is essential, make sure every open "
+        "lead is in the coverage ledger as needs_follow_up, and move toward calling "
         "{finish_tool} to compile and deliver the final report."
     ),
     (
@@ -140,12 +144,14 @@ _SUBAGENT_DIRECTIVES: tuple[str, ...] = (
     (
         "As a sub-agent, begin planning your wind-down: avoid starting large new subtasks, "
         "and if you are close to a confirmed, validated vulnerability, drive it to a result "
-        "you can report."
+        "you can report. Anything promising you will not finish goes into record_coverage "
+        "as needs_follow_up, with what to try next, so it is picked up later."
     ),
     (
         "As a sub-agent, prioritize wrapping up your task now: report any confirmed, "
         "validated vulnerability, finish work that is nearly done rather than starting "
-        "anything new, and prepare to call {finish_tool}."
+        "anything new, record open leads as needs_follow_up coverage, and prepare to call "
+        "{finish_tool}."
     ),
     (
         "As a sub-agent, STOP all other work and finish immediately: report any confirmed "

@@ -2037,3 +2037,23 @@ def test_notification_channels_are_managed_and_their_secrets_kept(
     assert client.post("/api/notify/delete", {"id": channel["id"]})[0] == 200
     assert client.get("/api/notify")[1]["channels"] == []
     assert client.post("/api/notify/delete", {"id": channel["id"]})[0] == 400
+
+
+def test_a_repeat_scan_starts_from_what_earlier_scans_found(web: tuple[Client, WebState]) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "first", status="completed")  # found an XSS on example.com
+
+    status, payload = client.post(
+        "/api/scans", {"targets": ["https://example.com/app"], "instruction": "Go."}
+    )
+    assert status == 200, payload
+    request = state.jobs.read_job(payload["run"])["request"]
+    assert request["instruction"].startswith("Go.")
+    assert "WHAT EARLIER SCANS OF THIS TARGET ALREADY KNOW" in request["instruction"]
+    assert "XSS" in request["instruction"]
+
+    _, payload = client.post(
+        "/api/scans", {"targets": ["https://example.com"], "use_memory": False}
+    )
+    assert "EARLIER SCANS" not in state.jobs.read_job(payload["run"])["request"]["instruction"]

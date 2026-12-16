@@ -128,6 +128,8 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.notifier.start()
     # Auto-approval of suggestions, when the operator has turned it on.
     state.automation.start()
+    # Scans that died of a model-server outage are picked back up.
+    state.reviver.start()
     # Goals: review running scans and hand their agents the follow-up work.
     state.goals.watch()
     # The exploit feed refreshes on a timer; off with STRIX_WEB_FEEDS=0.
@@ -178,6 +180,7 @@ def run_web(argv: list[str]) -> int:  # noqa: PLR0915
     state.watcher.stop()
     state.notifier.stop()
     state.automation.stop()
+    state.reviver.stop()
     state.goals.stop()
     state.feeds.stop()
     state.cves.stop()

@@ -693,8 +693,10 @@ _COVERAGE_TOOLS: tuple[Tool, ...] = (
     list_frontier,
     waive_coverage_cell,
 )
+# The step is indented inside the docstring, and its heading has carried more
+# than a bare title; match the number and the name, up to the blank line.
 _FINISH_SCAN_COVERAGE_STEP = re.compile(
-    r"\n5\. \*\*Coverage reconciliation\.\*\*.*?(?=\n\n)", re.DOTALL
+    r"\n[ \t]*5\. \*\*Coverage reconciliation\b.*?(?=\n[ \t]*\n|\Z)", re.DOTALL
 )
 
 

@@ -53,6 +53,8 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
   const [title, setTitle] = useState("");
   const [instruction, setInstruction] = useState("");
   const [goals, setGoals] = useState("");
+  // Repeat scans start from what earlier scans of the same host found.
+  const [useMemory, setUseMemory] = useState(true);
   const [goalRounds, setGoalRounds] = useState("");
   const [mode, setMode] = useState<LaunchParams["scan_mode"]>("standard");
   const [budget, setBudget] = useState("");
@@ -125,6 +127,7 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
       skills,
       goals: goalList,
       goal_rounds: goalList.length && goalRounds.trim() ? Number(goalRounds) : null,
+      use_memory: useMemory,
       mcp_servers: mcpServers,
       run_name: runName.trim() || null,
       title: title.trim() || null,
@@ -294,6 +297,22 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
             </div>
           )}
         </Field>
+
+        <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+          <input
+            type="checkbox"
+            className="mt-1 accent-[#34d399]"
+            checked={useMemory}
+            onChange={(e) => setUseMemory(e.target.checked)}
+          />
+          <span>
+            <span className="text-white">Start from what earlier scans of this target found</span>
+            <span className="block text-xs text-[#666]">
+              Their findings (as you triaged them), the surfaces they tested, and the leads they left open go into the
+              task, so this scan builds on them instead of repeating them.
+            </span>
+          </span>
+        </label>
 
         <Field label="Skills" hint="Knowledge packs preloaded into the lead agent. Agents can also load skills on their own.">
           <SkillsPicker value={skills} onChange={setSkills} />

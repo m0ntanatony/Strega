@@ -154,6 +154,8 @@ class Attention:
             goals = run.get("goals") or {}
             open_goals = int(goals.get("total") or 0) - int(goals.get("met") or 0)
             if status in {"failed", "interrupted"}:
+                if self._reviving(run["name"]):
+                    continue  # it will be picked back up by itself
                 reason = run.get("stop_reason") or {}
                 broken.append(
                     {
@@ -192,6 +194,10 @@ class Attention:
                     }
                 )
         return _collapse(broken, "scans failed") + _collapse(gave_up, "scans gave up")
+
+    def _reviving(self, run: str) -> bool:
+        reviver = getattr(self.state, "reviver", None)
+        return bool(reviver is not None and reviver.pending(run))
 
     def _starts(self, since: datetime) -> list[dict[str, Any]]:
         """Jobs that never became a run: the scan did not even start."""
