@@ -57,7 +57,7 @@ export default function AutomationPanel() {
         <ChevronDown className={cn("h-4 w-4 text-[#777] transition-transform", open && "rotate-180")} />
       </button>
       {open && (
-        <div className="space-y-4 border-t border-white/[0.06] px-4 py-4">
+        <div className="animate-expand-in space-y-4 border-t border-white/[0.06] px-4 py-4">
           <label className="flex flex-wrap items-center gap-2 text-[13px] text-[#aaa]">
             Runs the lab starts by itself (watch, schedules, approvals) wait while
             <input

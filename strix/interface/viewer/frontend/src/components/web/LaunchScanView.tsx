@@ -331,7 +331,7 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
           Advanced options
         </button>
         {showAdvanced && (
-          <Card className="mt-3">
+          <Card className="animate-expand-in mt-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
               <Field label="Run name" hint="Optional directory name. Letters, digits, '.', '_' and '-'.">
                 <input value={runName} onChange={(e) => setRunName(e.target.value)} className={inputClass} />

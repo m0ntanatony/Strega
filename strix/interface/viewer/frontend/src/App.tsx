@@ -673,7 +673,7 @@ export default function App() {
               <div className="text-base text-white font-medium tracking-tight">Strix</div>
             </a>
             {run && !STANDALONE_VIEWS.has(view) && <LiveIndicator finished={run.finished} />}
-            <div className="ml-auto flex items-center gap-3">
+            <div className="ml-auto flex min-w-0 items-center gap-3">
               {verified && runs && !runs.locked && runs.runs.length > 0 && (
                 <RunSwitcher
                   runs={runs}
@@ -1068,16 +1068,17 @@ function RunSwitcher({
   const activeEntry = runs.runs.find((r) => r.name === activeRun);
   const current = activeEntry ? runTitle(activeEntry.target, activeEntry.name) : launchedName;
   return (
-    <div className="relative">
+    <div className="relative min-w-0">
       <button
         onClick={() => setOpen((o) => !o)}
         onBlur={() => setTimeout(() => setOpen(false), 150)}
         aria-label="Switch pentest"
-        className="flex items-center gap-2 rounded-lg border border-[#3a3a3a] bg-[rgba(255,255,255,0.05)] px-3 py-2 text-sm text-white transition-colors hover:border-[#555] hover:bg-[rgba(255,255,255,0.09)]"
+        className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-[#3a3a3a] bg-[rgba(255,255,255,0.05)] px-3 py-2 text-sm text-white transition-colors hover:border-[#555] hover:bg-[rgba(255,255,255,0.09)]"
       >
         <History className="h-4 w-4 flex-shrink-0 text-[#888]" aria-hidden="true" />
-        <span className="flex-shrink-0 text-[#888]">Pentest</span>
-        <span className="max-w-[260px] truncate font-medium">{current}</span>
+        {/* The icon says the same thing when there is no room for the word. */}
+        <span className="hidden flex-shrink-0 text-[#888] sm:inline">Pentest</span>
+        <span className="min-w-0 max-w-[260px] truncate font-medium">{current}</span>
         <ChevronDown className="h-4 w-4 flex-shrink-0 text-[#aaa]" aria-hidden="true" />
       </button>
       {open && (

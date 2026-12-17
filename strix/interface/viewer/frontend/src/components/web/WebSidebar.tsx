@@ -328,7 +328,12 @@ export default function WebSidebar({
             {(username ?? "A")[0]?.toUpperCase()}
           </span>
           <span className="flex-1 truncate text-[13px] text-[#ccc]">{username ?? "admin"}</span>
-          <button onClick={onLogout} title="Sign out" className="text-[#666] transition-colors hover:text-red-400">
+          <button
+            onClick={onLogout}
+            title="Sign out"
+            aria-label="Sign out"
+            className="-mr-1 rounded-md p-1.5 text-[#666] transition-colors hover:bg-white/[0.06] hover:text-red-400"
+          >
             <LogOut className="h-4 w-4" />
           </button>
         </div>

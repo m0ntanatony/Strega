@@ -2123,7 +2123,7 @@ function SetupLog({ setup }: { setup: NonNullable<CveHunt["setup"]> }) {
         {!open && <span className="truncate font-mono text-[10px] text-[#666]">{last}</span>}
       </button>
       {open && (
-        <pre className="max-h-56 overflow-auto border-t border-[#222] px-2 py-1.5 font-mono text-[10px] leading-relaxed text-[#999]">
+        <pre className="animate-expand-in max-h-56 overflow-auto border-t border-[#222] px-2 py-1.5 font-mono text-[10px] leading-relaxed text-[#999]">
           {lines.join("\n")}
         </pre>
       )}

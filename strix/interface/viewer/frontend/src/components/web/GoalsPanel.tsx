@@ -125,7 +125,7 @@ export function GoalsPanel({
       {expanded && (
       // Open, the goals and leads still leave the feed and the chat on screen:
       // past half the height they scroll inside the panel.
-      <div className="-mr-2 max-h-[48vh] overflow-y-auto pr-2">
+      <div className="animate-expand-in -mr-2 max-h-[48vh] overflow-y-auto pr-2">
       {goals.progress && <p className="mt-2 text-xs text-[#999]">{goals.progress}</p>}
 
       {editing ? (

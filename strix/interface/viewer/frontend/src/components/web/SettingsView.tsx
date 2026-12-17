@@ -268,7 +268,12 @@ function SettingInput({
   let control;
   if (field.kind === "bool") {
     control = (
-      <select value={current} onChange={(e) => onChange(e.target.value)} className={inputClass}>
+      <select
+        value={current}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label={field.key}
+        className={inputClass}
+      >
         <option value="">{defaultText != null ? `Default (${defaultText})` : "Default"}</option>
         <option value="true">true</option>
         <option value="false">false</option>
@@ -276,7 +281,12 @@ function SettingInput({
     );
   } else if (field.kind === "choice" && field.choices) {
     control = (
-      <select value={current} onChange={(e) => onChange(e.target.value)} className={inputClass}>
+      <select
+        value={current}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label={field.key}
+        className={inputClass}
+      >
         <option value="">{defaultText != null ? `Default (${defaultText})` : "Default"}</option>
         {field.choices.map((c) => (
           <option key={c} value={c}>
@@ -292,6 +302,7 @@ function SettingInput({
         value={current}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
+        aria-label={field.key}
         autoComplete="off"
         spellCheck={false}
         className={cn(inputClass, "font-mono", error && "border-red-500/60")}

@@ -13,7 +13,8 @@ export interface IssueSeveritySummaryFindings {
 interface IssueSeveritySummaryProps {
   findings: IssueSeveritySummaryFindings;
   className?: string;
-  /** Noun for the total count (e.g. "issues", "CVEs"). Defaults to "issues". */
+  /** Noun for the total count (e.g. "issues", "CVEs"). Defaults to "issues".
+      A count of one drops the trailing "s": one issue, one CVE. */
   unit?: string;
   /** Optional content rendered at the end of the count row (e.g. a KEV badge). */
   trailing?: React.ReactNode;
@@ -39,7 +40,9 @@ export function IssueSeveritySummary({
       <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
         <div className="flex items-center gap-2">
           <span className="text-2xl font-semibold text-white tabular-nums">{findings.total}</span>
-          <span className="text-sm text-[#666]">{unit}</span>
+          <span className="text-sm text-[#666]">
+            {findings.total === 1 && unit.endsWith("s") ? unit.slice(0, -1) : unit}
+          </span>
         </div>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
           {SEVERITIES.map(({ key, label, dotClass, textClass }) => {

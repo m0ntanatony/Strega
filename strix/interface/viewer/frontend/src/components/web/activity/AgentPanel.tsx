@@ -298,7 +298,7 @@ function Instructions({ agent }: { agent: AgentInfo }) {
       </button>
       <div className="px-3 pb-2.5 text-[13px]">
         {open ? (
-          <div className="text-[#ccc]">
+          <div className="animate-expand-in text-[#ccc]">
             <Markdown text={agent.task} />
           </div>
         ) : (

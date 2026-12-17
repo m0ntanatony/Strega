@@ -83,8 +83,10 @@ export function ScanHeader({
           {lab && <LabChip lab={lab} preparing={info?.job?.state === "preparing"} />}
         </p>
       </div>
-      <div className="ml-auto flex flex-shrink-0 items-center gap-3">
-        {tabs}
+      {/* On a narrow screen the tab strip scrolls inside the header rather
+          than making the whole page scroll sideways. */}
+      <div className="ml-auto flex min-w-0 max-w-full items-center gap-3">
+        <div className="min-w-0 max-w-full overflow-x-auto">{tabs}</div>
         <RunActions run={run} info={info} finished={finished} onChanged={onChanged} onDeleted={onDeleted} onOpenRun={onOpenRun} />
       </div>
     </header>

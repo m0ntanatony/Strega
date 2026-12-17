@@ -596,7 +596,7 @@ function CandidateCard({
         Why this one
       </button>
       {open && (
-        <ul className="mt-2 space-y-1 border-l border-white/[0.08] pl-3 text-[12px] leading-relaxed text-[#999]">
+        <ul className="animate-expand-in mt-2 space-y-1 border-l border-white/[0.08] pl-3 text-[12px] leading-relaxed text-[#999]">
           {candidate.reasons.map((reason) => (
             <li key={reason}>{reason}</li>
           ))}

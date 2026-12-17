@@ -287,7 +287,7 @@ function FeedEntryView({
             {running && <Loader2 className="h-3 w-3 flex-shrink-0 animate-spin text-blue-400" />}
           </button>
           {groupOpen && (
-            <div className="ml-[15px] border-l border-[#1f1f1f] pl-2">
+            <div className="animate-expand-in ml-[15px] border-l border-[#1f1f1f] pl-2">
               {item.events.map((e) => (
                 <ToolRow key={e.id} event={e} open={isOpen(e.id)} onToggle={() => flip(e.id, false)} />
               ))}
@@ -427,7 +427,7 @@ function Finding({
         </button>
       </div>
       {open && (
-        <div className="overflow-x-auto border-t border-[#1f1f1f] px-3 pb-3 pt-2">
+        <div className="animate-expand-in overflow-x-auto border-t border-[#1f1f1f] px-3 pb-3 pt-2">
           <ToolDetail event={event} />
         </div>
       )}

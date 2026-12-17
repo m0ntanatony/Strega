@@ -782,7 +782,7 @@ function Reproduction({ issue }: { issue: Vulnerability }) {
                   {item.badge}
                 </span>
               </button>
-              {isOpen && <div className="px-4 pb-4 pt-1 [&>section>h2]:hidden">{item.body}</div>}
+              {isOpen && <div className="animate-expand-in px-4 pb-4 pt-1 [&>section>h2]:hidden">{item.body}</div>}
             </div>
           );
         })}

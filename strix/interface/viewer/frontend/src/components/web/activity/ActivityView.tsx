@@ -367,7 +367,7 @@ function RunHeader({ run, index, live }: { run: LoadedRun; index: AgentIndex; li
         )}
       </button>
       {open && root.task && (
-        <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-[#1a1a1a] px-3 py-2 font-sans text-xs leading-relaxed text-[#999]">
+        <pre className="animate-expand-in max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-[#1a1a1a] px-3 py-2 font-sans text-xs leading-relaxed text-[#999]">
           {root.task}
         </pre>
       )}
