@@ -455,7 +455,7 @@ class VendorLookup:
         else:
             from strix.interface.web import llm  # noqa: PLC0415 - heavy, only when used
 
-            reply = llm.ask_sync(system, prompt, timeout=180)
+            reply = llm.ask_sync(system, prompt, timeout=180, role="quick")
         from strix.interface.web.llm import json_object  # noqa: PLC0415
 
         return json_object(reply)

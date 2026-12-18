@@ -26,6 +26,8 @@ from strix.config.models import (
     StrixProvider,
     configure_sdk_api_route,
     configure_sdk_model_defaults,
+    connection_api_type,
+    effort_connection,
     model_supports_images,
     provider_for_model,
     resolve_effort_models,
@@ -528,11 +530,11 @@ async def run_strix_scan(
             tool_not_found_behavior="return_error_to_model",
         )
 
-        def run_config_for(name: str) -> RunConfig:
+        def run_config_for(name: str, connection: dict[str, str] | None = None) -> RunConfig:
             return dataclasses.replace(
                 run_config,
                 model=name,
-                model_provider=provider_for_model(name, settings),
+                model_provider=provider_for_model(name, settings, connection),
                 model_settings=model_settings_for(model_name=name),
             )
 
@@ -681,21 +683,27 @@ async def run_strix_scan(
         # effort is saved with it and stays on it when a resume changes the main model.
         # Each entry is the factory, the run config and the context values for it.
         child_models: dict[str, tuple[Any, RunConfig, dict[str, Any]]] = {}
-        for effort_model in resolved_effort_models:
+        for index, effort_model in enumerate(resolved_effort_models):
             if effort_model in child_models:
                 continue
+            # A model on its own server (the web UI's Models page) is called there,
+            # with its own key, and speaks that server's API.
+            connection = effort_connection(settings, index)
             effort_supports_images = model_supports_images(effort_model)
             child_models[effort_model] = (
                 child_factory_for(
-                    chat_completions_tools=uses_chat_completions_tool_schema(
-                        effort_model, settings
+                    chat_completions_tools=(
+                        connection_api_type(effort_model, settings, connection)
+                        == "chat_completions"
+                        if connection
+                        else uses_chat_completions_tool_schema(effort_model, settings)
                     ),
                     strict_tool_schemas=supports_strict_tool_schemas(
-                        effort_model, settings.llm.api_base
+                        effort_model, connection.get("api_base") or settings.llm.api_base
                     ),
                     supports_images=effort_supports_images,
                 ),
-                run_config_for(effort_model),
+                run_config_for(effort_model, connection),
                 {LLM_MODEL_KEY: effort_model, "supports_images": effort_supports_images},
             )
 

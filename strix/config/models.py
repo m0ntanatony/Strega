@@ -817,7 +817,10 @@ def resolve_effort_models(main_model: str, settings: Settings) -> list[str]:
     so one that those cannot serve is refused.
     """
     names = settings.llm.effort_models
-    for name in names:
+    for index, name in enumerate(names):
+        own = effort_connection(settings, index)
+        if own.get("api_base") or own.get("api_key"):
+            continue  # its own endpoint and key: nothing to share with the main model
         # Only an unwrapped chatgpt/ model uses the subscription client.
         if codex.auth_mode(name) != codex.auth_mode(main_model) or not (
             settings.llm.api_base or _credentials_route(name) == _credentials_route(main_model)
@@ -830,9 +833,44 @@ def resolve_effort_models(main_model: str, settings: Settings) -> list[str]:
     return names
 
 
-def provider_for_model(model_name: str, settings: Settings) -> StrixProvider:
-    """Provider for a second model, which may need the other API from the main model's."""
-    return StrixProvider(use_responses=resolve_api_type(model_name, settings) == "responses")
+def effort_connection(settings: Settings, index: int) -> dict[str, str]:
+    """The endpoint of the effort model at ``index`` (from 0); empty for the main one's."""
+    connections = settings.llm.effort_connections
+    return dict(connections[index]) if 0 <= index < len(connections) else {}
+
+
+def connection_api_type(
+    model_name: str, settings: Settings, connection: dict[str, str] | None = None
+) -> ApiType:
+    """The API a model is called with on ``connection``.
+
+    An explicit choice wins; a model on its own endpoint speaks chat completions
+    (what OpenAI-compatible local servers offer); anything else follows the
+    main model's rules.
+    """
+    connection = connection or {}
+    chosen = connection.get("api_type")
+    if chosen == "responses":
+        return "responses"
+    if chosen == "chat_completions" or connection.get("api_base"):
+        return "chat_completions"
+    return resolve_api_type(model_name, settings)
+
+
+def provider_for_model(
+    model_name: str, settings: Settings, connection: dict[str, str] | None = None
+) -> StrixProvider:
+    """Provider for a second model, which may need the other API from the main model's.
+
+    With a ``connection`` that has its own ``api_base`` or ``api_key``, the
+    model is bound to that endpoint instead of the main model's.
+    """
+    connection = connection or {}
+    return StrixProvider(
+        api_key=connection.get("api_key") or None,
+        base_url=connection.get("api_base") or None,
+        use_responses=connection_api_type(model_name, settings, connection) == "responses",
+    )
 
 
 def _credentials_route(model_name: str) -> str:

@@ -57,7 +57,9 @@ Do not invent assets that are not in the text."""
 async def _ask_model(text: str) -> dict[str, Any]:
     from strix.interface.web import llm
 
-    reply = await llm.ask(_SYSTEM_PROMPT, f"Program scope text:\n\n<<<\n{text}\n>>>")
+    reply = await llm.ask(
+        _SYSTEM_PROMPT, f"Program scope text:\n\n<<<\n{text}\n>>>", role="quick"
+    )
     # Repairs the small JSON mistakes local models make (see llm.json_object).
     return llm.json_object(reply)
 

@@ -36,6 +36,13 @@ class LlmSettings(BaseSettings):
     effort_models: Annotated[list[str], NoDecode] = Field(
         default_factory=list, alias="STRIX_EFFORT_LLMS"
     )
+    # Per effort model, in ``STRIX_EFFORT_LLMS`` order: its own ``api_base``,
+    # ``api_key`` and ``api_type``, for a sub-agent model on another server than
+    # ``STRIX_LLM``. Written by the web UI's Models page; an empty entry (or none)
+    # means the main model's connection, as before.
+    effort_connections: Annotated[list[dict[str, str]], NoDecode] = Field(
+        default_factory=list, alias="STRIX_EFFORT_LLM_CONNECTIONS", repr=False
+    )
     api_type: ApiType | None = Field(
         default=None,
         validation_alias=AliasChoices("STRIX_API_TYPE", "STRIX_FORCE_API"),
@@ -148,6 +155,25 @@ class LlmSettings(BaseSettings):
             value = json.loads(text) if text.startswith("[") else text.split(",")
         if isinstance(value, list):
             return [name.strip() for name in value if isinstance(name, str) and name.strip()]
+        return value
+
+    @field_validator("effort_connections", mode="before")
+    @classmethod
+    def _parse_effort_connections(cls, value: object) -> object:
+        """A JSON array of ``{"api_base", "api_key", "api_type"}`` objects."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = json.loads(value) if value.strip() else []
+        if isinstance(value, list):
+            return [
+                {
+                    key: str(entry[key]).strip()
+                    for key in ("api_base", "api_key", "api_type")
+                    if isinstance(entry, dict) and entry.get(key)
+                }
+                for entry in value
+            ]
         return value
 
 

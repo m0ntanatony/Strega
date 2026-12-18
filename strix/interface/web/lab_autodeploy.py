@@ -393,7 +393,7 @@ class SetupAgent:
             return self._ask(SYSTEM_PROMPT, messages)
         from strix.interface.web import llm  # noqa: PLC0415 - imports the agent SDK
 
-        return llm.ask_sync(SYSTEM_PROMPT, messages, timeout=600)
+        return llm.ask_sync(SYSTEM_PROMPT, messages, timeout=600, role="lab")
 
     def _work(
         self, project_id: str, sha: str, hint: str, repair: bool, stop: threading.Event
@@ -458,7 +458,7 @@ class SetupAgent:
         with contextlib.suppress(Exception):
             from strix.interface.web.llm import model_name  # noqa: PLC0415
 
-            model = model_name() if self._ask is None else "test"
+            model = model_name("lab") if self._ask is None else "test"
         for _ in range(_MAX_TURNS):
             if stop.is_set():
                 return "stopped", None

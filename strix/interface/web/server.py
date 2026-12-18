@@ -59,6 +59,7 @@ from strix.interface.web import (
     issues,
     lab_docs,
     lab_routes,
+    models_store,
     sandbox,
     scan_memory,
     settings_store,
@@ -891,6 +892,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, state.version_payload(log=log))
             elif path == "/api/mcp":
                 self._send_json(HTTPStatus.OK, extensions.describe_mcp())
+            elif path == "/api/models":
+                self._send_json(HTTPStatus.OK, models_store.describe())
             elif path == "/api/skills":
                 self._send_json(HTTPStatus.OK, extensions.list_skills(state.data_dir))
             elif path == "/api/skills/content":
@@ -1144,6 +1147,11 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
             elif path == "/api/mcp":
                 result = extensions.save_mcp(body.get("servers"))
                 self._send_json(HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_REQUEST, result)
+            elif path == "/api/models":
+                result = models_store.save(body.get("models"))
+                self._send_json(HTTPStatus.OK if result["ok"] else HTTPStatus.BAD_REQUEST, result)
+            elif path == "/api/models/test":
+                self._send_json(HTTPStatus.OK, models_store.probe(body.get("model")))
             elif path in {"/api/skills/save", "/api/skills/delete"}:
                 self._skill_action(path, body)
             elif path == "/api/scope/parse":

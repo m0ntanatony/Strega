@@ -643,6 +643,14 @@ class JobManager:
         )
         env.pop("STRIX_RUN_NAME", None)
         env.pop("STRIX_DOCKER_SANDBOX_NETWORK", None)
+        # The models the operator set up on the Models page, job by job.
+        from strix.interface.web import models_store  # noqa: PLC0415 - import cycle
+
+        for key, value in models_store.scan_env().items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
         env.update(extra_env or {})
         if run_name_env:
             env["STRIX_RUN_NAME"] = run_name_env

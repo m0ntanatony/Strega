@@ -15,6 +15,8 @@ from agents.usage import Usage
 from strix.agents import factory
 from strix.config import loader
 from strix.config.models import (
+    connection_api_type,
+    effort_connection,
     provider_for_model,
     resolve_api_type,
     resolve_effort_models,
@@ -442,3 +444,59 @@ def test_each_effort_model_is_checked_once_before_the_scan(
 
     assert excinfo.value.model_name == HIGH
     assert sorted(checked) == sorted([MAIN, LOW, HIGH])
+
+
+# --- effort models on their own server (the web UI's Models page) ----------------------
+
+
+def test_effort_connections_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRIX_EFFORT_LLMS", f"ollama/qwen3:8b,{HIGH}")
+    monkeypatch.setenv(
+        "STRIX_EFFORT_LLM_CONNECTIONS",
+        json.dumps([{"api_base": "http://mac.lan:11434", "api_key": "sk-small", "junk": "x"}, {}]),
+    )
+    llm = LlmSettings()
+    assert llm.effort_connections == [
+        {"api_base": "http://mac.lan:11434", "api_key": "sk-small"},
+        {},
+    ]
+    assert "sk-small" not in repr(llm)
+
+
+def test_an_effort_model_on_another_provider_is_accepted_with_its_own_endpoint() -> None:
+    settings = Settings(
+        llm=LlmSettings(
+            STRIX_LLM=MAIN,
+            STRIX_EFFORT_LLMS="ollama/qwen3:8b",
+            STRIX_EFFORT_LLM_CONNECTIONS=json.dumps([{"api_base": "http://mac.lan:11434"}]),
+        )
+    )
+    assert resolve_effort_models(MAIN, settings) == ["ollama/qwen3:8b"]
+    # Without its own endpoint the same model would borrow the main model's key: refused.
+    with pytest.raises(ValueError, match="different provider"):
+        resolve_effort_models(MAIN, _settings("ollama/qwen3:8b"))
+
+
+def test_an_effort_model_with_its_own_endpoint_is_called_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "main-key")
+    settings = Settings(llm=LlmSettings(STRIX_LLM=MAIN))
+    connection = {"api_base": "http://mac.lan:11434/v1", "api_key": "small-key"}
+
+    provider = provider_for_model("openai/qwen3-8b", settings, connection)
+    model: Any = provider.get_model("openai/qwen3-8b")
+    while hasattr(model, "_inner"):
+        model = model._inner
+
+    assert isinstance(model, OpenAIChatCompletionsModel)
+    assert str(model._client.base_url).startswith("http://mac.lan:11434/v1")
+    assert model._client.api_key == "small-key"
+    assert connection_api_type("openai/qwen3-8b", settings, connection) == "chat_completions"
+    assert connection_api_type(HIGH, settings, {"api_type": "responses"}) == "responses"
+
+
+def test_an_effort_model_without_a_connection_keeps_the_main_route() -> None:
+    settings = _settings(f"{LOW},{HIGH}")
+    assert effort_connection(settings, 0) == {}
+    assert connection_api_type(HIGH, settings, {}) == resolve_api_type(HIGH, settings)

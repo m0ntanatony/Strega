@@ -33,6 +33,7 @@ the control channel's ``/steer``, both of which the web UI already used.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -761,7 +762,7 @@ class GoalKeeper:
     ) -> None:
         self.store = GoalStore(data_dir)
         self.jobs = jobs
-        self._ask = ask or llm.ask_sync
+        self._ask = ask or functools.partial(llm.ask_sync, role="quick")
         interval = _review_interval() if review_seconds is None else review_seconds
         # 0 from the environment means "do not review a running scan at all";
         # a test passes 0 to mean "every tick is due", so the switch is its own.

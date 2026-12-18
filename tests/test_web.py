@@ -2287,3 +2287,37 @@ def test_goals_being_written_are_not_written_twice(
     goals = state.goals.status("slow-goals") or {}
     assert [goal["text"] for goal in goals["goals"]] == ["Find an RCE"]
     assert goals["written"] == ""
+
+
+def test_models_are_set_up_one_card_each_over_http(
+    web: tuple[Client, WebState], config_file: Path
+) -> None:
+    client, _ = web
+    client.login()
+    card = {
+        "name": "small-mac",
+        "model": "openai/qwen3-8b",
+        "api_base": "http://mac.lan:11434/v1",
+        "api_key": "sk-small",
+        "api_type": "auto",
+        "size": "small",
+        "uses": ["hunting", "quick"],
+    }
+    status, payload = client.post("/api/models", {"models": [card]})
+    assert status == 200, payload
+
+    status, page = client.get("/api/models")
+    assert status == 200
+    assert page["saved"] is True
+    assert page["models"][0]["uses"] == ["hunting", "quick"]
+    assert "sk-small" not in json.dumps(page)
+    assert (config_file.parent / "models.json").is_file()
+
+    status, payload = client.post("/api/models", {"models": [card, {**card, "name": "twin"}]})
+    assert status == 400
+    assert "a job runs on one model" in payload["error"]
+
+    _, described = client.get("/api/settings")
+    assert described["models_saved"] is True
+    # Written for each scan by the Models page, never typed in General.
+    assert "STRIX_EFFORT_LLM_CONNECTIONS" not in {f["key"] for f in described["fields"]}

@@ -1,8 +1,9 @@
-"""One call to the configured Strix model from the web server.
+"""One call to a model from the web server.
 
-The web UI's own helpers (scope parsing, the lab's deployment agent) ask the
-same model the scans use, with the operator's settings, but without tools: the
-reply is text the caller parses.
+The web UI's own helpers (scope parsing, goals, vendor lookups, the lab's
+deployment agent) ask the model the Models page gives their job, or the
+General settings' model when there is none, without tools: the reply is text
+the caller parses.
 """
 
 from __future__ import annotations
@@ -10,8 +11,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
+import time
 from typing import Any
+
+
+logger = logging.getLogger(__name__)
 
 
 def _response_text(response: Any) -> str:
@@ -24,30 +30,49 @@ def _response_text(response: Any) -> str:
     return "".join(chunks)
 
 
-async def ask(system: str, messages: str | list[dict[str, str]], *, timeout: float = 0) -> str:
-    """The model's reply to ``messages`` (a prompt, or ``{"role", "content"}`` turns)."""
+async def _ask_once(
+    connection: dict[str, str] | None,
+    system: str,
+    messages: str | list[dict[str, str]],
+    *,
+    timeout: float = 0,
+) -> str:
+    """One request to ``connection`` (a Models page card), or to the General settings' model."""
     from agents.models.interface import ModelTracing  # noqa: PLC0415 - heavy SDK import
 
     from strix.config import load_settings  # noqa: PLC0415
     from strix.config.models import (  # noqa: PLC0415
         StrixProvider,
         configure_sdk_model_defaults,
+        connection_api_type,
     )
     from strix.core.inputs import make_model_settings  # noqa: PLC0415
 
     settings = load_settings()
-    model_name = (settings.llm.model or "").strip()
-    if not model_name:
-        raise RuntimeError("No model configured (Settings -> General, or STRIX_LLM).")
     configure_sdk_model_defaults(settings)
-    model = StrixProvider().get_model(model_name)
+    if connection:
+        model_name = connection["model"]
+        own = {key: value for key, value in connection.items() if key != "model"}
+        model = StrixProvider(
+            api_key=own.get("api_key") or None,
+            base_url=own.get("api_base") or None,
+            use_responses=connection_api_type(model_name, settings, own) == "responses",
+        ).get_model(model_name)
+        # The settings' extra headers and body belong to the settings' model.
+        extra_headers = extra_body = None
+    else:
+        model_name = (settings.llm.model or "").strip()
+        if not model_name:
+            raise RuntimeError("No model configured (Settings -> Models, or STRIX_LLM).")
+        model = StrixProvider().get_model(model_name)
+        extra_headers, extra_body = settings.llm.extra_headers, settings.llm.extra_body
     request_settings = make_model_settings(
         None,
         model_name=model_name,
         request_timeout=settings.llm.timeout,
         prompt_cache=False,
-        extra_headers=settings.llm.extra_headers,
-        extra_body=settings.llm.extra_body,
+        extra_headers=extra_headers,
+        extra_body=extra_body,
         has_tools=False,
         max_output_tokens=settings.llm.max_output_tokens,
     )
@@ -69,8 +94,62 @@ async def ask(system: str, messages: str | list[dict[str, str]], *, timeout: flo
     return _response_text(response)
 
 
-def ask_sync(system: str, messages: str | list[dict[str, str]], *, timeout: float = 0) -> str:
-    return asyncio.run(ask(system, messages, timeout=timeout))
+async def ask(
+    system: str,
+    messages: str | list[dict[str, str]],
+    *,
+    timeout: float = 0,
+    role: str = "hunting",
+) -> str:
+    """The reply of the model doing ``role`` (see ``models_store``) to ``messages``.
+
+    ``messages`` is a prompt, or ``{"role", "content"}`` turns. A job whose own
+    model fails is asked again on the hunting model: a small model being down
+    must not stop a scope from being read.
+    """
+    from strix.interface.web import models_store  # noqa: PLC0415 - import cycle
+
+    connection = models_store.connection_for(role)
+    try:
+        return await _ask_once(connection, system, messages, timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        fallback = models_store.connection_for("hunting")
+        if role == "hunting" or connection is None or fallback == connection:
+            raise
+        logger.warning("the %s model failed; asking the hunting model instead", role, exc_info=True)
+        return await _ask_once(fallback, system, messages, timeout=timeout)
+
+
+def ask_sync(
+    system: str,
+    messages: str | list[dict[str, str]],
+    *,
+    timeout: float = 0,
+    role: str = "hunting",
+) -> str:
+    return asyncio.run(ask(system, messages, timeout=timeout, role=role))
+
+
+async def probe(connection: dict[str, str]) -> dict[str, Any]:
+    """Whether a model answers, and how fast: the Models page's Test button."""
+    started = time.monotonic()
+    try:
+        reply = await _ask_once(
+            connection, "Reply with the single word OK.", "Are you there?", timeout=60
+        )
+    except Exception as exc:  # noqa: BLE001 - any failure is the answer
+        message = " ".join(str(exc).split()) or type(exc).__name__
+        key = connection.get("api_key")
+        if key:
+            message = message.replace(key, "<key>")
+        return {"ok": False, "error": message[:400]}
+    return {
+        "ok": True,
+        "ms": round((time.monotonic() - started) * 1000),
+        "reply": " ".join(reply.split())[:80],
+    }
 
 
 def json_object(text: str) -> dict[str, Any]:
@@ -215,7 +294,12 @@ def _closes_string(text: str, j: int, is_key: bool) -> bool:
     return k >= n or text[k] in '"{[}]-0123456789tfn'
 
 
-def model_name() -> str:
+def model_name(role: str = "hunting") -> str:
+    """The model id a job runs on (see ``ask``)."""
     from strix.config import load_settings  # noqa: PLC0415
+    from strix.interface.web import models_store  # noqa: PLC0415 - import cycle
 
+    connection = models_store.connection_for(role)
+    if connection:
+        return connection["model"]
     return (load_settings().llm.model or "").strip()

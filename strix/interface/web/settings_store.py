@@ -56,6 +56,9 @@ _ESSENTIAL = {
 
 _MAX_VALUE_CHARS = 16_384
 
+# Written by the Models page for each scan, never typed here.
+_MANAGED_ELSEWHERE = {"STRIX_EFFORT_LLM_CONNECTIONS"}
+
 
 def config_path() -> Path:
     return loader._override or loader._DEFAULT_PATH
@@ -96,7 +99,7 @@ def _field_catalogue() -> list[dict[str, Any]]:
             continue
         for fname, finfo in sub_cls.model_fields.items():
             key = _primary_alias(finfo)
-            if not key:
+            if not key or key in _MANAGED_ELSEWHERE:
                 continue
             kind, choices = _kind(finfo.annotation)
             default = finfo.get_default(call_default_factory=True)
@@ -143,7 +146,11 @@ def describe() -> dict[str, Any]:
         # Environment variables win over the file in every scan process.
         entry["env_override"] = env_key is not None
         out.append(entry)
-    return {"path": str(config_path()), "fields": out}
+    from strix.interface.web import models_store  # noqa: PLC0415 - import cycle
+
+    # Once models are saved on the Models page, scans take their models from
+    # there; the model fields here only matter to the CLI.
+    return {"path": str(config_path()), "fields": out, "models_saved": models_store.saved()}
 
 
 def _validate(field: dict[str, Any], value: Any) -> Any:

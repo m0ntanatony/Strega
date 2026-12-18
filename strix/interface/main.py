@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -409,7 +410,10 @@ def _bootstrap_scan(args: argparse.Namespace) -> None:
         report_error("model_connection_failed", exc)
         _print_model_connection_error(exc)
         sys.exit(1)
-    persist_current()
+    # A scan the web UI starts gets its models from the Models page through the
+    # environment; saving them would copy them into the operator's own settings.
+    if os.environ.get("STRIX_NO_PERSIST", "").strip() != "1":
+        persist_current()
     try:
         prepare_run(args)
     except ValueError as e:
