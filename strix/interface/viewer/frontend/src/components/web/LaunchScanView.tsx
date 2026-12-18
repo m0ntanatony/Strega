@@ -56,6 +56,9 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
   // Repeat scans start from what earlier scans of the same host found.
   const [useMemory, setUseMemory] = useState(true);
   const [goalRounds, setGoalRounds] = useState("");
+  // An empty Goals box gets goals written from the targets and instruction
+  // after launch, unless this is unticked.
+  const [autoGoals, setAutoGoals] = useState(true);
   const [mode, setMode] = useState<LaunchParams["scan_mode"]>("standard");
   const [budget, setBudget] = useState("");
   const [skills, setSkills] = useState<string[]>([]);
@@ -127,6 +130,7 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
       skills,
       goals: goalList,
       goal_rounds: goalList.length && goalRounds.trim() ? Number(goalRounds) : null,
+      auto_goals: goalList.length === 0 && autoGoals,
       use_memory: useMemory,
       mcp_servers: mcpServers,
       run_name: runName.trim() || null,
@@ -295,6 +299,17 @@ export default function LaunchScanView({ onLaunched }: { onLaunched: (run: strin
               />
               <span>rounds. Left empty it keeps going until the goals are met or it is stuck.</span>
             </div>
+          )}
+          {goalList.length === 0 && (
+            <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs text-[#888]">
+              <input
+                type="checkbox"
+                className="accent-[#34d399]"
+                checked={autoGoals}
+                onChange={(e) => setAutoGoals(e.target.checked)}
+              />
+              <span>Write goals from the targets and instructions if this is empty</span>
+            </label>
           )}
         </Field>
 

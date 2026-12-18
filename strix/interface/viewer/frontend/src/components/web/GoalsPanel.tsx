@@ -81,6 +81,7 @@ export function GoalsPanel({
         </button>
         <span className="text-xs text-[#888]">
           {goals.met} of {goals.total} met
+          {goals.written === "auto" ? " · written for you" : ""}
           {goals.leads_open > 0 ? ` · ${goals.leads_open} lead${goals.leads_open === 1 ? "" : "s"} open` : ""}
           {live ? ` · round ${goals.round}${goals.max_rounds ? ` of ${goals.max_rounds}` : ""}` : ""}
         </span>
@@ -228,18 +229,23 @@ function GoalRow({
   );
 }
 
-function GoalEditor({
+/** One goal per line; shared with AddGoalsBar, which uses it to add the first goals. */
+export function GoalEditor({
   draft,
   onDraft,
   busy,
   onSave,
   onCancel,
+  placeholder = "One goal per line. Empty clears them.",
+  note = "A goal already met keeps its verdict while its wording is unchanged.",
 }: {
   draft: string;
   onDraft: (value: string) => void;
   busy: boolean;
   onSave: () => void;
   onCancel: () => void;
+  placeholder?: string;
+  note?: string;
 }) {
   const [ref, setRef] = useState<HTMLTextAreaElement | null>(null);
   useEffect(() => ref?.focus(), [ref]);
@@ -250,7 +256,8 @@ function GoalEditor({
         value={draft}
         onChange={(e) => onDraft(e.target.value)}
         rows={Math.max(3, draft.split("\n").length + 1)}
-        placeholder="One goal per line. Empty clears them."
+        placeholder={placeholder}
+        aria-label="Goals, one per line"
         className="w-full resize-y rounded-lg border border-[#2a2a2a] bg-[#0d0d0d] px-3 py-2 text-sm text-white outline-none focus:border-[#444]"
       />
       <div className="mt-2 flex items-center gap-2">
@@ -260,15 +267,13 @@ function GoalEditor({
         <SmallButton onClick={onCancel} disabled={busy}>
           Cancel
         </SmallButton>
-        <span className="text-[11px] text-[#777]">
-          A goal already met keeps its verdict while its wording is unchanged.
-        </span>
+        {note && <span className="text-[11px] text-[#777]">{note}</span>}
       </div>
     </div>
   );
 }
 
-function SmallButton({
+export function SmallButton({
   children,
   onClick,
   disabled,
@@ -282,7 +287,7 @@ function SmallButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="inline-flex items-center gap-1.5 rounded-md border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] transition-colors hover:border-[#444] hover:text-white disabled:opacity-50"
+      className="inline-flex items-center gap-1.5 rounded-md border border-[#2a2a2a] px-2 py-1 text-[11px] text-[#aaa] transition-colors hover:border-[#444] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#93c5fd] disabled:opacity-50"
     >
       {children}
     </button>

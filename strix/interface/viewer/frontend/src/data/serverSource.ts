@@ -550,6 +550,8 @@ export interface GoalStatus {
   leads_open: number;
   leads_answered: number;
   updated_at: string | null;
+  /** "auto": the goals were written for the operator from the targets and instruction. */
+  written?: string;
 }
 
 export interface LabRunMeta {
@@ -794,6 +796,8 @@ export interface LaunchParams {
   /** The scan is resumed until these are met with evidence (see goals.py). */
   goals?: string[];
   goal_rounds?: number | null;
+  /** With no goals typed: goals are written from the targets and instruction after launch. */
+  auto_goals?: boolean;
   /** Off: the scan does not hear what earlier scans of the same host found. */
   use_memory?: boolean;
 }
@@ -1230,13 +1234,24 @@ export async function skipCveHuntDeploy(cve: string): Promise<CveHunt> {
 type GoalsReply = { ok: true; goals: GoalStatus | null } | { ok: false; error: string };
 
 async function goalAction(action: string, body: Record<string, unknown>): Promise<GoalsReply> {
-  const reply = (await postJson("/api/goals/" + action, body)) as Record<string, unknown> | null;
-  if (reply && reply.ok === true) return { ok: true, goals: (reply.goals as GoalStatus) ?? null };
-  return { ok: false, error: String(reply?.error ?? action + "_failed") };
+  // postJson wraps the server's JSON in `data`: the goals and the server's own
+  // error message are there, not on the wrapper.
+  const reply = await postJson("/api/goals/" + action, body);
+  if (reply.ok && reply.data.ok !== false) return { ok: true, goals: (reply.data.goals as GoalStatus) ?? null };
+  return { ok: false, error: String(reply.data.error ?? action + "_failed") };
 }
 
 export async function setGoals(run: string, goals: string[], rounds?: number | null): Promise<GoalsReply> {
   return goalAction("set", { run, goals, ...(rounds ? { goal_rounds: rounds } : {}) });
+}
+
+/**
+ * Have goals written for a run that has none, from its targets and instruction.
+ * The server answers at once with `goals: null`; the goals show up on a later
+ * runs refresh.
+ */
+export async function writeGoals(run: string): Promise<GoalsReply> {
+  return goalAction("write", { run });
 }
 
 /** Pursue the goals again after a pause or a limit: another stretch of rounds. */

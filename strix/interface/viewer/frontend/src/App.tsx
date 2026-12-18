@@ -67,6 +67,7 @@ import { ProInlineCta } from "@/components/ProCta";
 import { useWebMode } from "@/lib/web-mode";
 import { ScanLogView } from "@/components/web/RunControls";
 import { GoalsPanel } from "@/components/web/GoalsPanel";
+import { AddGoalsBar } from "@/components/web/AddGoalsBar";
 import { ScanHeader, ScanTabs } from "@/components/web/ScanHeader";
 import "@/components/web/motion.css";
 import WebSidebar from "@/components/web/WebSidebar";
@@ -499,6 +500,16 @@ export default function App() {
   const runListTitle = runs?.runs.find((r) => r.name === shownRunName)?.title ?? null;
   // What this scan must reach before it may stop (web UI only; see goals.py).
   const runGoals = runs?.runs.find((r) => r.name === shownRunName)?.goals ?? null;
+  // A listed run with no goals gets the "Add goals" bar instead.
+  const runListed = !!shownRunName && (runs?.runs.some((r) => r.name === shownRunName) ?? false);
+  // Launched with "write goals" ticked: the server is still writing them, so the
+  // bar says so instead of offering to write them again. Bounded in time, so a
+  // write that never lands leaves the buttons usable.
+  const job = run?.raw.run_name === shownRunName ? webInfo?.job : null;
+  const goalsBeingWritten =
+    job?.request?.auto_goals === true &&
+    !!job.started_at &&
+    Date.now() - Date.parse(job.started_at) < 3 * 60_000;
 
   const onRunChanged = useCallback(() => {
     void refreshRuns();
@@ -928,6 +939,13 @@ export default function App() {
 
               {web && shownRunName && runGoals ? (
                 <GoalsPanel run={shownRunName} goals={runGoals} onChanged={onRunChanged} />
+              ) : web && shownRunName && runListed ? (
+                <AddGoalsBar
+                  key={shownRunName}
+                  run={shownRunName}
+                  onChanged={onRunChanged}
+                  writing={goalsBeingWritten}
+                />
               ) : null}
 
               {web ? null : (
