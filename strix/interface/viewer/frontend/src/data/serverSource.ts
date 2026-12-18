@@ -1449,8 +1449,8 @@ export interface SettingField {
   env_override: boolean;
 }
 
-export async function fetchSettings(): Promise<{ path: string; fields: SettingField[] }> {
-  return (await getJson("/api/settings")) as { path: string; fields: SettingField[] };
+export async function fetchSettings(): Promise<{ path: string; fields: SettingField[]; models_saved?: boolean }> {
+  return (await getJson("/api/settings")) as { path: string; fields: SettingField[]; models_saved?: boolean };
 }
 
 export async function saveSettings(
@@ -1623,6 +1623,55 @@ export async function fetchMcp(): Promise<{ path: string; servers: McpServer[]; 
 export async function saveMcp(servers: McpServer[]): Promise<{ ok: boolean; errors: Record<string, string> }> {
   const { data } = await postJson("/api/mcp", { servers });
   return { ok: data.ok === true, errors: (data.errors as Record<string, string> | undefined) ?? {} };
+}
+
+// -- models ---------------------------------------------------------------------------
+
+/** One model the operator set up, and the jobs it does (see models_store.py). */
+export interface ModelCard {
+  name: string;
+  model: string;
+  api_base: string;
+  /** The keep-secret sentinel for a stored key; "" for none. */
+  api_key: string;
+  api_type: "auto" | "chat_completions" | "responses";
+  size: "small" | "medium" | "large";
+  uses: string[];
+}
+
+export interface ModelRole {
+  id: string;
+  label: string;
+  hint: string;
+  /** One model at most; "children" may run on several. */
+  single: boolean;
+}
+
+export interface ModelsPage {
+  path: string;
+  models: ModelCard[];
+  /** False until the operator saves: the cards then mirror the General settings. */
+  saved: boolean;
+  keep_secret: string;
+  roles: ModelRole[];
+}
+
+export async function fetchModels(): Promise<ModelsPage> {
+  return (await getJson("/api/models")) as ModelsPage;
+}
+
+export async function saveModels(models: ModelCard[]): Promise<{ ok: boolean; error: string }> {
+  const { data } = await postJson("/api/models", { models });
+  return { ok: data.ok === true, error: String(data.error ?? (data.ok === true ? "" : "The models could not be saved.")) };
+}
+
+export type ModelProbe = { ok: true; ms: number; reply: string } | { ok: false; error: string };
+
+/** Sends one tiny prompt to the card as typed, and times the answer. */
+export async function testModel(model: ModelCard): Promise<ModelProbe> {
+  const { ok, data } = await postJson("/api/models/test", { model });
+  if (ok && data.ok === true) return { ok: true, ms: Number(data.ms ?? 0), reply: String(data.reply ?? "") };
+  return { ok: false, error: String(data.error ?? "The server did not answer.") };
 }
 
 // -- skills -----------------------------------------------------------------------

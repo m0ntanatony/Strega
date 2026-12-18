@@ -5,6 +5,7 @@ import {
   Bell,
   Check,
   ChevronDown,
+  Cpu,
   Loader2,
   Plug,
   Settings as SettingsIcon,
@@ -15,6 +16,7 @@ import { fetchSettings, saveSettings, type SettingField } from "@/data/serverSou
 import { cn } from "@/lib/utils";
 import { Card } from "@/components/web/LaunchScanView";
 import McpSettings from "@/components/web/McpSettings";
+import ModelsSettings from "@/components/web/ModelsSettings";
 import NotifySettings from "@/components/web/NotifySettings";
 import SkillsSettings from "@/components/web/SkillsSettings";
 import VersionSettings from "@/components/web/VersionSettings";
@@ -33,12 +35,13 @@ function toText(value: unknown): string {
  * scan reads. Secrets are write-only: the server reports only whether one is
  * set, so leaving a secret field empty keeps its stored value.
  */
-type SettingsTab = "general" | "notify" | "mcp" | "skills" | "version";
+type SettingsTab = "general" | "models" | "notify" | "mcp" | "skills" | "version";
 
-const TAB_IDS: readonly SettingsTab[] = ["general", "notify", "mcp", "skills", "version"];
+const TAB_IDS: readonly SettingsTab[] = ["general", "models", "notify", "mcp", "skills", "version"];
 
 const TABS: { id: SettingsTab; label: string; hint: string; icon: typeof Plug }[] = [
   { id: "general", label: "General", hint: "Model, keys, limits", icon: SlidersHorizontal },
+  { id: "models", label: "Models", hint: "Which model does which job", icon: Cpu },
   { id: "notify", label: "Notifications", hint: "Telegram, ntfy, webhooks", icon: Bell },
   { id: "mcp", label: "MCP servers", hint: "Extra agent tools", icon: Plug },
   { id: "skills", label: "Skills", hint: "Knowledge packs", icon: Sparkles },
@@ -80,6 +83,8 @@ export default function SettingsView() {
         <section key={tab} className="animate-view-in min-w-0 flex-1" aria-label={active.label}>
           {tab === "general" ? (
             <GeneralSettings />
+          ) : tab === "models" ? (
+            <ModelsSettings />
           ) : tab === "notify" ? (
             <NotifySettings />
           ) : tab === "mcp" ? (
@@ -98,6 +103,7 @@ export default function SettingsView() {
 function GeneralSettings() {
   const [fields, setFields] = useState<SettingField[] | null>(null);
   const [path, setPath] = useState("");
+  const [modelsSaved, setModelsSaved] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [cleared, setCleared] = useState<Set<string>>(new Set());
@@ -111,6 +117,7 @@ function GeneralSettings() {
       const data = await fetchSettings();
       setFields(data.fields);
       setPath(data.path);
+      setModelsSaved(data.models_saved === true);
       setDraft({});
       setCleared(new Set());
       setLoadError(null);
@@ -166,6 +173,11 @@ function GeneralSettings() {
         </p>
       </div>
 
+      {modelsSaved && (
+        <p className="rounded-lg border border-[#2a2a2a] bg-white/[0.02] px-4 py-3 text-sm text-[#aaa]">
+          Scans take their models from the Models tab. The model fields here only matter to the command line.
+        </p>
+      )}
       {loadError && <p className="text-sm text-red-400">{loadError}</p>}
       {!fields && !loadError && <Loader2 className="h-5 w-5 animate-spin text-[#666]" />}
 
