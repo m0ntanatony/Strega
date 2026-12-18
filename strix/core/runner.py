@@ -65,7 +65,7 @@ from strix.core.paths import run_dir_for, runtime_state_dir
 from strix.core.sessions import open_agent_session
 from strix.report.state import get_global_report_state
 from strix.report.traffic_recorder import TrafficRecorder
-from strix.runtime import session_manager
+from strix.runtime import session_manager, workspace_volume
 from strix.telemetry import set_scan_phase
 from strix.telemetry.logging import set_scan_id, setup_scan_logging
 from strix.tools.finish.tool import finish_scan
@@ -235,6 +235,40 @@ def _effort_model(models: Sequence[str], effort: int | None) -> str:
     if effort is None or effort not in range(1, len(models) + 1):
         raise ValueError(f"effort must be a whole number from 1 to {len(models)}")
     return models[effort - 1]
+
+
+
+def sandbox_is_new_notice(*, workspace_kept: bool) -> str:
+    """What a resumed scan's agents are told about the sandbox they now run in."""
+    files = (
+        "Files under /workspace are kept."
+        if workspace_kept
+        else "Everything in /workspace is gone too, apart from mounted source code."
+    )
+    return (
+        "The scan was stopped and has resumed in a new sandbox container. "
+        f"{files} Gone: processes and terminal sessions started before (servers, "
+        "listeners, background scans), browser sessions and logins, and anything "
+        "written outside /workspace (packages installed system-wide or under ~, /tmp). "
+        "Restart what you still need, and keep new files under /workspace."
+    )
+
+
+async def _tell_agents_the_sandbox_is_new(coordinator: AgentCoordinator, root_id: str) -> None:
+    """Queue the notice for the root and every sub-agent that carries on running."""
+    notice = sandbox_is_new_notice(workspace_kept=workspace_volume.is_kept())
+    async with coordinator._lock:
+        targets = [
+            aid
+            for aid, status in coordinator.statuses.items()
+            if aid == root_id or status == "running"
+        ]
+    for aid in targets:
+        await coordinator.send(
+            aid,
+            {"from": "system", "type": "notice", "priority": "high", "content": notice},
+            interrupt=False,
+        )
 
 
 async def run_strix_scan(
@@ -772,6 +806,9 @@ async def run_strix_scan(
             )
 
         initial_input: Any = [] if is_resume else root_task
+
+        if is_resume:
+            await _tell_agents_the_sandbox_is_new(coordinator, root_id)
 
         # Resume + new ``--instruction``: SDK replay drives root from
         # agents.db with ``initial_input=[]``, so a brand-new instruction

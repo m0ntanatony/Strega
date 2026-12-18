@@ -32,7 +32,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import RUNS_DIR_NAME, run_record_path
+from strix.interface.web import sandbox
 from strix.interface.web.control import CONTROL_ENV
+from strix.runtime import workspace_volume
 
 
 if TYPE_CHECKING:
@@ -660,6 +662,9 @@ class JobManager:
         # Where the CVE tracker's local database lives, so the agents'
         # ``cve_search`` can answer from it instead of hitting NVD per scan.
         env["STRIX_WEB_DATA"] = str(self.data_dir)
+        # A stopped run picks up again in a new sandbox: keep its files. The
+        # server's own environment can turn this off with "0".
+        env.setdefault(workspace_volume.KEEP_ENV, "1")
         # Never leak the web password into scan processes (and their sandbox).
         for key in ("STRIX_WEB_PASSWORD", "STRIX_WEB_PASSWORD_HASH"):
             env.pop(key, None)
@@ -790,6 +795,9 @@ class JobManager:
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
                 removed = True
+        # The files its sandbox kept between resumes go with it.
+        if sandbox.remove_workspace(name):
+            removed = True
         return removed
 
     def shutdown(self) -> None:

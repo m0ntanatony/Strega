@@ -47,6 +47,8 @@ from docker.types import Mount as DockerSDKMount  # type: ignore[import-untyped,
 from docker.utils import parse_repository_tag  # type: ignore[import-untyped, unused-ignore]
 from requests.exceptions import RequestException
 
+from strix.runtime.workspace_volume import LABEL, kept_volume
+
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +282,8 @@ class StrixDockerSandboxClient(DockerSandboxClient):
                     )
                 )
 
+        self._apply_workspace_volume(create_kwargs)
+
         logger.debug(
             "Creating sandbox container: image=%s caps=%s exposed_ports=%s",
             image,
@@ -293,6 +297,23 @@ class StrixDockerSandboxClient(DockerSandboxClient):
             image,
         )
         return container
+
+    def _apply_workspace_volume(self, create_kwargs: dict[str, Any]) -> None:
+        """Mount the run's own volume on ``/workspace`` when it is to be kept.
+
+        A new volume starts as a copy of the image's ``/workspace``; the next
+        container of the same run (a resumed scan) mounts the same files. The
+        source trees bind-mounted under ``/workspace`` still go on top of it.
+        """
+        name = kept_volume()
+        if name is None:
+            return
+        self.docker_client.volumes.create(
+            name=name, labels={LABEL: os.environ.get("STRIX_RUN_ID", "")}
+        )
+        mounts = create_kwargs.setdefault("mounts", [])
+        mounts.insert(0, DockerSDKMount(target="/workspace", source=name, type="volume"))
+        logger.info("Sandbox /workspace is kept in volume %s", name)
 
     async def create(self, **kwargs: Any) -> SandboxSession:
         session = await super().create(**kwargs)

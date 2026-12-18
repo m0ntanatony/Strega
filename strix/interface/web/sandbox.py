@@ -30,6 +30,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+from strix.runtime import workspace_volume
+
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -111,6 +113,23 @@ def container_for(run: str) -> str:
         msg = "This scan has no sandbox running. It has either finished or not started yet."
         raise SandboxUnavailableError(msg)
     return ids[0]
+
+
+def remove_workspace(run: str) -> bool:
+    """Delete the volume a run's ``/workspace`` was kept in; True when one went.
+
+    Best-effort: no Docker, no such volume, or a container still holding it
+    all leave it be (the reason goes to the log).
+    """
+    if not _RUN_NAME.match(run) or not docker_available():
+        return False
+    try:
+        _run(["docker", "volume", "rm", workspace_volume.volume_name(run)])
+    except SandboxUnavailableError as exc:
+        if "no such volume" not in str(exc).lower():
+            logger.warning("could not remove the workspace volume of %s: %s", run, exc)
+        return False
+    return True
 
 
 # -- paths ---------------------------------------------------------------------------
