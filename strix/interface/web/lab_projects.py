@@ -74,6 +74,12 @@ _METADATA = re.compile(
     re.IGNORECASE,
 )
 _HISTORY_MAX = 50
+# A release commit's code change that is only its version number: a line
+# naming a version and carrying one ("__version__ = '1.0.1'", "const Version = ...").
+_VERSION_LINE = re.compile(r"version.*\d+\.\d+|\d+\.\d+.*version", re.IGNORECASE)
+_VERSION_BUMP_MAX_LINES = 40
+# How far back along the main line to look for the merge that brought a fix in.
+_LANDING_SEARCH = 20_000
 DEPLOY_MODES = ("compose", "image", "auto", "none")
 
 #: A project whose software has source to read (the default), and one that
@@ -687,9 +693,76 @@ class Projects:
         return [line.strip() for line in out.splitlines() if line.strip()][:2000]
 
     def fixes_code(self, project_id: str, sha: str) -> bool:
-        """Whether a commit changes code, rather than only release metadata."""
-        files = self.changed_files(project_id, sha)
-        return any(not _METADATA.search(name) for name in files)
+        """Whether a commit changes code, rather than only release metadata.
+
+        A release that bumps a version string kept in code (``__version__``,
+        ``version.go``'s constant) is still only a release.
+        """
+        files = [name for name in self.changed_files(project_id, sha) if not _METADATA.search(name)]
+        return bool(files) and not self._only_version_lines(project_id, sha, files)
+
+    def _only_version_lines(self, project_id: str, sha: str, files: list[str]) -> bool:
+        repo = self._ready_repo(project_id)
+        try:
+            diff = git(repo, "show", "--format=", "--unified=0", "--no-color", "-m",
+                       "--first-parent", sha, "--", *files[:200])  # fmt: skip
+        except LabError:
+            return False
+        changed = [
+            line[1:].strip()
+            for line in diff.splitlines()
+            if line[:1] in {"+", "-"} and not line.startswith(("+++", "---"))
+        ]
+        changed = [line for line in changed if line]
+        return (
+            0 < len(changed) <= _VERSION_BUMP_MAX_LINES
+            and all(len(line) < 200 and _VERSION_LINE.search(line) for line in changed)
+        )
+
+    def _is_ancestor(self, repo: Path, older: str, newer: str) -> bool:
+        try:
+            git(repo, "merge-base", "--is-ancestor", older, newer)
+        except LabError:
+            return False
+        return True
+
+    def _landing(self, project_id: str, sha: str) -> str:
+        """The commit on the main line that brought ``sha`` in.
+
+        ``sha`` itself when it is on the main line; otherwise the merge of the
+        pull request it was part of. The main line is the default branch, or
+        else a branch holding ``sha`` (a backport branch).
+        """
+        repo = self._ready_repo(project_id)
+        branch = self.require(project_id).get("default_branch")
+        tips = [f"refs/remotes/origin/{branch}"] if branch else []
+        with contextlib.suppress(LabError):
+            tips += git(repo, "for-each-ref", "--contains", sha, "--format=%(refname)",
+                        "refs/remotes/origin").split()  # fmt: skip
+        for tip in dict.fromkeys(tips):
+            if tip.endswith("/HEAD") or not self._is_ancestor(repo, sha, tip):
+                continue
+            try:
+                chain = git(repo, "rev-list", "--first-parent", f"--max-count={_LANDING_SEARCH}",
+                            "--end-of-options", tip).split()  # fmt: skip
+            except LabError:
+                continue
+            if sha in chain:
+                return sha
+            # Newest first: every commit up to the landing holds ``sha``, none after.
+            low, high = 0, len(chain) - 1
+            if not self._is_ancestor(repo, sha, chain[0]) or self._is_ancestor(
+                repo, sha, chain[high]
+            ):
+                continue
+            while low < high - 1:
+                middle = (low + high) // 2
+                if self._is_ancestor(repo, sha, chain[middle]):
+                    low = middle
+                else:
+                    high = middle
+            return chain[low]
+        return sha
 
     def _fix_by_message(self, project_id: str, ids: Sequence[str], before: str) -> str:
         """The oldest commit before ``before`` whose message cites the advisory."""
@@ -708,6 +781,52 @@ class Projects:
         return ""
 
     def one_day_refs(
+        self,
+        project_id: str,
+        fix_ref: str,
+        *,
+        advisory_ids: Sequence[str] = (),
+        advisory_fixes: Sequence[str] = (),
+    ) -> dict[str, str]:
+        """The pair of commits a 1-day runs on (see :meth:`_pair`), checked
+        against every fix commit the advisory names: a vulnerable build that
+        already holds one of them moves back to before the oldest."""
+        refs = self._pair(project_id, fix_ref, advisory_ids=advisory_ids)
+        repo = self._ready_repo(project_id)
+        held = []
+        for ref in dict.fromkeys(advisory_fixes):
+            with contextlib.suppress(LabError):
+                sha = self.resolve(project_id, ref)
+                if (
+                    sha != refs["fix"]
+                    and self._is_ancestor(repo, sha, refs["vulnerable"])
+                    and self.fixes_code(project_id, sha)
+                ):
+                    held.append(sha)
+        if not held:
+            return refs
+        # The one none of the others is older than.
+        oldest = next(
+            sha
+            for sha in held
+            if not any(other != sha and self._is_ancestor(repo, other, sha) for other in held)
+        )
+        parents = self.commit_info(project_id, self._landing(project_id, oldest))["parents"]
+        if not parents:
+            return refs
+        was = refs["vulnerable"]
+        return {
+            "fix": refs["fix"],
+            "vulnerable": parents[0],
+            "kind": "range",
+            "note": (
+                f"{was[:10]}, the build before {refs['fix'][:10]}, already holds the advisory's "
+                f"fix {oldest[:10]}, so the vulnerable version is the one before that: "
+                f"{parents[0][:10]}. The fix is the range between the two."
+            ),
+        }
+
+    def _pair(
         self, project_id: str, fix_ref: str, *, advisory_ids: Sequence[str] = ()
     ) -> dict[str, str]:
         """The pair of commits a 1-day runs on: what to attack, and what fixed it.
@@ -725,6 +844,22 @@ class Projects:
         fix = self.resolve(project_id, fix_ref)
         info = self.commit_info(project_id, fix)
         if self.fixes_code(project_id, fix):
+            landing = self._landing(project_id, fix)
+            if landing != fix:
+                # One commit of a pull request; the commits before it in the
+                # same pull request may hold the fix itself.
+                parents = self.commit_info(project_id, landing)["parents"]
+                if parents:
+                    return {
+                        "fix": landing,
+                        "vulnerable": parents[0],
+                        "kind": "pr",
+                        "note": (
+                            f"{fix[:10]} came in with {landing[:10]}, the merge of a pull "
+                            "request, so the vulnerable version is the main line just before "
+                            "that merge and the fix is the whole pull request."
+                        ),
+                    }
             if not info["parents"]:
                 raise LabError("The fix commit has no parent to use as the vulnerable version.")
             return {"fix": fix, "vulnerable": info["parents"][0], "kind": "patch", "note": ""}

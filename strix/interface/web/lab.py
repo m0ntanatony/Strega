@@ -292,6 +292,12 @@ class Lab:
             project_id,
             str(body.get("fix") or ""),
             advisory_ids=_ids(advisory),
+            advisory_fixes=[
+                str(f.get("sha") or "")
+                for f in (advisory or {}).get("fixes") or []
+                if isinstance(f, dict)
+                and same_repo(str(f.get("repo_url") or ""), project["repo_url"])
+            ],
         )
         fix, vulnerable, caveat = refs["fix"], refs["vulnerable"], refs["note"]
         commit = self.projects.commit_info(project_id, fix)
@@ -307,10 +313,11 @@ class Lab:
         lab["fix"] = fix
         lab["advisory_id"] = (advisory or {}).get("id")
         lab["vulnerable_note"] = caveat
-        # For a release there is no single patch to read: show what the release changed.
+        # For a release, a pull request or a range there is no single commit to
+        # read: show everything between the two builds.
         patch = (
             self.projects.range_text(project_id, vulnerable, fix)
-            if refs["kind"] == "release"
+            if refs["kind"] in {"release", "pr", "range"}
             else self.projects.patch_text(project_id, fix)
         )
         instruction = self.one_day_instruction(
