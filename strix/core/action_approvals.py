@@ -178,6 +178,7 @@ class LlmJudge:
                 extra_headers={} if dedicated else settings.llm.extra_headers,
                 extra_body={} if dedicated else settings.llm.extra_body,
                 has_tools=False,
+                thinking=settings.llm.model_thinking.get(model_name),
             )
             if effort == "none" and model_name.startswith("openrouter/"):
                 # OpenRouter models that reason by default ignore an omitted setting;

@@ -556,7 +556,10 @@ async def run_strix_scan(
         run_config = RunConfig(
             model=resolved_model,
             model_provider=StrixProvider(),
-            model_settings=model_settings_for(model_name=resolved_model),
+            model_settings=model_settings_for(
+                model_name=resolved_model,
+                thinking=settings.llm.model_thinking.get(resolved_model),
+            ),
             sandbox=SandboxRunConfig(client=bundle["client"], session=bundle["session"]),
             trace_include_sensitive_data=False,
             # A hallucinated tool name is a recoverable model mistake, not a scan-ending
@@ -569,7 +572,9 @@ async def run_strix_scan(
                 run_config,
                 model=name,
                 model_provider=provider_for_model(name, settings, connection),
-                model_settings=model_settings_for(model_name=name),
+                model_settings=model_settings_for(
+                    model_name=name, thinking=settings.llm.model_thinking.get(name)
+                ),
             )
 
         hooks = ReportUsageHooks(

@@ -257,6 +257,14 @@ class TuiLiveView:
             # resuming attributes all of it to the user.
             if role == "user" and (first_user_turn or _is_internal_agent_turn(content)):
                 return
+            if role == "assistant":
+                # A model server with no reasoning parser leaves the thinking
+                # in the reply, between <think> tags.
+                thought, content = split_think_tags(content)
+                if thought:
+                    self._record_thinking(agent_id, thought, timestamp=timestamp)
+                if not content:
+                    return
             self._append_event(
                 agent_id,
                 "chat",
@@ -267,6 +275,12 @@ class TuiLiveView:
                 },
                 timestamp=timestamp,
             )
+            return
+
+        if item_type == "reasoning":
+            thought = _reasoning_text(item)
+            if thought:
+                self._record_thinking(agent_id, thought, timestamp=timestamp)
             return
 
         if item_type == "function_call":
@@ -291,6 +305,15 @@ class TuiLiveView:
                 },
                 timestamp=timestamp,
             )
+
+    def _record_thinking(self, agent_id: str, text: str, *, timestamp: str | None) -> None:
+        """What the model thought before it acted (shown folded in the web UI)."""
+        self._append_event(
+            agent_id,
+            "thinking",
+            {"content": text, "metadata": {"source": "sdk_session"}},
+            timestamp=timestamp,
+        )
 
     def _record_assistant_message(self, agent_id: str, content: str, *, final: bool) -> None:
         if not content:
@@ -467,6 +490,42 @@ _INTERNAL_TURN_PREFIXES = (
         for subject in ("Turn budget:", "Scan cost budget:")
     ),
 )
+
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def split_think_tags(text: str) -> tuple[str, str]:
+    """``(thought, reply)`` of a reply that carries its thinking in <think> tags.
+
+    The chat template of some models opens the tag in the prompt, so the reply
+    starts with the thought and only closes it. Text with no closing tag is
+    all reply.
+    """
+    head, close, tail = text.partition(_THINK_CLOSE)
+    if not close:
+        return "", text
+    before, opened, thought = head.partition(_THINK_OPEN)
+    if opened and before.strip():
+        return "", text  # a tag inside the reply, not a thought ahead of it
+    return (thought if opened else head).strip(), tail.strip()
+
+
+def _reasoning_text(item: dict[str, Any]) -> str:
+    """The readable part of a reasoning item: its full text, else its summary."""
+    for key in ("content", "summary"):
+        parts = item.get(key)
+        if not isinstance(parts, list):
+            continue
+        text = "\n\n".join(
+            str(part.get("text") or "").strip()
+            for part in parts
+            if isinstance(part, dict) and str(part.get("text") or "").strip()
+        )
+        if text:
+            return text
+    return ""
 
 
 def _is_internal_agent_turn(content: str) -> bool:

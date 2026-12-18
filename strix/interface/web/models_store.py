@@ -33,6 +33,7 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+from strix.config.settings import THINKING_LEVELS
 from strix.interface.web.extensions import KEEP_SECRET
 from strix.utils.secret_files import write_secret_text
 
@@ -69,6 +70,8 @@ _LABELS = {role["id"]: role["label"] for role in ROLES}
 
 SIZES = ("small", "medium", "large")
 API_TYPES = ("auto", "chat_completions", "responses")
+# "auto" leaves thinking to the model server's defaults (and the General settings).
+THINKING = ("auto", *THINKING_LEVELS)
 MAX_MODELS = 20
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
@@ -141,6 +144,7 @@ def from_settings() -> list[dict[str, Any]]:
             "api_key": connection["api_key"],
             "api_type": llm.api_type or "auto" if not cards else "auto",
             "size": size,
+            "thinking": "auto",
             "uses": [],
         }
         cards.append(card)
@@ -184,6 +188,7 @@ def describe() -> dict[str, Any]:
     public = []
     for card in cards:
         shown = {key: card.get(key) for key in ("name", "model", "api_base", "api_type", "size")}
+        shown["thinking"] = card.get("thinking") or "auto"
         shown["uses"] = [use for use in card.get("uses") or [] if use in ROLE_IDS]
         shown["api_key"] = KEEP_SECRET if card.get("api_key") else ""
         public.append(shown)
@@ -195,6 +200,7 @@ def describe() -> dict[str, Any]:
         "roles": ROLES,
         "sizes": list(SIZES),
         "api_types": list(API_TYPES),
+        "thinking": list(THINKING),
     }
 
 
@@ -232,6 +238,9 @@ def _clean(entry: Any, index: int, previous: dict[str, dict[str, Any]]) -> dict[
     size = str(entry.get("size") or "medium")
     if size not in SIZES:
         raise ModelsError(f"{label}: size is small, medium or large.")
+    thinking = str(entry.get("thinking") or "auto")
+    if thinking not in THINKING:
+        raise ModelsError(f"{label}: thinking is auto, off, low, medium or high.")
     uses_raw = entry.get("uses") or []
     if not isinstance(uses_raw, list):
         raise ModelsError(f"{label}: uses must be a list.")
@@ -243,6 +252,7 @@ def _clean(entry: Any, index: int, previous: dict[str, dict[str, Any]]) -> dict[
         "api_key": key,
         "api_type": api_type,
         "size": size,
+        "thinking": thinking,
         "uses": uses,
     }
 
@@ -302,8 +312,8 @@ def _saved_card(role: str) -> dict[str, Any] | None:
 def _connection(card: dict[str, Any]) -> dict[str, str]:
     return {
         key: str(card.get(key) or "")
-        for key in ("model", "api_base", "api_key", "api_type")
-        if card.get(key) and not (key == "api_type" and card.get(key) == "auto")
+        for key in ("model", "api_base", "api_key", "api_type", "thinking")
+        if card.get(key) and card.get(key) != "auto"
     }
 
 
@@ -366,9 +376,21 @@ def scan_env() -> dict[str, str | None]:
     env["STRIX_EFFORT_LLMS"] = ",".join(str(card["model"]) for card in children)
     env["STRIX_EFFORT_LLM_CONNECTIONS"] = json.dumps(
         [
-            {key: value for key, value in _connection(card).items() if key != "model"}
+            {
+                key: value
+                for key, value in _connection(card).items()
+                if key not in {"model", "thinking"}
+            }
             for card in children
         ]
+    )
+    # Each model's thinking, wherever in the scan that model runs.
+    env["STRIX_MODEL_THINKING"] = json.dumps(
+        {
+            str(card["model"]): str(card["thinking"])
+            for card in _read() or []
+            if card.get("uses") and (card.get("thinking") or "auto") != "auto"
+        }
     )
     return env
 

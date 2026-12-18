@@ -48,6 +48,7 @@ def _dedupe_model_settings(
         extra_headers=dedupe.extra_headers if dedupe.model else llm.extra_headers,
         extra_body=dedupe.extra_body if dedupe.model else llm.extra_body,
         has_tools=False,
+        thinking=llm.model_thinking.get(model_name),
     )
 
 

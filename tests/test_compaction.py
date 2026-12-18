@@ -148,7 +148,12 @@ def _patch_budget(monkeypatch: pytest.MonkeyPatch, *, keep_tokens: int, window: 
     settings = SimpleNamespace(
         context=context,
         llm=SimpleNamespace(
-            api_key=None, api_base=None, timeout=1, extra_headers=None, extra_body=None
+            api_key=None,
+            api_base=None,
+            timeout=1,
+            extra_headers=None,
+            extra_body=None,
+            model_thinking={},
         ),
     )
     monkeypatch.setattr(compaction, "load_settings", lambda: settings)
@@ -235,6 +240,7 @@ async def test_summarize_routes_through_provider_with_settings(
                 timeout=1,
                 extra_headers={"X-Feature-Key": "svc"},
                 extra_body={"service_tier": "flex"},
+                model_thinking={},
             )
         ),
     )

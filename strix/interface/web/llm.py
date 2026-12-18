@@ -52,7 +52,7 @@ async def _ask_once(
     configure_sdk_model_defaults(settings)
     if connection:
         model_name = connection["model"]
-        own = {key: value for key, value in connection.items() if key != "model"}
+        own = {key: value for key, value in connection.items() if key not in {"model", "thinking"}}
         model = StrixProvider(
             api_key=own.get("api_key") or None,
             base_url=own.get("api_base") or None,
@@ -75,6 +75,7 @@ async def _ask_once(
         extra_body=extra_body,
         has_tools=False,
         max_output_tokens=settings.llm.max_output_tokens,
+        thinking=(connection or {}).get("thinking"),
     )
     response = await asyncio.wait_for(
         model.get_response(

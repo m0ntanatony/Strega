@@ -27,6 +27,10 @@ _BASE_CONFIG = SettingsConfigDict(
 )
 
 
+# What a model can be told about thinking, per model (``STRIX_MODEL_THINKING``).
+THINKING_LEVELS = ("off", "low", "medium", "high")
+
+
 class LlmSettings(BaseSettings):
     model_config = _BASE_CONFIG
 
@@ -42,6 +46,12 @@ class LlmSettings(BaseSettings):
     # means the main model's connection, as before.
     effort_connections: Annotated[list[dict[str, str]], NoDecode] = Field(
         default_factory=list, alias="STRIX_EFFORT_LLM_CONNECTIONS", repr=False
+    )
+    # How much each model thinks, by model id: "off", "low", "medium" or "high".
+    # Written by the web UI's Models page; a model not named here is left to
+    # STRIX_REASONING_EFFORT and its server's defaults, as before.
+    model_thinking: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=dict, alias="STRIX_MODEL_THINKING"
     )
     api_type: ApiType | None = Field(
         default=None,
@@ -174,6 +184,23 @@ class LlmSettings(BaseSettings):
                 }
                 for entry in value
             ]
+        return value
+
+
+    @field_validator("model_thinking", mode="before")
+    @classmethod
+    def _parse_model_thinking(cls, value: object) -> object:
+        """A JSON object of model id to level; anything else in it is dropped."""
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            value = json.loads(value) if value.strip() else {}
+        if isinstance(value, dict):
+            return {
+                str(model).strip(): str(level)
+                for model, level in value.items()
+                if str(model).strip() and str(level) in THINKING_LEVELS
+            }
         return value
 
 

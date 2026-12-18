@@ -311,6 +311,7 @@ async def _summarize(
         extra_headers=llm.extra_headers,
         extra_body=llm.extra_body,
         has_tools=False,
+        thinking=llm.model_thinking.get(model),
     ).resolve(ModelSettings(max_tokens=max_tokens))
     try:
         response = (

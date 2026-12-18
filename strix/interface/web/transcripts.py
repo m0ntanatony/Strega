@@ -59,6 +59,9 @@ _MAX_RUNS = 8
 # which is where an exit code or an error sits -- and the row fetches the
 # whole thing when it is opened (``event_result``).
 RESULT_LIMIT = 1_500
+# How much of a thought comes with the transcript: enough for its folded line
+# and a first look; models write thousands of words before a single step.
+THOUGHT_LIMIT = 1_200
 _KEEP_HEAD = 400
 _KEEP_TAIL = 300
 _KEEP_ITEMS = 200
@@ -438,6 +441,8 @@ class TranscriptCache:
             self._refresh(run_dir, run)
             for event in self._snapshot(run)[1]:
                 if str(event.get("id")) == event_id:
+                    if event.get("type") == "thinking":
+                        return str((event.get("data") or {}).get("content") or "")
                     result = (event.get("data") or {}).get("result")
                     return json.loads(json.dumps(result, default=str))
         raise KeyError(event_id)
@@ -479,6 +484,8 @@ def lighten(event: dict[str, Any], run_name: str) -> dict[str, Any]:
     itself is never changed: the live view still holds it.
     """
     data = event.get("data")
+    if event.get("type") == "thinking" and isinstance(data, dict):
+        return _lighten_thought(event, data, run_name)
     if event.get("type") != "tool" or not isinstance(data, dict) or data.get("result") is None:
         return event
     result = data["result"]
@@ -493,6 +500,23 @@ def lighten(event: dict[str, Any], run_name: str) -> dict[str, Any]:
             **data,
             "result": _cut(result, image, ""),
             "cut": size,
+            "full": f"/api/transcript/event?{query}",
+        },
+    }
+
+
+def _lighten_thought(event: dict[str, Any], data: dict[str, Any], run_name: str) -> dict[str, Any]:
+    """A long thought's beginning; the rest is fetched when someone opens it."""
+    text = str(data.get("content") or "")
+    if len(text) <= THOUGHT_LIMIT:
+        return event
+    query = urllib.parse.urlencode({"run": run_name, "event": str(event.get("id") or "")})
+    return {
+        **event,
+        "data": {
+            **data,
+            "content": text[:THOUGHT_LIMIT],
+            "cut": len(text),
             "full": f"/api/transcript/event?{query}",
         },
     }

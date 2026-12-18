@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from agents.model_settings import ModelSettings
 from openai.types.shared import Reasoning
@@ -20,6 +20,7 @@ from strix.config.models import (
     request_timeout_extra_args,
     routes_through_litellm,
 )
+from strix.config.settings import THINKING_LEVELS
 from strix.core.sessions import scrub_images_from_items
 
 
@@ -254,7 +255,10 @@ def make_model_settings(
     extra_body: dict[str, Any] | None = None,
     has_tools: bool = True,
     max_output_tokens: int | None = None,
+    thinking: str | None = None,
 ) -> ModelSettings:
+    """``thinking`` ("off", "low", "medium", "high") is the model's own setting
+    from the Models page; it replaces ``reasoning_effort`` for that model."""
     headers = _request_headers(model_name, extra_headers)
     model_settings = ModelSettings(
         parallel_tool_calls=parallel_tool_calls if has_tools else None,
@@ -265,7 +269,11 @@ def make_model_settings(
         extra_headers=headers,
         extra_body=dict(extra_body) if extra_body else None,
     )
-    if (
+    if thinking in THINKING_LEVELS:
+        model_settings = model_settings.resolve(
+            thinking_settings(thinking, model_name, extra_body)
+        )
+    elif (
         reasoning_effort is not None
         and reasoning_effort != "none"
         and model_supports_reasoning(model_name)
@@ -320,6 +328,33 @@ def _request_headers(
     if extra_headers:
         headers.update(extra_headers)
     return headers or None
+
+
+def thinking_settings(
+    level: str, model_name: str, extra_body: dict[str, Any] | None = None
+) -> ModelSettings:
+    """A model's thinking, as its server understands it.
+
+    LiteLLM routes (``ollama/``, ``anthropic/``, ...) get ``reasoning_effort``,
+    which LiteLLM translates for the provider. An OpenAI-compatible server
+    (vLLM, SGLang, llama.cpp, LM Studio) gets ``reasoning_effort`` too, which
+    gpt-oss style models read, and the chat template switch Qwen3 style
+    models read; servers ignore the one their model does not use. "off" can
+    only be said to such a server.
+    """
+    litellm = routes_through_litellm(model_name)
+    if level == "off":
+        if litellm:
+            return ModelSettings()
+        switch = {"chat_template_kwargs": {"enable_thinking": False}}
+        return ModelSettings(extra_body={**(extra_body or {}), **switch})
+    effort = cast("Any", level)
+    if litellm:
+        return ModelSettings(reasoning=Reasoning(effort=effort))
+    switch = {"chat_template_kwargs": {"enable_thinking": True}}
+    return ModelSettings(
+        reasoning=Reasoning(effort=effort), extra_body={**(extra_body or {}), **switch}
+    )
 
 
 def _reasoning_settings(
