@@ -105,14 +105,21 @@ export default function TerminalRenderer({ toolName, args, result }: ToolRendere
   let error: string | null = null;
   let exitCode: number | null = null;
 
-  if (res && typeof res === "object") {
+  // The SDK shell answers in plain text ("Chunk ID: …\nOutput:\n…"), which
+  // reaches here wrapped as { __raw } because it is not JSON.
+  const text = typeof res === "string" ? res : res && typeof res.__raw === "string" ? res.__raw : null;
+  // A command left running in its own session: what it printed so far.
+  const stillRunning = text ? /^Process running with session ID (\d+)\s*$/m.exec(text) : null;
+  if (text !== null) {
+    content = text;
+    const code = /^Process exited with code (-?\d+)\s*$/m.exec(text);
+    exitCode = code ? Number(code[1]) : null;
+  } else if (res && typeof res === "object") {
     content = typeof res.content === "string" ? res.content : null;
     error = typeof res.error === "string" ? res.error : null;
     exitCode = typeof res.exit_code === "number" ? res.exit_code : null;
     const s = typeof res.status === "string" ? res.status : "";
     if (s === "running" || s === "command still running") content = null;
-  } else if (typeof res === "string") {
-    content = res;
   }
 
   const output = content ? formatOutput(cleanOutput(content, command)) : null;
@@ -123,6 +130,9 @@ export default function TerminalRenderer({ toolName, args, result }: ToolRendere
       {command && <SyntaxBlock code={command} language="bash" collapsible />}
       {error && <CodeBlock className="text-red-400/70">{error}</CodeBlock>}
       {output && <CodeBlock className="text-[#666]">{output}</CodeBlock>}
+      {stillRunning && (
+        <div className="font-mono text-[13px] text-[#888] mt-0.5">still running in session {stillRunning[1]}</div>
+      )}
       {exitCode != null && exitCode !== 0 && (
         <div className="font-mono text-[13px] text-red-400/70 mt-0.5">exit code {exitCode}</div>
       )}
