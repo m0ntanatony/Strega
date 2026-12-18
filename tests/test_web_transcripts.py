@@ -13,6 +13,7 @@ from strix.core.sessions import open_agent_session, replace_session_items
 from strix.interface.viewer.transcript import build_run_state
 from strix.interface.web import transcripts
 from strix.interface.web.transcripts import TranscriptCache
+from strix.llm import compaction
 
 
 if TYPE_CHECKING:
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from strix.interface.web.server import WebState
     from tests.test_web import Client
 
+from tests.test_compaction import _patch_budget, _patch_summary
 from tests.test_web import config_file, fake_scan, web  # noqa: F401 - fixtures
 
 
@@ -313,3 +315,82 @@ def test_the_routes_serve_a_cut_result_and_its_image(
     assert client.get("/api/transcript/event?run=shots&event=tool_999")[0] == 404
     not_an_image = f"/api/transcript/image?run=shots&event={tool['id']}&path=html"
     assert client.request(not_an_image)[0] == 404
+
+
+def test_a_compacted_run_still_shows_its_first_messages(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compaction shortens what the model sees, not what the operator can read."""
+
+    cache = TranscriptCache()
+    run.agent(ROOT, "Root Agent", None)
+    run.agent(CHILD, "Child", ROOT)
+    run.add(ROOT, _user("Test the login form"), *[_say(f"early step {i}") for i in range(12)])
+    run.add(CHILD, _user("child task"), _say("child step"))
+    before = cache.payload(run.dir)
+
+    _patch_budget(monkeypatch, keep_tokens=60, window=4_000)
+    _patch_summary(monkeypatch, "SUMMARY OF THE EARLY STEPS")
+
+    def compact() -> None:
+        async def go() -> bool:
+            session = open_agent_session(ROOT, run.state / "agents.db")
+            try:
+                return await compaction.maybe_compact(session, model="m", force=True)
+            finally:
+                session.close()
+
+        assert asyncio.run(go()) is True
+
+    compact()
+    run.add(ROOT, *[_say(f"middle step {i}") for i in range(10)])
+    run.add(CHILD, _say("child later"))
+    compact()  # again: the first summary is itself compacted away
+    run.add(ROOT, _say("after the summary"))
+
+    expected = [
+        "Test the login form",
+        *[f"early step {i}" for i in range(12)],
+        *[f"middle step {i}" for i in range(10)],
+        "after the summary",
+    ]
+    for payload in (cache.payload(run.dir, before["cursor"]), build_run_state(run.dir)):
+        texts = [
+            e["data"].get("content")
+            for e in payload["events"]
+            if e["type"] == "chat" and e["agent_id"] == ROOT
+        ]
+        # Everything, in order, once; the summary the model reads is not shown.
+        assert texts == expected
+        child = [e["data"].get("content") for e in payload["events"] if e["agent_id"] == CHILD]
+        assert "child step" in child and "child later" in child
+    assert _normalized(cache.payload(run.dir)) == _normalized(build_run_state(run.dir))
+
+
+def test_a_failed_compaction_does_not_show_the_conversation_twice(run: Run) -> None:
+    run.agent(ROOT, "Root Agent", None)
+    run.add(ROOT, _user("task"), _say("one"), _say("two"), _say("three"))
+
+    async def go() -> None:
+        session = open_agent_session(ROOT, run.state / "agents.db")
+        real_add = session.add_items
+        calls = 0
+
+        async def add_items(items: list[Any]) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("disk full")
+            await real_add(items)
+
+        session.add_items = add_items  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError):
+                await replace_session_items(session, [_say("summary")], compacted=3)
+        finally:
+            session.close()
+
+    asyncio.run(go())
+    events = build_run_state(run.dir)["events"]
+    texts = [e["data"].get("content") for e in events if e["type"] == "chat"]
+    assert texts == ["Test the login form", "one", "two", "three"]

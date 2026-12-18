@@ -452,6 +452,9 @@ _INTERNAL_TURN_PREFIXES = (
     # delivers from another agent or from the system, which wraps the stall,
     # terminal and budget-extension notices in strix.core.execution too.
     "[Message from ",
+    # strix.llm.compaction._checkpoint_item: the summary the model reads in
+    # place of the turns before it, which the transcript still shows.
+    "<conversation-checkpoint>",
     # strix.core.inputs.child_initial_input: a subagent's parent context.
     "== Inherited context from parent",
     # strix.core.execution: the no-tool-call recovery nudge, both modes.

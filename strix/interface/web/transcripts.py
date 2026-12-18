@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import run_record_path, runtime_state_dir
+from strix.core.sessions import message_source
 from strix.interface.tui.approval_history import _history_path, read_approval_history
 from strix.interface.tui.history import _sqlite_timestamp_to_iso
 from strix.interface.tui.live_view import TuiLiveView
@@ -341,13 +342,15 @@ class TranscriptCache:
                 if str(r[1]) in followed
             )
         # Agents seen for the first time: all of their rows.
+        source = message_source(conn)
         for session in known - followed:
             if session not in marks:
                 continue
             rows.extend(
                 (int(r[0]), session, r[2], r[3])
                 for r in conn.execute(
-                    "select id, session_id, message_data, created_at from agent_messages "
+                    # With the rows compaction took out: the whole conversation.
+                    f"select id, session_id, message_data, created_at from {source} "  # noqa: S608 - fixed SQL
                     "where session_id = ? order by id",
                     (session,),
                 )

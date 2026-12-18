@@ -392,7 +392,9 @@ async def maybe_compact(
         return False
 
     new_items = [_checkpoint_item(summary), *recent]
-    rewritten = await replace_session_items(session, new_items, expected_len=len(items))
+    rewritten = await replace_session_items(
+        session, new_items, expected_len=len(items), compacted=split
+    )
     if rewritten:
         logger.info(
             "compacted %s: %d items (~%d tok) -> %d items (summary + %d recent)",

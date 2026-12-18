@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from strix.core.paths import runtime_state_dir
+from strix.core.sessions import message_source
 
 
 if TYPE_CHECKING:
@@ -35,8 +36,10 @@ def load_session_history(run_dir: Path, agent_ids: Any) -> list[tuple[str, dict[
             uri=True,
             check_same_thread=False,
         )
+        # Rows compaction took out of a session too: the whole conversation.
+        source = message_source(conn)
         rows = conn.execute(
-            "select id, session_id, message_data, created_at from agent_messages order by id"
+            f"select id, session_id, message_data, created_at from {source} order by id"  # noqa: S608 - fixed SQL
         ).fetchall()
     except sqlite3.Error:
         logger.exception("Failed to hydrate TUI history from %s", agents_db)

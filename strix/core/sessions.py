@@ -123,17 +123,81 @@ async def _rewrite_session(
         return True
 
 
+# Rows compaction takes out of an agent's session. The model no longer sees
+# them, but the operator reads the whole conversation: the transcript readers
+# merge this table with the live one, by the rows' original ids.
+COMPACTED_TABLE = "strix_compacted_messages"
+_BOTH_TABLES = (
+    "(select id, session_id, message_data, created_at from agent_messages union all "
+    "select id, session_id, message_data, created_at from strix_compacted_messages)"
+)
+
+
+def message_source(conn: sqlite3.Connection) -> str:
+    """What to read an agent's whole conversation from, compacted rows included."""
+    found = conn.execute(
+        "select 1 from sqlite_master where type = 'table' and name = ?", (COMPACTED_TABLE,)
+    ).fetchone()
+    if not found:
+        return "agent_messages"
+    return _BOTH_TABLES
+
+
+def _keep_compacted(session: Session, count: int, expected: int) -> list[int]:
+    """Copy the session's first ``count`` stored rows aside; their ids, or none."""
+    if count <= 0 or not isinstance(session, SQLiteSession):
+        return []
+    with session._locked_connection() as conn:
+        rows = conn.execute(
+            f"select id, message_data, created_at from {session.messages_table} "  # noqa: S608 - the SDK's own table name
+            "where session_id = ? order by id",
+            (session.session_id,),
+        ).fetchall()
+        if len(rows) != expected:
+            # An unreadable row: which rows the items are is not known.
+            logger.warning("not keeping compacted rows: %d rows for %d items", len(rows), expected)
+            return []
+        conn.execute(
+            f"create table if not exists {COMPACTED_TABLE} ("
+            "id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, "
+            "message_data TEXT NOT NULL, created_at TIMESTAMP)"
+        )
+        conn.executemany(
+            f"insert or ignore into {COMPACTED_TABLE} "  # noqa: S608 - a constant
+            "(id, session_id, message_data, created_at) values (?, ?, ?, ?)",
+            [(r[0], session.session_id, r[1], r[2]) for r in rows[:count]],
+        )
+        conn.commit()
+    return [int(r[0]) for r in rows[:count]]
+
+
+def _drop_compacted(session: Session, ids: list[int]) -> None:
+    if not ids or not isinstance(session, SQLiteSession):
+        return
+    with session._locked_connection() as conn:
+        conn.executemany(
+            f"delete from {COMPACTED_TABLE} where id = ?",  # noqa: S608 - a constant
+            [(i,) for i in ids],
+        )
+        conn.commit()
+
+
 async def replace_session_items(
     session: Session,
     new_items: list[Any],
     *,
     expected_len: int | None = None,
+    compacted: int = 0,
 ) -> bool:
     """Overwrite the session's items, restoring the originals on failure.
 
     When ``expected_len`` is given, the rewrite is skipped if the session no
     longer has that many items (a concurrent writer changed it), so a slow
     compaction summary can't clobber newer turns.
+
+    ``compacted`` is how many of the session's first items leave it for good
+    (compaction's summarised head). They are kept aside for the transcript,
+    which shows the whole conversation, not only what the model still sees.
     """
     async with session_write_lock(session):
         original = list(await session.get_items())
@@ -145,6 +209,7 @@ async def replace_session_items(
             )
             return False
         rebuilt = cast("list[TResponseInputItem]", new_items)
+        kept = await asyncio.to_thread(_keep_compacted, session, compacted, len(original))
         await session.clear_session()
         try:
             await session.add_items(rebuilt)
@@ -152,6 +217,8 @@ async def replace_session_items(
             logger.exception("session rewrite failed; restoring original items")
             await session.clear_session()
             await session.add_items(original)
+            # The originals are back under new ids: the copies would show twice.
+            await asyncio.to_thread(_drop_compacted, session, kept)
             raise
         return True
 
