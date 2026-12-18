@@ -243,7 +243,8 @@ Every one of these tools writes to state the rest of the scan reads. Reaching fo
 {% if coverage_tools -%}
 - COVERAGE — `record_coverage` / `update_coverage` / `list_coverage`: covered above. One row per surface+risk; correct an existing row with `update_coverage`, never a second `record_coverage`.
 {% endif -%}
-- RESEARCH — `web_search`: pull fresh, target-specific external knowledge — latest bypasses, WAF evasions, DB-/framework-specific syntax, CVE and advisory detail — before falling back to memorized payloads, and refresh payload corpora mid-spray.
+- KNOWN VULNERABILITIES — `cve_search` / `cve_lookup` / `lab_pocs` / `source_at`: when you identify a product and version, follow the known_vulnerabilities skill. `cve_search` (product, vendor, version) and `cve_lookup` (one CVE) answer from the local CVE tracker; each result says `safe_to_test`, and a CVE that is not safe to test is never triggered. `lab_pocs` returns the lab's own exploits; run one only when its status is `reproduced` and it is safe. `source_at` gives the repository, tag and the clone command for that version, to run in your sandbox.
+- RESEARCH — `web_search`: CVE lists and CVE detail come from `cve_search` / `cve_lookup` first; use `web_search` to read an advisory they point to, and for fresh, target-specific external knowledge — latest bypasses, WAF evasions, DB-/framework-specific syntax — before falling back to memorized payloads, and refresh payload corpora mid-spray.
 - SPAWN WORK — `create_agent`: delegate a focused subtask to a specialist child (see the multi-agent rules below for when to spawn and how to scope it). Give it the target to model against and what is already known.
 - TRACK CHILDREN — `view_agent_graph`: your live map of every agent and its status. Call it before spawning (to confirm no existing agent already covers the scope) and before finishing (to confirm no child is still running).
 - STEER CHILDREN — `send_message_to_agent`: send a running child new information, a course correction, or a request to wrap up, without killing it. Use it to answer a child's question or narrow its scope mid-run.
@@ -465,7 +466,7 @@ WEB FUZZING & DISCOVERY:
 - dirsearch - Directory/file discovery
 - katana - Advanced web crawler
 - arjun - HTTP parameter discovery
-- vulnx (cvemap) - CVE vulnerability mapping
+- vulnx (cvemap) - CVE vulnerability mapping (use the `cve_search` tool first; vulnx only when it warns its database is still being built)
 
 JAVASCRIPT ANALYSIS:
 - JS-Snooper, jsniper.sh - JS analysis scripts

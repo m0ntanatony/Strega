@@ -30,8 +30,10 @@ Thorough understanding before exploitation. Test every parameter, every endpoint
 - Review file handling: upload, download, processing
 - Understand the deployment model and infrastructure assumptions
 - Check all dependency versions and repository risks against CVE/misconfiguration data
-- For quick CVE lookups on a named product/version, use `vulnx search <query>`
-  (ProjectDiscovery's CVE database) before falling back to web_search
+- For CVE lookups on a named product/version, use the `cve_search` tool
+  (product, vendor, version) and `cve_lookup` for each candidate, following the
+  known_vulnerabilities skill; use `vulnx search <query>` only when `cve_search`
+  warns the local database is still being built
 
 **Blackbox (no source)**
 - Exhaustive subdomain enumeration with multiple sources and tools
