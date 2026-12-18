@@ -834,3 +834,328 @@ def test_json_replies_are_repaired(reply: str, expected: dict[str, Any]) -> None
     from strix.interface.web.llm import json_object  # noqa: PLC0415
 
     assert json_object(reply) == expected
+
+
+# -- goals written for the operator ----------------------------------------------
+
+
+def test_goals_are_written_from_the_instruction() -> None:
+    seen: list[tuple[str, Any]] = []
+
+    def ask(system: str, user: Any) -> str:
+        seen.append((system, user))
+        return '{"goals": ["Every API endpoint is tested as alice and unauthenticated"]}'
+
+    goals = goal_rules.write_goals(
+        {
+            "targets": ["https://app.example"],
+            "instruction": "Focus on the authenticated API",
+            "scan_mode": "deep",
+        },
+        ask,
+    )
+    assert goals[0].startswith("Every API endpoint")
+    assert goals[-1] == goal_rules.KNOWN_VULNS_GOAL
+    # The model is told what the operator asked for, and nothing else.
+    system, user = seen[0]
+    assert '{"goals"' in system
+    assert "Focus on the authenticated API" in str(user)
+    assert "https://app.example" in str(user)
+
+
+def test_the_known_vulnerability_goal_is_for_live_targets_only() -> None:
+    def ask(system: str, user: Any) -> str:
+        del system, user
+        return '{"goals": ["Every route handler is reviewed for missing authorization"]}'
+
+    code = goal_rules.write_goals(
+        {
+            "targets": ["./src", "git@github.com:acme/api.git", "https://github.com/acme/api"],
+            "instruction": "",
+            "scan_mode": "deep",
+        },
+        ask,
+    )
+    assert goal_rules.KNOWN_VULNS_GOAL not in code
+    host = goal_rules.write_goals(
+        {"targets": ["app.example.com"], "instruction": "", "scan_mode": "deep"}, ask
+    )
+    assert host[-1] == goal_rules.KNOWN_VULNS_GOAL
+
+    # Never twice, and never more than four in all.
+    def already(system: str, user: Any) -> str:
+        del system, user
+        goals = [f"goal {i}" for i in range(6)]
+        return json.dumps({"goals": [*goals, goal_rules.KNOWN_VULNS_GOAL]})
+
+    goals = goal_rules.write_goals(
+        {"targets": ["https://a"], "instruction": "", "scan_mode": "quick"}, already
+    )
+    assert goals.count(goal_rules.KNOWN_VULNS_GOAL) == 1
+    assert 2 <= len(goals) <= 4
+
+
+def test_junk_from_the_model_falls_back() -> None:  # Review Focus 4
+    context = {"targets": ["https://a"], "instruction": "", "scan_mode": "quick"}
+    many = '{"goals": [' + ",".join(f'"g{i}"' for i in range(30)) + "]}"
+    for reply in ("sure! here are goals", many, '{"goals": []}', '{"goals": [{"a": 1}]}'):
+        assert goal_rules.write_goals(context, _writer(reply)) == goal_rules.FALLBACK_GOALS
+
+    def down(system: str, user: Any) -> str:
+        del system, user
+        raise RuntimeError("No model configured")
+
+    assert goal_rules.write_goals(context, down) == goal_rules.FALLBACK_GOALS
+    assert goal_rules.KNOWN_VULNS_GOAL in goal_rules.FALLBACK_GOALS
+    assert len(goal_rules.FALLBACK_GOALS) == 3
+
+
+_WRITTEN = '{"goals": ["Every login form is tested for credential stuffing"]}'
+
+
+def _writer(reply: str = _WRITTEN) -> Any:
+    calls: list[Any] = []
+
+    def ask(system: str, user: Any) -> str:
+        del system
+        calls.append(user)
+        return reply
+
+    ask.calls = calls  # type: ignore[attr-defined]
+    return ask
+
+
+def test_auto_goals_are_only_kept_when_none_were_typed() -> None:
+    request = LaunchRequest.from_payload({"targets": ["https://example.com"], "auto_goals": True})
+    assert request.auto_goals is True
+    assert request.public()["auto_goals"] is True
+    # Nothing about them reaches the scan at launch: they are written later.
+    assert request.task() == ""
+    typed = LaunchRequest.from_payload(
+        {"targets": ["https://example.com"], "auto_goals": True, "goals": ["Find an RCE"]}
+    )
+    assert typed.auto_goals is False
+    assert LaunchRequest.from_payload({"targets": ["https://example.com"]}).auto_goals is False
+
+
+def test_a_launch_with_auto_goals_gets_them_after_it_starts(jobs: JobManager) -> None:
+    data_dir = jobs.runs_dir.parent
+    ask = _writer()
+    keeper = GoalKeeper(data_dir, jobs, ask=ask)
+    run = jobs.launch(
+        LaunchRequest.from_payload(
+            {
+                "targets": ["https://example.com"],
+                "instruction": "Stay on the customer portal",
+                "auto_goals": True,
+            }
+        )
+    )
+    keeper.wait(run)
+    state = keeper.store.read(run) or {}
+    assert state["written"] == "auto"
+    assert state["goals_sent"] is False
+    assert [goal["text"] for goal in state["goals"]] == [
+        "Every login form is tested for credential stuffing",
+        goal_rules.KNOWN_VULNS_GOAL,
+    ]
+    assert (keeper.status(run) or {})["written"] == "auto"
+    assert "Stay on the customer portal" in str(ask.calls[0])
+    # The scan was not held back for them: its argv carries no goals.
+    _wait(lambda: bool(_rounds(data_dir)))
+    assert "OPERATOR GOALS" not in " ".join(_rounds(data_dir)[0])
+
+
+def test_no_auto_goals_unless_asked(jobs: JobManager) -> None:
+    data_dir = jobs.runs_dir.parent
+
+    def ask(system: str, user: Any) -> str:
+        del system, user
+        raise AssertionError("no goals were asked for")
+
+    keeper = GoalKeeper(data_dir, jobs, ask=ask)
+    run = jobs.launch(LaunchRequest.from_payload({"targets": ["https://example.com"]}))
+    keeper.wait(run)
+    assert keeper.store.read(run) is None
+
+
+def test_goals_are_not_written_for_a_run_deleted_meanwhile(jobs: JobManager) -> None:
+    """Review Focus 5: the writer finishing late must not bring a ghost run back."""
+    data_dir = jobs.runs_dir.parent
+    release = threading.Event()
+    asked = threading.Event()
+
+    def ask(system: str, user: Any) -> str:
+        del system, user
+        asked.set()
+        release.wait(20)
+        return '{"goals": ["Every form is tested"]}'
+
+    keeper = GoalKeeper(data_dir, jobs, ask=ask)
+    run = jobs.launch(
+        LaunchRequest.from_payload({"targets": ["https://example.com"], "auto_goals": True})
+    )
+    assert asked.wait(20)
+    jobs.stop(run)
+    _wait(lambda: not jobs.is_active(run))
+    assert jobs.delete(run)
+    keeper.forget(run)
+    release.set()
+    keeper.wait(run)
+    assert keeper.store.read(run) is None
+    assert not (keeper.store.dir / f"{run}.json").exists()
+
+
+def test_typed_goals_are_never_overwritten_by_the_writer(jobs: JobManager) -> None:
+    data_dir = jobs.runs_dir.parent
+    release = threading.Event()
+
+    def ask(system: str, user: Any) -> str:
+        del system, user
+        release.wait(20)
+        return '{"goals": ["Every form is tested"]}'
+
+    keeper = GoalKeeper(data_dir, jobs, ask=ask)
+    run = jobs.launch(
+        LaunchRequest.from_payload({"targets": ["https://example.com"], "auto_goals": True})
+    )
+    keeper.set_goals(run, ["Find an RCE"])
+    release.set()
+    keeper.wait(run)
+    state = keeper.store.read(run) or {}
+    assert [goal["text"] for goal in state["goals"]] == ["Find an RCE"]
+    assert "written" not in state
+
+
+def _live_run(jobs: JobManager, run: str) -> None:
+    run_dir = jobs.runs_dir / run
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    jobs._update_job(run, run_name=run, state="running", pid=os.getpid())
+
+
+def _fake_control(sent: list[tuple[Any, str, Any]], *, root: bool = True) -> Any:
+    def call(run_dir: Any, path: str, payload: Any = None, *, timeout: float = 0) -> Any:
+        del timeout
+        if path == "/agents":
+            agents = [{"agent_id": "root", "parent_id": None, "reachable": True}] if root else []
+            return {"agents": agents}
+        sent.append((run_dir, path, payload))
+        return {"ok": True}
+
+    return call
+
+
+def test_auto_goals_are_steered_to_the_running_scan(
+    jobs: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Delivery does not depend on live reviews, which are switched off here.
+    monkeypatch.setenv("STRIX_GOAL_REVIEW_SECONDS", "0")
+    run = "auto-live"
+    _live_run(jobs, run)
+    sent: list[tuple[Any, str, Any]] = []
+    monkeypatch.setattr(goal_rules, "call_control", _fake_control(sent, root=False))
+    keeper = GoalKeeper(jobs.runs_dir.parent, jobs, ask=_writer())
+    state = goal_rules.new_state(["Every login form is tested", goal_rules.KNOWN_VULNS_GOAL])
+    state.update(written="auto", goals_sent=False)
+    keeper.store.write(run, state)
+
+    # No root agent yet: nothing is sent, and it is tried again next time.
+    keeper.tick()
+    assert sent == []
+    assert (keeper.store.read(run) or {})["goals_sent"] is False
+
+    monkeypatch.setattr(goal_rules, "call_control", _fake_control(sent))
+    keeper.tick()
+    assert len(sent) == 1
+    assert sent[0][1] == "/steer"
+    assert sent[0][2]["agent_id"] == "root"
+    assert "OPERATOR GOALS" in sent[0][2]["message"]
+    assert "Every login form is tested" in sent[0][2]["message"]
+    assert (keeper.store.read(run) or {})["goals_sent"] is True
+
+    # Once only.
+    keeper.tick()
+    assert len(sent) == 1
+
+
+def test_a_dead_control_channel_leaves_auto_goals_for_the_next_tick(
+    jobs: JobManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIX_GOAL_REVIEW_SECONDS", "0")
+    run = "auto-gone"
+    _live_run(jobs, run)
+
+    def dead(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise goal_rules.ControlUnavailableError("gone")
+
+    monkeypatch.setattr(goal_rules, "call_control", dead)
+    keeper = GoalKeeper(jobs.runs_dir.parent, jobs, ask=_writer())
+    state = goal_rules.new_state(["Every login form is tested"])
+    state.update(written="auto", goals_sent=False)
+    keeper.store.write(run, state)
+    keeper.tick()
+    assert (keeper.store.read(run) or {})["goals_sent"] is False
+
+
+def test_goals_can_be_written_for_a_cli_run(jobs: JobManager) -> None:
+    data_dir = jobs.runs_dir.parent
+    run = "cli-run"
+    run_dir = jobs.runs_dir / run
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "run_name": run,
+                "status": "completed",
+                "end_time": "later",
+                "targets_info": [{"original": "https://shop.example"}],
+                "instruction": "Only the checkout flow",
+                "scan_mode": "quick",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ask = _writer()
+    keeper = GoalKeeper(data_dir, jobs, ask=ask)
+    assert keeper.write_for(run) == {"ok": True, "goals": None}
+    keeper.wait(run)
+    question = str(ask.calls[0])
+    assert "https://shop.example" in question
+    assert "Only the checkout flow" in question
+    assert "quick" in question
+    state = keeper.store.read(run) or {}
+    assert state["written"] == "auto"
+    # Nothing is running, so they wait for Continue like goals set by hand.
+    assert state["state"] == "paused"
+    with pytest.raises(LaunchError, match="already has goals"):
+        keeper.write_for(run)
+
+
+def test_goals_are_written_once_at_a_time(jobs: JobManager) -> None:
+    data_dir = jobs.runs_dir.parent
+    run = "cli-slow"
+    run_dir = jobs.runs_dir / run
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(
+        json.dumps({"status": "completed", "targets_info": [{"original": "https://a.example"}]}),
+        encoding="utf-8",
+    )
+    release = threading.Event()
+    calls: list[Any] = []
+
+    def ask(system: str, user: Any) -> str:
+        del system
+        calls.append(user)
+        release.wait(20)
+        return '{"goals": ["Every form is tested"]}'
+
+    keeper = GoalKeeper(data_dir, jobs, ask=ask)
+    keeper.write_for(run)
+    with pytest.raises(LaunchError, match="already being written"):
+        keeper.write_for(run)
+    release.set()
+    keeper.wait(run)
+    assert len(calls) == 1
+    assert (keeper.store.read(run) or {})["written"] == "auto"

@@ -2188,3 +2188,102 @@ def test_a_repeat_scan_starts_from_what_earlier_scans_found(web: tuple[Client, W
         "/api/scans", {"targets": ["https://example.com"], "use_memory": False}
     )
     assert "EARLIER SCANS" not in state.jobs.read_job(payload["run"])["request"]["instruction"]
+
+
+def test_goals_can_be_written_for_a_run_that_has_none(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "no-goals")
+    asked: list[Any] = []
+
+    def ask(system: str, user: Any) -> str:
+        del system
+        asked.append(user)
+        return '{"goals": ["Every page under /account is tested as a second user"]}'
+
+    monkeypatch.setattr(state.goals, "_ask", ask)
+    status, payload, _ = client.request("/api/goals/write", {"run": "no-goals"})
+    assert status == 200, payload
+    assert payload == {"ok": True, "goals": None}
+    state.goals.wait("no-goals")
+    # The web password never reaches the model.
+    assert PASSWORD not in json.dumps(asked)
+
+    entry = next(r for r in client.request("/api/runs")[1]["runs"] if r["name"] == "no-goals")
+    assert entry["goals"]["written"] == "auto"
+    assert entry["goals"]["goals"][0]["text"].startswith("Every page under /account")
+    assert entry["goals"]["state"] == "paused"
+
+    # A run that already has goals keeps them.
+    status, payload, _ = client.request("/api/goals/write", {"run": "no-goals"})
+    assert status == 409, payload
+    assert payload["error"] == "This run already has goals."
+    status, _, _ = client.request("/api/goals/write", {"run": "missing"})
+    assert status == 404
+
+
+def test_a_launch_asking_for_goals_starts_at_once_and_gets_them_later(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state = web
+    client.login()
+    release = threading.Event()
+
+    def ask(system: str, user: Any) -> str:
+        del system, user
+        release.wait(20)
+        return '{"goals": ["Every API endpoint is tested unauthenticated"]}'
+
+    monkeypatch.setattr(state.goals, "_ask", ask)
+    status, payload, _ = client.request(
+        "/api/scans",
+        {"targets": ["https://example.com"], "run_name": "auto-run", "auto_goals": True},
+    )
+    # The launch answered while the model was still thinking.
+    assert status == 200, payload
+    _wait((state.runs_dir / "auto-run" / "run.json").is_file)
+    assert state.goals.status("auto-run") is None
+    release.set()
+    state.goals.wait("auto-run")
+    goals = state.goals.status("auto-run") or {}
+    assert goals["written"] == "auto"
+    assert goals["state"] == "pursuing"
+    client.request("/api/scans/stop", {"run": "auto-run"})
+    _wait(lambda: not state.jobs.is_active("auto-run"))
+
+
+def test_goals_being_written_are_not_written_twice(
+    web: tuple[Client, WebState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, state = web
+    client.login()
+    _make_run(state.data_dir, "slow-goals")
+    release = threading.Event()
+    calls: list[Any] = []
+
+    def ask(system: str, user: Any) -> str:
+        del system
+        calls.append(user)
+        release.wait(20)
+        return '{"goals": ["Every form is tested"]}'
+
+    monkeypatch.setattr(state.goals, "_ask", ask)
+    status, payload, _ = client.request("/api/goals/write", {"run": "slow-goals"})
+    assert status == 200, payload
+    status, payload, _ = client.request("/api/goals/write", {"run": "slow-goals"})
+    assert status == 409, payload
+    assert payload["error"] == "Goals are already being written for this run."
+
+    # The operator types goals while the model is still writing: theirs stand.
+    status, payload, _ = client.request(
+        "/api/goals/set", {"run": "slow-goals", "goals": ["Find an RCE"]}
+    )
+    assert status == 200, payload
+    release.set()
+    state.goals.wait("slow-goals")
+    assert len(calls) == 1
+    goals = state.goals.status("slow-goals") or {}
+    assert [goal["text"] for goal in goals["goals"]] == ["Find an RCE"]
+    assert goals["written"] == ""

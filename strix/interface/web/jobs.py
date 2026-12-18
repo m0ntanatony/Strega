@@ -86,6 +86,9 @@ class LaunchRequest:
     # ends and resumes it while any stands open (see ``goals``).
     goals: list[str] = field(default_factory=list)
     goal_rounds: int = 0
+    # No goals typed: the goal keeper writes some after launch (never before,
+    # so the scan starts at once). Always False when goals were typed.
+    auto_goals: bool = False
     # Display name in the UI (e.g. the bug bounty program), not passed to strix.
     title: str | None = None
     # Restrict the run to these MCP connections (``--mcp-server``); empty = all.
@@ -164,6 +167,7 @@ class LaunchRequest:
             goal_rounds = goal_rules.clean_rounds(body.get("goal_rounds")) if goals else 0
         except ValueError as exc:
             raise LaunchError(str(exc)) from exc
+        auto_goals = bool(body.get("auto_goals")) and not goals
 
         title = str(body.get("title") or "").strip()[:200] or None
         raw_mcp = body.get("mcp_servers") or []
@@ -187,6 +191,7 @@ class LaunchRequest:
             run_name=run_name,
             goals=goals,
             goal_rounds=goal_rounds,
+            auto_goals=auto_goals,
         )
 
     def task(self) -> str:
@@ -233,6 +238,7 @@ class LaunchRequest:
             "skills": self.skills,
             "goals": self.goals,
             "goal_rounds": self.goal_rounds,
+            "auto_goals": self.auto_goals,
             "title": self.title,
             "mcp_servers": self.mcp_servers,
             "sandbox_network": self.sandbox_network,

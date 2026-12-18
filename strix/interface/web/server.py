@@ -1184,7 +1184,8 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                           "/api/scans/retry", "/api/scans/rename"}:  # fmt: skip
                 self._scan_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/goals/set", "/api/goals/continue", "/api/goals/pause",
-                          "/api/goals/waive", "/api/goals/unwaive"}:  # fmt: skip
+                          "/api/goals/waive", "/api/goals/unwaive",
+                          "/api/goals/write"}:  # fmt: skip
                 self._goal_action(path.rsplit("/", 1)[1], body)
             elif path in {"/api/cve/hunt/stop", "/api/cve/hunt/skip-deploy"}:
                 try:
@@ -1688,7 +1689,7 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
 
         def _goal_action(self, action: str, body: dict[str, Any]) -> None:
-            """Set, pause, continue or waive the goals of one run."""
+            """Set, pause, continue, waive or write the goals of one run."""
             run = str(body.get("run") or "")
             if not valid_run_name(run) or state.resolve_run(run) is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown run"})
@@ -1707,6 +1708,9 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                     result = state.goals.pause(run)
                 elif action == "unwaive":
                     result = state.goals.unwaive(run, str(body.get("goal") or ""))
+                elif action == "write":
+                    # Answers at once; the goals show in /api/runs once written.
+                    result = state.goals.write_for(run)
                 else:
                     result = state.goals.waive(run, str(body.get("goal") or ""))
             except LaunchError as exc:
