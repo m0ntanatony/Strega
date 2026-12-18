@@ -37,6 +37,8 @@ from strix.tools.coverage.tools import (
     update_coverage,
     waive_coverage_cell,
 )
+from strix.tools.cve.pocs import lab_pocs
+from strix.tools.cve.source import source_at
 from strix.tools.cve.tool import cve_lookup, cve_search
 from strix.tools.finish.tool import finish_scan
 from strix.tools.load_skill.tool import load_skill
@@ -756,6 +758,8 @@ _BASE_TOOLS: tuple[Tool, ...] = (
     web_get_contents,
     cve_search,
     cve_lookup,
+    lab_pocs,
+    source_at,
     create_vulnerability_report,
     create_dependency_report,
     update_vulnerability_report,
