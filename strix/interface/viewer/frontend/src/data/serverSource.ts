@@ -29,7 +29,8 @@ export interface TranscriptAgent {
 /** Chat/tool event data as emitted by GET /api/transcript. */
 export interface TranscriptEvent {
   id: string;
-  type: "chat" | "tool";
+  /** ``thinking``: what the model thought before it acted (``data.content``). */
+  type: "chat" | "tool" | "thinking";
   agent_id: string;
   timestamp: string;
   version: number;
@@ -1636,6 +1637,8 @@ export interface ModelCard {
   api_key: string;
   api_type: "auto" | "chat_completions" | "responses";
   size: "small" | "medium" | "large";
+  /** Sent with each request; "auto" leaves it to the model server. */
+  thinking: "auto" | "off" | "low" | "medium" | "high";
   uses: string[];
 }
 

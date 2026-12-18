@@ -203,7 +203,9 @@ export function AgentTranscript({
 }) {
   const mine = useMemo(() => {
     const ordered = events
-      .filter((e) => e.agent_id === agent.id)
+      // Thoughts have their own place in the activity feed; here they would
+      // read as messages.
+      .filter((e) => e.agent_id === agent.id && e.type !== "thinking")
       .sort((a, b) => eventSeq(a.id) - eventSeq(b.id));
     const hidden = hiddenUserEventIds(ordered);
     return ordered.filter((e) => !hidden.has(e.id));

@@ -175,3 +175,37 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* -- Thinking ---------------------------------------------------------------
+   An agent's thoughts are its inner voice: a book serif in italics, in a
+   muted lavender nothing else in the app uses. They unfurl downwards from
+   the line they hang off, like a fold of paper. */
+.thought-voice {
+  font-family: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "URW Palladio L",
+    Georgia, ui-serif, serif;
+  font-style: italic;
+  font-feature-settings: "onum", "kern";
+}
+@keyframes web-thought-unfurl {
+  from {
+    opacity: 0;
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    opacity: 1;
+    clip-path: inset(0 0 0 0);
+  }
+}
+.animate-thought-unfurl {
+  animation: web-thought-unfurl 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* A long thought scrolls inside its fold; the edge it continues past fades. */
+.thought-fade-bottom {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent);
+}
+.thought-fade-top {
+  mask-image: linear-gradient(to bottom, transparent, #000 22px);
+}
+.thought-fade-both {
+  mask-image: linear-gradient(to bottom, transparent, #000 22px, #000 calc(100% - 22px), transparent);
+}

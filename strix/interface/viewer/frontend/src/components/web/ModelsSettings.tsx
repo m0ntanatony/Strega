@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Check, Loader2, Plus, Trash2, Zap } from "lucide-react";
 import {
   fetchModels,
@@ -116,6 +116,7 @@ export default function ModelsSettings() {
       api_key: "",
       api_type: "auto",
       size: "medium",
+      thinking: "auto",
       uses: drafts.length === 0 ? ["hunting"] : [],
     });
     setDrafts((ds) => [...ds, card]);
@@ -319,6 +320,17 @@ export default function ModelsSettings() {
                     <option value="large">Large</option>
                   </select>
                 </Field>
+                <div className="sm:col-span-2">
+                  <ThinkingField
+                    value={d.thinking ?? "auto"}
+                    onChange={(thinking) => edit(d.id, { thinking })}
+                    hint={
+                      index === 0
+                        ? "Auto leaves it to the model server. Any other level is sent with every request; Off also stops Qwen-style models thinking."
+                        : undefined
+                    }
+                  />
+                </div>
               </div>
 
             </Card>
@@ -406,5 +418,87 @@ function ProbeText({ probe }: { probe: Probe | undefined }) {
         <span className="text-emerald-300">Answered in {probe.ms < 1000 ? `${probe.ms} ms` : `${(probe.ms / 1000).toFixed(1)} s`}</span>
       )}
     </span>
+  );
+}
+
+const THINKING_LEVELS: { value: ModelCard["thinking"]; label: string; depth: number }[] = [
+  { value: "auto", label: "Auto", depth: -1 },
+  { value: "off", label: "Off", depth: 0 },
+  { value: "low", label: "Low", depth: 1 },
+  { value: "medium", label: "Medium", depth: 2 },
+  { value: "high", label: "High", depth: 3 },
+];
+
+/**
+ * How hard the model thinks before it answers. The levels are a scale, so the
+ * control reads as one: the bars under each step fill up to the chosen depth.
+ */
+function ThinkingField({
+  value,
+  onChange,
+  hint,
+}: {
+  value: ModelCard["thinking"];
+  onChange: (value: ModelCard["thinking"]) => void;
+  hint?: string;
+}) {
+  const labelId = useId();
+  const move = (e: React.KeyboardEvent, at: number) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = THINKING_LEVELS[(at + step + THINKING_LEVELS.length) % THINKING_LEVELS.length];
+    onChange(next.value);
+    const group = (e.currentTarget as HTMLElement).parentElement;
+    (group?.querySelector(`[data-level="${next.value}"]`) as HTMLElement | null)?.focus();
+  };
+  return (
+    <div className="space-y-1.5">
+      <span id={labelId} className="block text-sm font-medium text-white">
+        Thinking
+      </span>
+      <div role="radiogroup" aria-labelledby={labelId} className="flex flex-wrap gap-1.5">
+        {THINKING_LEVELS.map((level, at) => {
+          const chosen = level.value === value;
+          return (
+            <button
+              key={level.value}
+              type="button"
+              role="radio"
+              aria-checked={chosen}
+              tabIndex={chosen ? 0 : -1}
+              data-level={level.value}
+              onClick={() => onChange(level.value)}
+              onKeyDown={(e) => move(e, at)}
+              className={cn(
+                "flex min-w-[4.5rem] flex-col items-center gap-1 rounded-lg border px-3 pb-1.5 pt-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a99bd1]",
+                chosen
+                  ? "border-[#a99bd1]/50 bg-[#a99bd1]/[0.09] text-white"
+                  : "border-[#2a2a2a] text-[#999] hover:border-[#444] hover:text-white"
+              )}
+            >
+              {level.label}
+              <span className="flex h-2 items-end gap-[3px]" aria-hidden="true">
+                {level.depth < 0 ? (
+                  <span className={cn("h-[3px] w-[19px] rounded-full", chosen ? "bg-[#a99bd1]/60" : "bg-[#333]")} />
+                ) : (
+                  [1, 2, 3].map((bar) => (
+                    <span
+                      key={bar}
+                      style={{ height: `${2 + bar * 2}px` }}
+                      className={cn(
+                        "w-[5px] rounded-[1px] transition-colors",
+                        bar > level.depth ? "bg-[#262626]" : chosen ? "bg-[#c9bff0]" : "bg-[#555]"
+                      )}
+                    />
+                  ))
+                )}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {hint && <span className="block text-xs text-[#666]">{hint}</span>}
+    </div>
   );
 }

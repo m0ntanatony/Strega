@@ -7,7 +7,8 @@ import { asRecord, coerce } from "@/components/live/AgentTranscript";
 import { getSeverityDot } from "@/lib/vulnerability-utils";
 import { cn } from "@/lib/utils";
 import { AgentCard } from "./AgentCard";
-import { agentEvents, buildFeed, itemText, reuseFeed, type AgentIndex, type FeedItem } from "./model";
+import { agentEvents, buildFeed, itemText, itemThoughts, reuseFeed, type AgentIndex, type FeedItem } from "./model";
+import { LoneThought, ThoughtGlyph, WithThought, type ThoughtMode } from "./Thought";
 import { clock, ToolDetail, ToolRow, toolStatus } from "./ToolRow";
 import { toolTally } from "./toolSummary";
 
@@ -63,7 +64,7 @@ export function AgentFeed({
   const query = search.trim().toLowerCase();
   const visible = useMemo(() => {
     let list = items;
-    if (level === "minimal") list = list.filter((i) => i.kind !== "tools");
+    if (level === "minimal") list = list.filter((i) => i.kind !== "tools" && i.kind !== "thought");
     if (query) list = list.filter((i) => itemText(i).toLowerCase().includes(query));
     return list;
   }, [items, level, query]);
@@ -116,6 +117,7 @@ export function AgentFeed({
   };
 
   const groupOpenByDefault = level === "detailed";
+  const thinking: ThoughtMode = level === "minimal" ? "off" : level === "detailed" ? "preview" : "mark";
 
   // Entries that arrive while the feed is open slide in; what was there when
   // it first filled (or when the agent changed) just shows.
@@ -160,8 +162,10 @@ export function AgentFeed({
             // replaced by the real one once an entry has been shown.
             <div
               key={item.id}
+              // The box spans the side padding too: content-visibility clips
+              // paint to it, and the thought marks live in that margin.
               className={cn(
-                "[contain-intrinsic-size:auto_40px] [content-visibility:auto]",
+                "-mx-4 px-4 [contain-intrinsic-size:auto_40px] [content-visibility:auto]",
                 entryClass(item.id)
               )}
             >
@@ -175,6 +179,7 @@ export function AgentFeed({
                 onOpenAgent={openAgent}
                 onOpenFinding={onOpenFinding ? openFinding : undefined}
                 compact={level !== "detailed"}
+                thinking={thinking}
               />
             </div>
           ))}
@@ -226,7 +231,8 @@ function PendingHintBubble({ hint }: { hint: PendingHint }) {
 
 /** Ids an entry's open state depends on: its own and its tool calls'. */
 function toggleIds(item: FeedItem): string[] {
-  return item.kind === "tools" ? [item.id, ...item.events.map((e) => e.id)] : [item.id];
+  const own = item.kind === "tools" ? [item.id, ...item.events.map((e) => e.id)] : [item.id];
+  return [...own, ...itemThoughts(item).map((t) => t.id)];
 }
 
 /**
@@ -235,23 +241,14 @@ function toggleIds(item: FeedItem): string[] {
  */
 const FeedEntry = memo(FeedEntryView, (a, b) => {
   if (a.item !== b.item || a.groupOpen !== b.groupOpen || a.compact !== b.compact) return false;
+  if (a.thinking !== b.thinking) return false;
   if (a.flip !== b.flip || a.onOpenAgent !== b.onOpenAgent || a.onOpenFinding !== b.onOpenFinding) return false;
   if (a.toggles !== b.toggles && toggleIds(a.item).some((id) => a.toggles[id] !== b.toggles[id])) return false;
   if (a.item.kind === "agent" && (a.index !== b.index || a.openAgents !== b.openAgents)) return false;
   return true;
 });
 
-function FeedEntryView({
-  item,
-  index,
-  groupOpen,
-  toggles,
-  flip,
-  openAgents,
-  onOpenAgent,
-  onOpenFinding,
-  compact,
-}: {
+type EntryProps = {
   item: FeedItem;
   index: AgentIndex;
   groupOpen: boolean;
@@ -261,7 +258,42 @@ function FeedEntryView({
   onOpenAgent: (id: string) => void;
   onOpenFinding?: (title: string) => void;
   compact: boolean;
-}) {
+  thinking: ThoughtMode;
+};
+
+/** An entry, with the thought that led to it hanging off it. */
+function FeedEntryView(props: EntryProps) {
+  const { item, toggles, flip, thinking } = props;
+  const thought = item.thought;
+  if (item.kind === "thought") {
+    return thought ? (
+      <LoneThought thought={thought} open={toggles[thought.id] ?? false} onToggle={() => flip(thought.id, false)} />
+    ) : null;
+  }
+  return (
+    <WithThought
+      thought={thought}
+      mode={thinking}
+      open={thought ? (toggles[thought.id] ?? false) : false}
+      onToggle={() => thought && flip(thought.id, false)}
+    >
+      <EntryBody {...props} />
+    </WithThought>
+  );
+}
+
+function EntryBody({
+  item,
+  index,
+  groupOpen,
+  toggles,
+  flip,
+  openAgents,
+  onOpenAgent,
+  onOpenFinding,
+  compact,
+  thinking,
+}: EntryProps) {
   const isOpen = (id: string) => toggles[id] ?? false;
   switch (item.kind) {
     case "narration":
@@ -273,6 +305,7 @@ function FeedEntryView({
       }
       const running = item.events.some((e) => toolStatus(e) === "running");
       const errors = item.events.filter((e) => ["failed", "error"].includes(toolStatus(e))).length;
+      const inside = thinking === "off" ? 0 : Object.keys(item.thoughts ?? {}).length;
       return (
         <div>
           <button
@@ -283,14 +316,34 @@ function FeedEntryView({
             <ChevronRight className={cn("h-3.5 w-3.5 flex-shrink-0 transition-transform", groupOpen && "rotate-90")} />
             <span className="flex-shrink-0 font-medium">{item.events.length} tool calls</span>
             <span className="min-w-0 flex-1 truncate text-[#555]">{toolTally(item.events.map((e) => String(e.data?.tool_name ?? "")))}</span>
+            {!groupOpen && inside > 0 && (
+              <span
+                className="flex flex-shrink-0 items-center gap-1 text-[#a99bd1]/70"
+                title={`${inside} thought${inside === 1 ? "" : "s"} between these calls`}
+              >
+                <ThoughtGlyph className="h-2.5 w-2.5" />
+                {inside}
+              </span>
+            )}
             {errors > 0 && <span className="flex-shrink-0 text-red-400/80">{errors} failed</span>}
             {running && <Loader2 className="h-3 w-3 flex-shrink-0 animate-spin text-blue-400" />}
           </button>
           {groupOpen && (
             <div className="animate-expand-in ml-[15px] border-l border-[#1f1f1f] pl-2">
-              {item.events.map((e) => (
-                <ToolRow key={e.id} event={e} open={isOpen(e.id)} onToggle={() => flip(e.id, false)} />
-              ))}
+              {item.events.map((e) => {
+                const thought = item.thoughts?.[e.id];
+                return (
+                  <WithThought
+                    key={e.id}
+                    thought={thought}
+                    mode={thinking}
+                    open={thought ? isOpen(thought.id) : false}
+                    onToggle={() => thought && flip(thought.id, false)}
+                  >
+                    <ToolRow event={e} open={isOpen(e.id)} onToggle={() => flip(e.id, false)} />
+                  </WithThought>
+                );
+              })}
             </div>
           )}
         </div>
@@ -331,6 +384,8 @@ function FeedEntryView({
       );
     case "result":
       return <Result event={item.event} open={isOpen(item.id)} onToggle={() => flip(item.id, false)} />;
+    case "thought":
+      return null; // FeedEntryView draws these
   }
 }
 

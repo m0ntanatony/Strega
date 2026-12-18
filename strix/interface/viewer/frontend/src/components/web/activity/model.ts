@@ -147,17 +147,41 @@ function skillList(raw: unknown): string[] {
 
 /* ─── Feed items ─────────────────────────────────────────────────────────── */
 
-export type FeedItem =
+/**
+ * What the model thought before one step, as one or more ``thinking`` events
+ * in a row. It rides on the step it led to rather than taking a row of its
+ * own: models think before nearly every step, and a row each would double
+ * the feed.
+ */
+export interface Thought {
+  id: string;
+  events: TranscriptEvent[];
+}
+
+export type FeedItem = (
   /** Consecutive assistant messages (and ``think`` calls), merged. */
   | { kind: "narration"; id: string; texts: string[]; at: string }
-  /** Consecutive ordinary tool calls. */
-  | { kind: "tools"; id: string; events: TranscriptEvent[] }
+  /** Consecutive ordinary tool calls; ``thoughts`` by the id of the call each led to. */
+  | { kind: "tools"; id: string; events: TranscriptEvent[]; thoughts?: Record<string, Thought> }
   | { kind: "agent"; id: string; event: TranscriptEvent; childId: string | null }
   | { kind: "finding"; id: string; event: TranscriptEvent }
   /** A message from the operator (a hint), as delivered to this agent. */
   | { kind: "hint"; id: string; text: string; at: string }
   /** The agent's (or the scan's) closing summary. */
-  | { kind: "result"; id: string; event: TranscriptEvent };
+  | { kind: "result"; id: string; event: TranscriptEvent }
+  /** A thought nothing has followed yet: the agent is still on it, or stopped. */
+  | { kind: "thought"; id: string }
+) & { thought?: Thought };
+
+export function thoughtText(thought: Thought): string {
+  return thought.events.map((e) => String(e.data?.content ?? "").trim()).filter(Boolean).join("\n\n");
+}
+
+/** The thoughts an item carries: its own, and in a run of tool calls each call's. */
+export function itemThoughts(item: FeedItem): Thought[] {
+  const own = item.thought ? [item.thought] : [];
+  return item.kind === "tools" && item.thoughts ? [...own, ...Object.values(item.thoughts)] : own;
+}
 
 const RESULT_TOOLS = new Set(["finish_scan", "agent_finish"]);
 const FINDING_TOOLS = new Set(["create_vulnerability_report"]);
@@ -172,7 +196,24 @@ export function agentEvents(events: TranscriptEvent[], agentId: string): Transcr
 export function buildFeed(events: TranscriptEvent[], index: AgentIndex): FeedItem[] {
   const items: FeedItem[] = [];
   const last = () => items[items.length - 1];
+  // The thought waiting for the step it leads to.
+  let pending: Thought | null = null;
+  const take = (): Thought | undefined => {
+    const thought = pending ?? undefined;
+    pending = null;
+    return thought;
+  };
+  const push = (item: FeedItem) => {
+    const thought = take();
+    items.push(thought ? { ...item, thought } : item);
+  };
   for (const e of events) {
+    if (e.type === "thinking") {
+      if (!String(e.data?.content ?? "").trim()) continue;
+      if (pending) pending.events.push(e);
+      else pending = { id: `thought:${e.id}`, events: [e] };
+      continue;
+    }
     if (e.type === "chat") {
       const text = String(e.data?.content ?? "").trim();
       if (!text) continue;
@@ -181,8 +222,8 @@ export function buildFeed(events: TranscriptEvent[], index: AgentIndex): FeedIte
         continue;
       }
       const prev = last();
-      if (prev?.kind === "narration") prev.texts.push(text);
-      else items.push({ kind: "narration", id: e.id, texts: [text], at: e.timestamp });
+      if (prev?.kind === "narration" && !pending) prev.texts.push(text);
+      else push({ kind: "narration", id: e.id, texts: [text], at: e.timestamp });
       continue;
     }
     const tool = String(e.data?.tool_name ?? "");
@@ -190,23 +231,31 @@ export function buildFeed(events: TranscriptEvent[], index: AgentIndex): FeedIte
       const thought = String(asRecord(e.data?.args).thought ?? "").trim();
       if (thought) {
         const prev = last();
-        if (prev?.kind === "narration") prev.texts.push(thought);
-        else items.push({ kind: "narration", id: e.id, texts: [thought], at: e.timestamp });
+        if (prev?.kind === "narration" && !pending) prev.texts.push(thought);
+        else push({ kind: "narration", id: e.id, texts: [thought], at: e.timestamp });
       }
       continue;
     }
     if (tool === "create_agent") {
-      items.push({ kind: "agent", id: e.id, event: e, childId: index.spawned.get(e.id) ?? null });
+      push({ kind: "agent", id: e.id, event: e, childId: index.spawned.get(e.id) ?? null });
     } else if (FINDING_TOOLS.has(tool)) {
-      items.push({ kind: "finding", id: e.id, event: e });
+      push({ kind: "finding", id: e.id, event: e });
     } else if (RESULT_TOOLS.has(tool)) {
-      items.push({ kind: "result", id: e.id, event: e });
+      push({ kind: "result", id: e.id, event: e });
     } else {
       const prev = last();
-      if (prev?.kind === "tools") prev.events.push(e);
-      else items.push({ kind: "tools", id: e.id, events: [e] });
+      if (prev?.kind === "tools") {
+        prev.events.push(e);
+        const thought = take();
+        if (thought) prev.thoughts = { ...prev.thoughts, [e.id]: thought };
+      } else {
+        // The first call's thought is the run's own; later ones are per call.
+        push({ kind: "tools", id: e.id, events: [e] });
+      }
     }
   }
+  const rest = take();
+  if (rest) items.push({ kind: "thought", id: rest.id, thought: rest });
   return items;
 }
 
@@ -219,12 +268,18 @@ function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
  * so memoized rows re-render only for what a poll actually brought.
  * (Events that did not change keep their identity across polls: mergeTranscript.)
  */
+function sameThoughts(a: FeedItem, b: FeedItem): boolean {
+  const x = itemThoughts(a);
+  const y = itemThoughts(b);
+  return x.length === y.length && x.every((t, i) => t.id === y[i].id && sameList(t.events, y[i].events));
+}
+
 export function reuseFeed(prev: readonly FeedItem[], next: FeedItem[]): FeedItem[] {
   if (prev.length === 0) return next;
   const byId = new Map(prev.map((item) => [item.id, item]));
   return next.map((item) => {
     const old = byId.get(item.id);
-    if (!old || old.kind !== item.kind) return item;
+    if (!old || old.kind !== item.kind || !sameThoughts(old, item)) return item;
     switch (item.kind) {
       case "narration":
         return old.kind === "narration" && old.at === item.at && sameList(old.texts, item.texts) ? old : item;
@@ -234,6 +289,8 @@ export function reuseFeed(prev: readonly FeedItem[], next: FeedItem[]): FeedItem
         return old.kind === "tools" && sameList(old.events, item.events) ? old : item;
       case "agent":
         return old.kind === "agent" && old.event === item.event && old.childId === item.childId ? old : item;
+      case "thought":
+        return old;
       default:
         return "event" in old && old.event === item.event ? old : item;
     }
@@ -242,7 +299,14 @@ export function reuseFeed(prev: readonly FeedItem[], next: FeedItem[]): FeedItem
 
 /** Text of an item, for the panel's search box. */
 export function itemText(item: FeedItem): string {
+  const thoughts = itemThoughts(item).map(thoughtText).join("\n");
+  return thoughts ? `${ownText(item)}\n${thoughts}` : ownText(item);
+}
+
+function ownText(item: FeedItem): string {
   switch (item.kind) {
+    case "thought":
+      return "";
     case "narration":
       return item.texts.join("\n");
     case "hint":
