@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 @pytest.fixture(autouse=True)
 def _local_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> cves.CveTracker:
     """A tracker over a throwaway database, with no network behind it."""
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "0")
     tracker = cves.CveTracker(tmp_path)
     monkeypatch.setattr(cve_tool, "_tracker", tracker)
     return tracker
@@ -191,6 +192,7 @@ def test_a_cve_that_does_not_exist_says_so_rather_than_inventing_one(
     _local_db: cves.CveTracker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The failure mode that matters: an agent reporting a hallucinated CVE."""
+    monkeypatch.setenv("STRIX_WEB_FEEDS", "1")  # the NVD call is stubbed just above
     monkeypatch.setattr(cves, "fetch_nvd", lambda _cve: None)
     answer = json.loads(cve_tool.lookup("CVE-2026-999999"))
     assert "not in the National Vulnerability Database" in answer["error"]

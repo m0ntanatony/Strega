@@ -24,6 +24,7 @@ from typing import Any
 from agents import function_tool
 
 from strix.interface.web import cves
+from strix.tools.cve.safety import verdict
 
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,11 @@ def tracker() -> cves.CveTracker:
 
 
 def _brief(row: dict[str, Any]) -> dict[str, Any]:
-    """One result, trimmed to what is worth spending an agent's context on."""
+    """One result, trimmed to what is worth spending an agent's context on.
+
+    Search rows lack the weakness classes and the vector, so the safety
+    verdict is taken from the full stored record.
+    """
     epss = row.get("epss") or {}
     brief = {
         "cve": row.get("cve"),
@@ -61,6 +66,8 @@ def _brief(row: dict[str, Any]) -> dict[str, Any]:
         brief["nuclei_template"] = True
     if epss.get("score"):
         brief["epss"] = round(float(epss["score"]), 4)
+    full = tracker().db.get(str(row.get("cve") or "")) or row
+    brief.update(verdict(full))
     return brief
 
 
@@ -87,6 +94,10 @@ async def cve_search(
     exploitation in the next 30 days), whether CISA lists it as actively
     exploited, and whether a nuclei template exists to test it with. Follow up
     with ``cve_lookup`` for the full record of any that look relevant.
+
+    Every result says ``safe_to_test``. One marked ``safe_to_test: false``
+    (with ``not_safe_because``) could crash the app: never trigger it against
+    the target; record it as "not tested: could take the app down".
 
     Searching by ``product`` matches NVD's own CPE catalogue, which is far more
     precise than a keyword: ``product="struts"`` finds vulnerabilities *in*
@@ -189,6 +200,9 @@ async def cve_lookup(cve: str) -> str:
     the vulnerable code did, and the parent commit is a reproducible
     vulnerable build.
 
+    ``safe_to_test: false`` (with ``not_safe_because``) means triggering it
+    could crash the app: send nothing that could trigger it against the target.
+
     Args:
         cve: A CVE id, e.g. "CVE-2021-44228".
     """
@@ -219,6 +233,7 @@ def lookup(cve: str) -> str:
         "weaknesses": found.get("weaknesses"),
         "affected": found.get("affected", [])[:25],
         "references": [ref["url"] for ref in found.get("references", [])][:20],
+        **verdict(found),
     }
     if epss.get("score"):
         record["epss"] = {
