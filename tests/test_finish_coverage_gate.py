@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from agents.tool_context import ToolContext
 
+from strix.core import finish_gate
 from strix.core.agents import AgentCoordinator
 from strix.report.state import ReportState, set_global_report_state
 from strix.tools.coverage.frontier import hydrate_frontier_from_disk
@@ -208,3 +211,32 @@ async def test_a_reconciled_scan_finishes_without_a_justification(
 
     assert result["scan_completed"] is True
     assert "unresolved_justification" not in _report_state.scan_results
+
+
+@pytest.mark.asyncio
+async def test_a_finish_held_for_open_goals_writes_nothing_and_says_what_is_missing(
+    _report_state: ReportState,
+) -> None:
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "strix", parent_id=None)
+    _record("SQL injection")
+    _record("cross-site scripting")
+    run_dir = _report_state.get_run_dir()
+    finish_gate.hold(run_dir, pid=os.getpid())
+
+    async def goal_check() -> None:
+        while (request := finish_gate.pending_request(run_dir)) is None:
+            await asyncio.sleep(0.01)
+        finish_gate.decide(run_dir, request["id"], finish=False, message="OPEN GOAL: drain repos")
+
+    checker = asyncio.create_task(goal_check())
+    result = await _finish(coordinator)
+    await checker
+
+    assert result == {"success": False, "scan_completed": False, "error": "OPEN GOAL: drain repos"}
+    assert not _report_state.scan_results
+    assert (await coordinator.snapshot())["statuses"]["root"] != "completed"
+
+    # Once the goals let it go, the same call finishes as before.
+    finish_gate.release(run_dir)
+    assert (await _finish(coordinator))["scan_completed"] is True

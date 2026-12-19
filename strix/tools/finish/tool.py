@@ -9,6 +9,7 @@ from typing import Any
 
 from agents import RunContextWrapper, function_tool
 
+from strix.core import finish_gate
 from strix.core.agents import coordinator_from_context
 
 
@@ -230,7 +231,23 @@ def _coverage_summary(agent_graph: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-@function_tool(timeout=60)
+async def _held_by_goals() -> str | None:
+    """The goal check's answer when the web server holds this run (see finish_gate)."""
+    try:
+        from strix.report.state import get_global_report_state
+
+        report_state = get_global_report_state()
+        if report_state is None:
+            return None
+        run_dir = report_state.get_run_dir()
+    except (ImportError, OSError, AttributeError):  # no run to hold: finish as always
+        logger.debug("finish gate: no run directory", exc_info=True)
+        return None
+    return await finish_gate.ask(run_dir)
+
+
+# The goal check may hold this call (finish_gate.MAX_WAIT at most).
+@function_tool(timeout=60 + finish_gate.MAX_WAIT)
 async def finish_scan(
     ctx: RunContextWrapper,
     executive_summary: str,
@@ -469,6 +486,17 @@ async def finish_scan(
             open_work = {k: v for k, v in open_work.items() if k.startswith(("untested", "actors"))}
         logger.info("finish_scan refused: open work on record (%s)", sorted(open_work))
         return json.dumps(_refuse_open_work(open_work), ensure_ascii=False, default=str)
+
+    if parent_id is None:
+        # The operator's goals are checked before anything is written: with one
+        # still open the scan carries on, in this process, with what is missing.
+        not_yet = await _held_by_goals()
+        if not_yet:
+            logger.info("finish_scan held: the operator's goals are still open")
+            return json.dumps(
+                {"success": False, "scan_completed": False, "error": not_yet},
+                ensure_ascii=False,
+            )
 
     result = await asyncio.to_thread(
         _do_finish,

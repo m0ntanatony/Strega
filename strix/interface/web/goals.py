@@ -18,9 +18,16 @@ coverage rows, the agents' notes -- and does two things with it:
 
 Open leads reach the agents two ways: while the scan runs they are sent to the
 root agent over the live control channel, so a fact becomes work while the
-agents that found it are still alive; and when the scan stops with a goal
-open, the same run is picked back up with the goals, what is missing, and
-every open lead as its work list.
+agents that found it are still alive; and when the root agent tries to finish
+with a goal open, it is told the goals, what is missing, and every open lead
+as its work list.
+
+That last part happens without the scan stopping. While goals are pursued the
+run is *held* (``strix.core.finish_gate``): ``finish_scan`` waits for this
+review, and when goals stand open the call is refused with the work list, so
+the agents carry on in the same process and sandbox. Only when that cannot
+work -- the review failed, nothing answered in time, the scan crashed -- does
+the scan exit, and then the same run is picked back up as before.
 
 It settles when every goal is met or waived. It gives up on its own only when
 it is stuck -- several rounds with no new finding, no new coverage row and no
@@ -45,6 +52,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from strix.core import finish_gate
 from strix.core.paths import run_record_path, runtime_state_dir
 from strix.interface.viewer.transcript import read_run_summary, read_vulnerabilities
 from strix.interface.web import llm
@@ -72,6 +80,8 @@ _TEXT_CHARS = 1_200
 _STEER_CHARS = 3_800
 # How often running scans are looked at for a review that is due.
 _POLL_SECONDS = 30.0
+# How often a held finish is looked for: the agent waits on it.
+_FINISH_POLL_SECONDS = 2.0
 def _review_interval() -> float:
     """The least time between two reviews of one running scan, in seconds.
 
@@ -349,15 +359,27 @@ _LEDGER_RULE = (
 )
 
 
-def _resume_instruction(state: dict[str, Any], pending: list[dict[str, Any]]) -> str:
-    """The message the root agent gets when the scan is picked back up."""
+def _resume_instruction(
+    state: dict[str, Any], pending: list[dict[str, Any]], *, held: bool = False
+) -> str:
+    """The message the root agent gets when the scan is picked back up.
+
+    ``held``: it is the answer to a finish_scan that was held, in a scan that
+    never stopped -- nothing was lost, and nothing was finished either.
+    """
     cap = int(state.get("max_rounds") or 0)
-    lines = [
-        f"GOAL CHECK (round {int(state.get('round') or 0)}"
-        f"{f' of {cap}' if cap else ''}). You stopped, but the operator's goals are not "
-        "met. Carry on from what you already know: do not start over, and do not repeat "
-        "work already in the coverage ledger.",
-    ]
+    check = f"GOAL CHECK (round {int(state.get('round') or 0)}{f' of {cap}' if cap else ''})."
+    opening = (
+        f"{check} Not finished: you tried to finish, but the operator's goals are not met. "
+        "The scan goes on -- nothing was written to the report and your sandbox and "
+        "agents are as you left them. Carry on from what you already know and do not "
+        "repeat work already in the coverage ledger."
+        if held
+        else f"{check} You stopped, but the operator's goals are not met. Carry on from "
+        "what you already know: do not start over, and do not repeat work already in "
+        "the coverage ledger."
+    )
+    lines = [opening]
     for goal in pending:
         lines.append(f"\nOPEN GOAL: {goal['text']}")
         if goal.get("missing"):
@@ -771,6 +793,8 @@ class GoalKeeper:
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
         self._reviewed_at: dict[str, float] = {}
+        # Held finishes being judged now, by request id.
+        self._answering: set[str] = set()
         self._stop = threading.Event()
         self._poller: threading.Thread | None = None
         jobs.exit_hooks.append(self.on_scan_exit)
@@ -790,7 +814,15 @@ class GoalKeeper:
         self._stop.set()
 
     def _poll(self) -> None:
-        while not self._stop.wait(_POLL_SECONDS):
+        last_tick = time.monotonic()
+        while not self._stop.wait(_FINISH_POLL_SECONDS):
+            try:
+                self.check_finishes()
+            except Exception:
+                logger.exception("goal finish check failed")
+            if time.monotonic() - last_tick < _POLL_SECONDS:
+                continue
+            last_tick = time.monotonic()
             try:
                 self.tick()
             except Exception:
@@ -898,6 +930,8 @@ class GoalKeeper:
         return (self.jobs.read_job(run) or {}).get("state") != "stopped"
 
     def _settled(self, run: str) -> None:
+        # Nothing to wait for any more: a finish being held goes ahead.
+        finish_gate.release(self.jobs.runs_dir / run)
         for hook in list(self.settle_hooks):
             try:
                 hook(run)
@@ -1012,6 +1046,7 @@ class GoalKeeper:
             state["state"] = "paused"
             state["updated_at"] = _now()
             self.store.write(run, state)
+            finish_gate.release(self.jobs.runs_dir / run)
             if not self.jobs.is_active(run):
                 self._settled(run)  # it had exited and was waiting on us
         return {"ok": True, "goals": public(state)}
@@ -1155,6 +1190,97 @@ class GoalKeeper:
                 "lead. Continue to try anyway, or change the goals."
             )
         return ""
+
+    # -- held finishes: the scan never stops while goals stand open -------------
+
+    def _should_hold(self, run: str, state: dict[str, Any]) -> bool:
+        return (
+            state.get("state") == "pursuing"
+            and bool(open_goals(state))
+            and self.jobs.is_active(run)
+        )
+
+    def check_finishes(self) -> None:
+        """Hold the runs being pursued, release the rest, answer finishes waiting."""
+        for path in sorted(self.store.dir.glob("*.json")):
+            run = path.stem
+            if not valid_run_name(run):
+                continue
+            run_dir = self.jobs.runs_dir / run
+            state = self.store.read(run)
+            if state is None or not self._should_hold(run, state):
+                if (runtime_state_dir(run_dir) / finish_gate.HOLD).exists():
+                    finish_gate.release(run_dir)
+                continue
+            finish_gate.hold(run_dir)
+            request = finish_gate.pending_request(run_dir)
+            if request is None:
+                continue
+            with self._lock:
+                if request["id"] in self._answering:
+                    continue
+                self._answering.add(request["id"])
+                busy = self._threads.get(run)
+                thread = threading.Thread(
+                    target=self._answer_finish,
+                    args=(run, request["id"], busy),
+                    name=f"goals-finish-{run}",
+                    daemon=True,
+                )
+                self._threads[run] = thread
+            thread.start()
+
+    def _answer_finish(
+        self, run: str, request_id: str, busy: threading.Thread | None
+    ) -> None:
+        """The root agent wants to finish: judge the goals and answer it."""
+        if busy is not None and busy.is_alive():
+            busy.join(300)  # a live review mid-write; its result counts too
+        run_dir = self.jobs.runs_dir / run
+        finish, message = True, ""
+        try:
+            finish, message = self._judge_held(run)
+        except Exception:
+            # The scan finishes and its exit is judged the usual way.
+            logger.exception("goal check of a held finish failed for %s", run)
+        finally:
+            finish_gate.decide(run_dir, request_id, finish=finish, message=message)
+            with self._lock:
+                self._answering.discard(request_id)
+        logger.info(
+            "goals: held finish of %s %s", run, "let go" if finish else "sent back to work"
+        )
+
+    def _judge_held(self, run: str) -> tuple[bool, str]:
+        run_dir = self.jobs.runs_dir / run
+        state = self.store.read(run)
+        if state is None or state.get("state") != "pursuing":
+            return True, ""
+        payload, counts = _summarize(run_dir)
+        state = review(state, payload, self._ask)
+        self._mark_progress(state, counts)
+        state["updated_at"] = _now()
+        pending = open_goals(state)
+        if not pending:
+            state["state"] = "reached"
+            self.store.write(run, state)
+            logger.info("goals reached for %s", run)
+            self._settled(run)
+            return True, ""
+        reason = self._stop_reason(state)
+        if reason:
+            state["state"] = "stopped"
+            state["error"] = reason
+            self.store.write(run, state)
+            logger.info("goal pursuit stopped for %s: %s", run, reason)
+            self._settled(run)
+            return True, ""
+        state["round"] = int(state.get("round") or 1) + 1
+        for lead in open_leads(state):
+            lead["sent"] = True
+        _mark_goals_sent(state)
+        self.store.write(run, state)
+        return False, _resume_instruction(state, pending, held=True)
 
     # -- live: leads reach a running scan ---------------------------------------
 
