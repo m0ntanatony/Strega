@@ -1,8 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { useUrlParam } from "@/lib/urlState";
 import {
   AlertTriangle,
   ArrowLeft,
+  Boxes,
   Bug,
   Eye,
   FileCode2,
@@ -75,6 +85,7 @@ import {
   type LabDist,
   type LabProject,
   type LabRef,
+  type LabSoftware,
   type LabRun,
   type LabSetupStatus,
 } from "@/data/serverSource";
@@ -272,6 +283,92 @@ export default function LabProjectView({
 }
 
 // -- Setup ------------------------------------------------------------------------
+
+/** The three kinds, in the order the hunt falls back through them. */
+const SOFTWARE_KINDS: { value: LabSoftware; label: string; hint: string }[] = [
+  { value: "service", label: "Service", hint: "Deployed and tested over HTTP." },
+  { value: "library", label: "Library", hint: "Linked or imported by other code." },
+  { value: "local", label: "Local binary", hint: "Run on a host, often setuid." },
+];
+
+/**
+ * What kind of software this project is: what the classification decided, and
+ * the operator's override of it.
+ *
+ * The kind decides how a hunt reaches the software at all, so it is the first
+ * thing Setup asks. A choice saves at once rather than waiting for the Save
+ * below it, which belongs to the deployment recipe and means nothing for the
+ * two kinds that are never deployed.
+ */
+function SoftwareCard({ project, reload }: { project: LabProject; reload: () => Promise<void> }) {
+  // Every project made before the lab knew about kinds has no value at all.
+  const chosen: LabSoftware = project.software ?? "service";
+  const [saving, setSaving] = useState<LabSoftware | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const labelId = useId();
+
+  const choose = async (value: LabSoftware) => {
+    if (value === chosen || saving) return;
+    setSaving(value);
+    setError(null);
+    const res = await updateLabProject(project.id, { software: value });
+    if (!res.ok) setError(res.error);
+    await reload();
+    setSaving(null);
+  };
+
+  const move = (e: KeyboardEvent<HTMLElement>, at: number) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = SOFTWARE_KINDS[(at + step + SOFTWARE_KINDS.length) % SOFTWARE_KINDS.length];
+    const group = (e.currentTarget as HTMLElement).parentElement;
+    (group?.querySelector(`[data-software="${next.value}"]`) as HTMLElement | null)?.focus();
+    void choose(next.value);
+  };
+
+  return (
+    <Card title="Software" icon={Boxes}>
+      <span id={labelId} className="sr-only">
+        Software
+      </span>
+      <div role="radiogroup" aria-labelledby={labelId} className="flex flex-wrap gap-2">
+        {SOFTWARE_KINDS.map((kind, at) => {
+          const picked = kind.value === chosen;
+          return (
+            <button
+              key={kind.value}
+              type="button"
+              role="radio"
+              aria-checked={picked}
+              tabIndex={picked ? 0 : -1}
+              data-software={kind.value}
+              onClick={() => void choose(kind.value)}
+              onKeyDown={(e) => move(e, at)}
+              className={cn(
+                "flex-1 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a99bd1]",
+                picked ? "border-white/40 bg-white/[0.08]" : "border-white/[0.1] hover:bg-white/[0.04]"
+              )}
+            >
+              <span className="flex items-center gap-1.5 text-sm font-medium text-white">
+                {kind.label}
+                {saving === kind.value && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#888]" />}
+              </span>
+              <span className="block text-[12px] text-[#777]">{kind.hint}</span>
+            </button>
+          );
+        })}
+      </div>
+      <p className="text-[12px] text-[#777]">
+        A service is deployed and tested over HTTP, the way the lab has always worked. A library and a local binary
+        cannot be deployed, so a hunt builds a <span className="text-[#aaa]">bench</span> inside the scan&apos;s own
+        sandbox instead: the vulnerable build and the fixed build side by side, plus — for a library — a small consumer
+        app that really uses it, to attack through.
+      </p>
+      {error && <ErrorBox>{error}</ErrorBox>}
+    </Card>
+  );
+}
 
 /** How this software is installed: the notes, the vendor's docs, the licence. */
 function InstallCard({ project, reload }: { project: LabProject; reload: () => Promise<void> }) {
@@ -782,6 +879,7 @@ function SetupTab({ project, refs, reload }: { project: LabProject; refs: Refs |
 
   return (
     <div className="space-y-6">
+      <SoftwareCard project={project} reload={reload} />
       {project.kind === "product" && <InstallCard project={project} reload={reload} />}
       {project.kind === "product" && <DistCard project={project} reload={reload} />}
       <Card title="How the app runs" icon={Server}>

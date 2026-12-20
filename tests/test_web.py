@@ -2321,3 +2321,67 @@ def test_models_are_set_up_one_card_each_over_http(
     assert described["models_saved"] is True
     # Written for each scan by the Models page, never typed in General.
     assert "STRIX_EFFORT_LLM_CONNECTIONS" not in {f["key"] for f in described["fields"]}
+
+
+# -- what kind of software a project is -----------------------------------------
+
+
+def _product_project(client: Client, name: str = "libxml2") -> str:
+    """A vendor project: ready the moment it is made, with no clone to wait for."""
+    status, payload = client.post("/api/lab/projects/create", {"kind": "product", "name": name})
+    assert status == 200, payload
+    return str(payload["project"]["id"])
+
+
+def test_the_operator_can_change_a_projects_software_kind(web: tuple[Client, WebState]) -> None:
+    client, _ = web
+    client.login()
+    project_id = _product_project(client)
+    # Nothing said, so it is what the lab has always assumed: a deployable service.
+    _, page = client.get(f"/api/lab/project?id={project_id}")
+    assert page["project"]["software"] == "service"
+
+    status, payload = client.post(
+        "/api/lab/projects/update", {"id": project_id, "software": "library"}
+    )
+    assert status == 200, payload
+    assert payload["project"]["software"] == "library"
+    _, page = client.get(f"/api/lab/project?id={project_id}")
+    assert page["project"]["software"] == "library"
+
+    client.post("/api/lab/projects/update", {"id": project_id, "software": "local"})
+    _, page = client.get(f"/api/lab/project?id={project_id}")
+    assert page["project"]["software"] == "local"
+
+
+def test_a_nonsense_software_kind_is_normalised_to_service(web: tuple[Client, WebState]) -> None:
+    client, _ = web
+    client.login()
+    project_id = _product_project(client, "banana-co")
+    client.post("/api/lab/projects/update", {"id": project_id, "software": "library"})
+
+    status, payload = client.post(
+        "/api/lab/projects/update", {"id": project_id, "software": "banana"}
+    )
+    assert status == 200, payload
+    _, page = client.get(f"/api/lab/project?id={project_id}")
+    assert page["project"]["software"] == "service"
+
+
+def test_changing_the_software_kind_leaves_the_rest_of_the_project_alone(
+    web: tuple[Client, WebState],
+) -> None:
+    """A Setup panel posts one field; the deployment recipe must survive it."""
+    client, _ = web
+    client.login()
+    project_id = _product_project(client, "nexus")
+    client.post(
+        "/api/lab/projects/update",
+        {"id": project_id, "name": "Nexus", "deploy": {"mode": "image", "image": "sonatype/nexus"}},
+    )
+
+    client.post("/api/lab/projects/update", {"id": project_id, "software": "local"})
+    _, page = client.get(f"/api/lab/project?id={project_id}")
+    assert page["project"]["software"] == "local"
+    assert page["project"]["name"] == "Nexus"
+    assert page["project"]["deploy"]["image"] == "sonatype/nexus"

@@ -1894,12 +1894,21 @@ export interface LabWatchEntry {
   suspects?: { sha: string; subject: string }[];
 }
 
+/**
+ * What the software is, which decides how a hunt reaches it: a service is
+ * deployed and attacked over HTTP, while a library and a local binary get a
+ * bench built inside the scan's own sandbox instead.
+ */
+export type LabSoftware = "service" | "library" | "local";
+
 export interface LabProject {
   id: string;
   name: string;
   repo_url: string;
   /** "product" is a vendor build: no source, versions are tags or archives. */
   kind?: "source" | "product";
+  /** Absent on every project made before the lab knew about kinds: a service. */
+  software?: LabSoftware;
   dists?: Record<string, LabDist>;
   tags?: Record<string, string>;
   install_notes?: string;
