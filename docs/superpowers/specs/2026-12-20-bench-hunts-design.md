@@ -81,6 +81,11 @@ Established by reading the code, not assumed:
 - **Capabilities**: Docker defaults plus `NET_ADMIN` and `NET_RAW`. Defaults
   include `CAP_SYS_CHROOT`, so `chroot` works; they exclude `CAP_SYS_ADMIN`, so
   `mount` does not. A chroot therefore cannot have `/proc` mounted inside it.
+  Not quite unconditional: `docker_client.py` (~235) adds `SYS_ADMIN` and
+  `apparmor:unconfined` when a sandbox manifest asks for FUSE or SYS_ADMIN. No
+  such manifest applies to an ordinary scan, so the bench skill states the limit
+  plainly rather than hedging it — but if bench hunts ever run under such a
+  manifest, that paragraph and the chroot advice need revisiting.
 - **No Docker inside the sandbox.** No socket, no nested daemon, no podman.
 - **`/workspace` persists** across a stop/resume in a named volume
   (`strix-workspace-<run>`), and is deleted with the run. A long bench build
