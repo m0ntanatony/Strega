@@ -24,6 +24,7 @@ readable without the UI and its history shows how the picture changed.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from strix.interface.web import llm, software_kind
 from strix.interface.web import research_sources as sources
 from strix.interface.web.cves import Query
 from strix.interface.web.research_pocs import SERVER_SIDE, classify
@@ -47,6 +49,9 @@ if TYPE_CHECKING:
     from strix.interface.web.cves import CveTracker
     from strix.interface.web.research import Store
 
+    #: A model, as ``goals`` and the vendor lookup take one: system, question.
+    Ask = Callable[[str, str], str]
+
 logger = logging.getLogger(__name__)
 
 #: How often the list is rebuilt, and how far back it looks.
@@ -57,6 +62,10 @@ MAX_SCANNED = 120
 MAX_OSV_LOOKUPS = 40
 # Docker Hub questions per refresh, for CVEs in products with no public source.
 MAX_VENDOR_LOOKUPS = 12
+# Model questions per refresh about what kind of software a CVE is in. Only a
+# candidate the cheap signals cannot place costs one, and the list is rebuilt
+# over a hundred CVEs on a timer, so the questions are budgeted the same way.
+MAX_SOFTWARE_ASKS = 8
 MAX_ONE_DAY = 25
 MAX_ZERO_DAY = 15
 MAX_SECURITY_CHECKS = 8
@@ -115,6 +124,7 @@ class Scout:
         already: Callable[[], set[str]] | None = None,
         projects: Callable[[], list[dict[str, Any]]] | None = None,
         hunted: Callable[[str], dict[str, Any] | None] | None = None,
+        ask: Ask | None = None,
         interval_hours: float = 0.0,
     ) -> None:
         self.path = data_dir / ".web" / "research" / "scout.json"
@@ -127,6 +137,13 @@ class Scout:
         self.projects = projects or list
         #: The last 0-day run against a project, so a fresh one is preferred.
         self.hunted = hunted or (lambda _project_id: None)
+        #: The model, for the one question about a candidate that cheap
+        #: signals cannot answer. Taken here, the way ``GoalKeeper`` takes it,
+        #: so a test can pass its own -- and defaulted to a real model on
+        #: purpose: ``software_kind.classify`` with no model answers
+        #: "service", which would file every undecided library as something
+        #: to deploy and leave the bench hunts with nothing to run.
+        self._ask: Ask = ask or functools.partial(llm.ask_sync, role="quick")
         self.interval = max(0.5, interval_hours or _interval_hours()) * 3600
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -212,6 +229,7 @@ class Scout:
         rows = self._recent_rows()
         looked_up = 0
         vendor_budget = [MAX_VENDOR_LOOKUPS]
+        ask_budget = [MAX_SOFTWARE_ASKS]
         found: list[dict[str, Any]] = []
         for row in rows:
             cve = str(row.get("cve") or "")
@@ -237,13 +255,17 @@ class Scout:
                 continue
             # A hunt needs a repository and the commit that fixed it -- or,
             # for closed-source software, the vendor's image in a vulnerable
-            # version. Without either there is nothing to diff or to run.
+            # version. Without either there is nothing to diff or to run. A
+            # fix commit and no product is usually a library or a local
+            # binary, which is most of the mirror: those stay on the list and
+            # are hunted on a bench, not dropped for having nothing to deploy.
             vendor: dict[str, Any] = {}
             if not (plan.get("repo") and plan.get("fix")):
                 vendor = self._vendor_pair(cve, vendor_budget)
                 if not vendor:
                     continue
-            score, reasons = _one_day_reasons(row, classes, vendor)
+            software = self._software(cve, deployed=bool(vendor), budget=ask_budget)
+            score, reasons = _one_day_reasons(row, classes, vendor, software)
             found.append(
                 {
                     "id": cve,
@@ -264,6 +286,7 @@ class Scout:
                         if vendor
                         else {}
                     ),
+                    "software": software,
                     "severity": str(row.get("severity") or ""),
                     "cvss": row.get("score"),
                     "epss": _epss(row),
@@ -277,6 +300,50 @@ class Scout:
             candidate["testing"] = _one_day_testing(candidate)
         found.sort(key=lambda c: -c["score"])
         return found[:MAX_ONE_DAY]
+
+    def _software(self, cve: str, *, deployed: bool, budget: list[int]) -> str:
+        """Service, library or local: what a hunt against this CVE has to attack.
+
+        Cheap signals first and a model question only for what they leave
+        open, the shape the vendor lookup already uses. Two things stop the
+        question being asked: a spent budget, and an advisory with no text in
+        it, because that question is the model guessing from a CVE id. Either
+        way the candidate keeps its place on the list and takes
+        ``software_kind``'s own default.
+        """
+        advisory: dict[str, Any] = {} if deployed else self._advisory(cve)
+        decided = software_kind.guess(advisory, deployed=deployed)
+        if decided is not None:
+            return decided
+        if budget[0] <= 0 or not (advisory.get("summary") or advisory.get("details")):
+            logger.info("scout: nothing places %s; left at the default kind", cve)
+            return software_kind.classify(advisory)
+        budget[0] -= 1
+        return software_kind.classify(advisory, ask=self._ask)
+
+    def _advisory(self, cve: str) -> dict[str, Any]:
+        """What the kind is read from: OSV's packages and the mirror's weaknesses.
+
+        Both are held by the time a candidate gets this far -- the fix-commit
+        lookup above fetched OSV's record and stored it, and the weaknesses
+        come from the local mirror -- so neither read goes out. A tracker that
+        cannot answer either is not fatal: the signals are then simply empty.
+        """
+        advisory: dict[str, Any] = {"id": cve}
+        try:
+            record = self.tracker.osv(cve) or {}
+        except Exception:  # noqa: BLE001 - no OSV record is an answer, not a failure
+            logger.info("scout: no OSV record for %s", cve, exc_info=True)
+            record = {}
+        advisory["summary"] = str(record.get("summary") or "")
+        advisory["details"] = str(record.get("details") or "")
+        advisory["packages"] = list(record.get("packages") or [])
+        try:
+            advisory["cwes"] = list(self.tracker.detail(cve).get("weaknesses") or [])
+        except Exception:  # noqa: BLE001 - the weakness list is one signal of several
+            logger.info("scout: no weaknesses for %s", cve, exc_info=True)
+            advisory["cwes"] = []
+        return advisory
 
     def _vendor_pair(self, cve: str, budget: list[int]) -> dict[str, Any]:
         """The vendor image and its vulnerable tag, if this CVE's product publishes one."""
@@ -451,7 +518,7 @@ def _worth_hunting(row: dict[str, Any]) -> tuple[list[str], bool]:
 
 
 def _one_day_reasons(
-    row: dict[str, Any], classes: list[str], vendor: dict[str, Any]
+    row: dict[str, Any], classes: list[str], vendor: dict[str, Any], software: str
 ) -> tuple[float, list[str]]:
     """The score, and why: what kind of bug, and how the lab can build it."""
     score, reasons = _one_day_score(row)
@@ -465,6 +532,16 @@ def _one_day_reasons(
             f"Closed source, but {vendor['image']} is on Docker Hub in a vulnerable "
             f"version ({vendor['vulnerable']}), so the lab can run it."
         )
+    elif software == software_kind.LIBRARY:
+        reasons[-1] += (
+            " There is nothing to deploy -- it is a library -- so the hunt builds a consumer "
+            "app against both and attacks the library through it."
+        )
+    elif software == software_kind.LOCAL:
+        reasons[-1] += (
+            " There is nothing to deploy -- it is a binary run on a host -- so the hunt "
+            "installs both builds and attacks them as an unprivileged user."
+        )
     if classes:
         reasons.insert(0, f"Server-side: this reads as {', '.join(classes)}.")
     else:
@@ -477,6 +554,49 @@ def _one_day_reasons(
 
 
 def _one_day_testing(candidate: dict[str, Any]) -> dict[str, Any]:
+    """When this one is worth running, and what running it will actually mean."""
+    return {**_one_day_urgency(candidate), "how": _one_day_how(candidate)}
+
+
+def _one_day_how(candidate: dict[str, Any]) -> str:
+    """What the hunt does to this one, which is decided by what kind of software it is.
+
+    A service is deployed and attacked over the network, as every hunt has
+    been until now. The other two have nothing to point a URL at, so the hunt
+    builds a bench instead -- both versions, and a program that really uses
+    them -- and the note says so, because the operator approving it is
+    approving a long build before anything is attacked at all.
+    """
+    software = software_kind.clean(candidate.get("software"))
+    if software == software_kind.LIBRARY:
+        return (
+            "A library: the hunt builds the vulnerable and the fixed version side by side, "
+            "writes a consumer app that uses the library through its ordinary public API, "
+            "serves that app against both builds, and exploits the bug through it. Finished "
+            "means real impact through a real program and the same attempt failing on the "
+            "fixed build; a crash on its own is progress, not a finding."
+        )
+    if software == software_kind.LOCAL:
+        return (
+            "A local binary: the hunt installs both builds under a bench prefix and runs the "
+            "exploit only as an unprivileged user with no sudo of its own, because the agent's "
+            "own shell can already become root and a root claim from it proves nothing. "
+            "Finished means a file only root could have written, and the same attempt failing "
+            "on the fixed build."
+        )
+    if candidate.get("vendor"):
+        return (
+            "A deployable product: the hunt runs the vendor's vulnerable version, exploits it "
+            "over the network black-box, and checks the fixed version refuses the same attempt."
+        )
+    return (
+        "A deployable service: the hunt builds the vulnerable version from the repository, "
+        "deploys it, exploits it over the network, and checks the exploit fails on the build "
+        "that carries the fix commit."
+    )
+
+
+def _one_day_urgency(candidate: dict[str, Any]) -> dict[str, Any]:
     """How soon, and how often, this one is worth running.
 
     A published vulnerability is a one-off piece of work: reproduce it, keep
@@ -803,12 +923,15 @@ def markdown(state: dict[str, Any]) -> str:
     ]
     for candidate in state.get("one_day") or []:
         classes = ", ".join(candidate.get("classes") or []) or "class unclear"
+        testing = candidate.get("testing") or {}
+        how = str(testing.get("how") or "")
         lines += [
             f"### {candidate['cve']} — {classes} ({candidate.get('severity') or 'unrated'})",
             "",
             candidate.get("title") or "",
             "",
-            f"- **Run it:** {_plan_line(candidate.get('testing') or {})}",
+            f"- **Run it:** {_plan_line(testing)}",
+            *([f"- **The hunt:** {how}"] if how else []),
             f"- Repository: {candidate.get('repo')}",
             f"- Fix commit: `{str(candidate.get('fix') or '')[:12]}`",
             *[f"- {reason}" for reason in candidate.get("reasons") or []],
