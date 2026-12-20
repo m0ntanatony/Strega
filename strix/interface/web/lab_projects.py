@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+from strix.interface.web import software_kind
 from strix.interface.web.lab_dists import DistError, archive_kind, digest, safe_name, unpack
 from strix.interface.web.lab_docs import MAX_NOTES_CHARS, Docs
 
@@ -364,6 +365,7 @@ class Projects:
         project: dict[str, Any] = {
             "id": project_id,
             "name": name,
+            "software": software_kind.clean(body.get("software")),
             "repo_url": repo_url,
             "state": "cloning",
             "error": None,
@@ -432,6 +434,7 @@ class Projects:
         project: dict[str, Any] = {
             "id": project_id,
             "name": name,
+            "software": software_kind.clean(body.get("software")),
             "kind": PRODUCT,
             # No clone, so nothing to wait for: it is usable at once.
             "repo_url": "",
@@ -507,7 +510,7 @@ class Projects:
         return project
 
     def set_config(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        """Change the name, deployment recipe, watch settings or testing policy."""
+        """Change the name, software kind, deployment recipe, watch or testing policy."""
         deploy = body.get("deploy")
         watch = body.get("watch")
         testing = body.get("testing")
@@ -517,6 +520,8 @@ class Projects:
                 name = " ".join(str(body.get("name") or "").split())[:80]
                 if name:
                     project["name"] = name
+            if "software" in body:
+                project["software"] = software_kind.clean(body.get("software"))
             if isinstance(deploy, dict):
                 project["deploy"] = {**project.get("deploy", {}), **_clean_deploy(deploy)}
             if isinstance(watch, dict):
