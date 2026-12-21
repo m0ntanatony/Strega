@@ -54,6 +54,12 @@ class AgentRuntime:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     mailbox: list[dict[str, Any]] = field(default_factory=list)
     user_wake_required: bool = False
+    # Set when a human's message cancelled this agent's turn, and cleared by
+    # ``take_user_redirect``. The mailbox alone cannot carry this: a parked
+    # agent's ``wait_for_agents`` consumes whatever arrives and marks itself
+    # running, so the message that justified the interrupt is often gone by the
+    # time the cancelled turn unwinds.
+    steer_cancelled: bool = False
 
 
 class AgentCoordinator:
@@ -393,8 +399,15 @@ class AgentCoordinator:
         """
         async with self._lock:
             runtime = self.runtimes.get(agent_id)
+            status = self.statuses.get(agent_id)
+            if runtime is not None and runtime.steer_cancelled:
+                runtime.steer_cancelled = False
+                # One steer is one redirect; a scan stopped in the meantime
+                # stays stopped.
+                if status not in TERMINAL_STATUSES:
+                    return True
             return (
-                self.statuses.get(agent_id) == "waiting"
+                status == "waiting"
                 and self.pending_counts.get(agent_id, 0) > 0
                 and runtime is not None
                 and any(item.get("from") == "user" for item in runtime.mailbox)
@@ -588,6 +601,12 @@ class AgentCoordinator:
             pending_approval = self.action_approvals is not None and any(
                 item["agent_id"] == target_agent_id for item in self.action_approvals.pending()
             )
+            if from_user:
+                # Cutting a turn short leaves an empty result, which is also
+                # what a text-only turn looks like. Record why, so the driver
+                # runs the agent again instead of taking the root's empty
+                # result for the end of the scan.
+                runtime.steer_cancelled = True
             stream.cancel(mode="after_turn" if pending_approval else "immediate")
         await self._maybe_snapshot()
         return True
