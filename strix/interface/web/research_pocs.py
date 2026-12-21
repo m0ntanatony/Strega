@@ -93,7 +93,38 @@ CLASSES: dict[str, tuple[str, ...]] = {
     ),
     "xxe": ("xxe", "xml external entity"),
     "ssti": ("ssti", "template injection"),
-    "auth": ("authentication bypass", "auth bypass", "privilege escalation", "idor"),
+    "auth": ("authentication bypass", "auth bypass", "idor"),
+    # Its own class rather than part of auth: on a local binary this is the
+    # whole bug, and the lab proves it by becoming root rather than by
+    # reaching another tenant's data.
+    "privesc": (
+        "privilege escalation",
+        "escalate privileges",
+        "local privilege",
+        "gain root",
+        "root shell",
+        "setuid",
+        "suid",
+    ),
+    # A library's own bugs. Before benches the lab could not run a library,
+    # so these were not worth recognising; now they are most of what it hunts.
+    "memory": (
+        "use-after-free",
+        "use after free",
+        "double free",
+        "buffer overflow",
+        "heap overflow",
+        "stack overflow",
+        "heap corruption",
+        "memory corruption",
+        "out-of-bounds",
+        "out of bounds",
+        "oob read",
+        "oob write",
+        "type confusion",
+        "integer overflow",
+        "off-by-one",
+    ),
     # "file upload" alone catches every form that has one; the words that
     # matter are the ones that say nothing stops you putting code there.
     "upload": (
@@ -111,8 +142,11 @@ CLASSES: dict[str, tuple[str, ...]] = {
     "disclosure": ("information disclosure", "information leak", "exposes", "leaks"),
 }
 
-#: The classes this lab is for: server-side, and the sort of thing that ends
-#: with code running or a database read. The frontier seeds its risk areas
+#: The classes this lab is for: the sort of thing that ends with code running,
+#: a database read, or root. Mostly server-side, and since benches it also
+#: covers a library's own memory bugs and a local binary's privilege
+#: escalation, which are reached by building the thing rather than by HTTP.
+#: The frontier seeds its risk areas
 #: from a near-identical list for a different purpose -- what a scan owes --
 #: and the two are deliberately separate: this one decides what is worth
 #: starting, that one what has to be finished.
@@ -130,6 +164,13 @@ SERVER_SIDE = frozenset({
     # An unrestricted upload on a web application is a webshell away from
     # being an rce, which is why the advisories rate them critical.
     "upload",
+    # Not server-side at all, and here on purpose: once the lab could build a
+    # bench it stopped being a web-application lab. A use-after-free in a
+    # library and a root escalation in a setuid binary are now its own work,
+    # and leaving them out meant the scout never proposed the two classes
+    # benches exist for.
+    "memory",
+    "privesc",
 })
 
 #: A chain is its two ends. The one on the left plus evidence of execution is

@@ -498,9 +498,11 @@ class Scout:
 def _worth_hunting(row: dict[str, Any]) -> tuple[list[str], bool]:
     """Is this the kind of bug this lab exists for?
 
-    Server-side and high-impact: path traversal to code execution, SSRF,
-    injection, deserialization. Cross-site scripting in somebody's admin page
-    is a real bug and somebody else's work.
+    High-impact and ours to prove: path traversal to code execution, SSRF,
+    injection, deserialization, and -- since the lab can build a bench -- a
+    library's own memory bugs and a setuid binary's privilege escalation.
+    Cross-site scripting in somebody's admin page is a real bug and somebody
+    else's work.
 
     A CVE whose description says nothing recognisable is kept only when it is
     being exploited in the wild, because then the class is worth finding out
