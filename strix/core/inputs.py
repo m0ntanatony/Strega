@@ -348,6 +348,15 @@ def thinking_settings(
             return ModelSettings()
         switch = {"chat_template_kwargs": {"enable_thinking": False}}
         return ModelSettings(extra_body={**(extra_body or {}), **switch})
+    if level == "max":
+        # The deepest level goes as a raw body field, for the reason
+        # ``_reasoning_settings`` gives: LiteLLM's DeepSeek mapping collapses
+        # every ``reasoning_effort`` level to plain thinking-enabled. Sending it
+        # the same way on both routes keeps one model's "max" equal to another's.
+        body: dict[str, Any] = {**(extra_body or {}), "reasoning_effort": "max"}
+        if not litellm:
+            body["chat_template_kwargs"] = {"enable_thinking": True}
+        return ModelSettings(extra_body=body)
     effort = cast("Any", level)
     if litellm:
         return ModelSettings(reasoning=Reasoning(effort=effort))

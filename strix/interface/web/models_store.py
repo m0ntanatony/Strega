@@ -240,7 +240,7 @@ def _clean(entry: Any, index: int, previous: dict[str, dict[str, Any]]) -> dict[
         raise ModelsError(f"{label}: size is small, medium or large.")
     thinking = str(entry.get("thinking") or "auto")
     if thinking not in THINKING:
-        raise ModelsError(f"{label}: thinking is auto, off, low, medium or high.")
+        raise ModelsError(f"{label}: thinking is auto, off, low, medium, high or max.")
     uses_raw = entry.get("uses") or []
     if not isinstance(uses_raw, list):
         raise ModelsError(f"{label}: uses must be a list.")

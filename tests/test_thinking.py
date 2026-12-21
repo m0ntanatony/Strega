@@ -61,6 +61,29 @@ def test_a_litellm_route_gets_only_the_effort_litellm_translates() -> None:
     assert not on.extra_body
 
 
+def test_max_travels_as_a_raw_body_field() -> None:
+    """The deepest level, sent the way ``_reasoning_settings`` sends it.
+
+    The OpenAI SDK's ``Reasoning.effort`` does accept "max" now, but LiteLLM's
+    DeepSeek mapping collapses every ``reasoning_effort`` level to plain
+    thinking-enabled, so it goes as a body field instead -- and identically on
+    both kinds of route, so one model's "max" means the same as another's.
+    """
+    lite = make_model_settings(None, model_name="ollama/deepseek-r1", thinking="max")
+    assert lite.reasoning is None
+    assert lite.extra_body == {"reasoning_effort": "max"}
+
+    local = make_model_settings(
+        None, model_name="openai/qwen3-235b", thinking="max", extra_body={"top_k": 20}
+    )
+    assert local.reasoning is None
+    assert local.extra_body == {
+        "top_k": 20,
+        "reasoning_effort": "max",
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+
+
 def test_auto_leaves_the_request_as_it_was() -> None:
     before = make_model_settings("high", model_name="openai/qwen3-235b")
     assert make_model_settings("high", model_name="openai/qwen3-235b", thinking=None) == before
@@ -93,7 +116,14 @@ def test_a_card_keeps_its_thinking_and_the_scan_gets_it() -> None:
     )
     shown = {card["name"]: card["thinking"] for card in models_store.describe()["models"]}
     assert shown == {"big": "high", "small": "off", "other": "auto"}
-    assert models_store.describe()["thinking"] == ["auto", "off", "low", "medium", "high"]
+    assert models_store.describe()["thinking"] == [
+        "auto",
+        "off",
+        "low",
+        "medium",
+        "high",
+        "max",
+    ]
 
     env = models_store.scan_env()
     assert json.loads(env["STRIX_MODEL_THINKING"] or "") == {
@@ -112,7 +142,13 @@ def test_a_card_keeps_its_thinking_and_the_scan_gets_it() -> None:
 def test_a_card_says_what_thinking_can_be() -> None:
     reply = models_store.save([_card("big", "openai/qwen3", ["hunting"], "lots")])
     assert reply["ok"] is False
-    assert "thinking is auto, off, low, medium or high" in reply["error"]
+    assert "thinking is auto, off, low, medium, high or max" in reply["error"]
+
+
+def test_a_card_can_think_as_hard_as_it_likes() -> None:
+    reply = models_store.save([_card("big", "openai/qwen3", ["hunting"], "max")])
+    assert reply["ok"] is True
+    assert json.loads(models_store.scan_env()["STRIX_MODEL_THINKING"]) == {"openai/qwen3": "max"}
 
 
 # -- what is shown --------------------------------------------------------------------

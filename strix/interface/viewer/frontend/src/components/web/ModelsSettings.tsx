@@ -427,6 +427,7 @@ const THINKING_LEVELS: { value: ModelCard["thinking"]; label: string; depth: num
   { value: "low", label: "Low", depth: 1 },
   { value: "medium", label: "Medium", depth: 2 },
   { value: "high", label: "High", depth: 3 },
+  { value: "max", label: "Max", depth: 4 },
 ];
 
 /**
@@ -478,11 +479,11 @@ function ThinkingField({
               )}
             >
               {level.label}
-              <span className="flex h-2 items-end gap-[3px]" aria-hidden="true">
+              <span className="flex h-2.5 items-end gap-[3px]" aria-hidden="true">
                 {level.depth < 0 ? (
-                  <span className={cn("h-[3px] w-[19px] rounded-full", chosen ? "bg-[#a99bd1]/60" : "bg-[#333]")} />
+                  <span className={cn("h-[3px] w-[27px] rounded-full", chosen ? "bg-[#a99bd1]/60" : "bg-[#333]")} />
                 ) : (
-                  [1, 2, 3].map((bar) => (
+                  [1, 2, 3, 4].map((bar) => (
                     <span
                       key={bar}
                       style={{ height: `${2 + bar * 2}px` }}
