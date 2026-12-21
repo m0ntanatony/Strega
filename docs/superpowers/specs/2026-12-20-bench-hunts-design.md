@@ -260,9 +260,18 @@ The operator chose the working-exploit bar, so:
 Nothing new is needed in the scheduling; the existing pieces gain a kind:
 
 - The **scout** already ranks 1-day candidates from the mirror by severity, KEV,
-  EPSS and whether a fix commit exists. It tags each candidate with its kind and
-  stops discarding candidates that have no deployable product, which is what
-  excludes most library CVEs today.
+  EPSS and whether a fix commit exists. It tags each candidate with its kind.
+
+  Corrected during implementation: this section first claimed the scout drops
+  candidates that have no deployable product. It does not — a candidate with a
+  repository and a fix commit was always kept. What really lost library CVEs was
+  the class vocabulary behind `_worth_hunting`: memory-safety words were absent
+  from `research_pocs.CLASSES` entirely, so a use-after-free was *unrecognised*
+  and survived only as KEV or high-EPSS, while privilege escalation sat inside
+  `auth`, which the filter drops as somebody else's work. Both classes benches
+  exist for were discarded before anything asked what kind of software they were
+  in. `memory` and `privesc` are now classes of their own and count as the lab's
+  own work for every target, not only for benches.
 - **Auto-approval** starts them under the existing cap on self-started runs, the
   daily count and the monthly limit.
 - The **watcher** keeps turning security fixes in tracked projects into 1-days;
@@ -281,6 +290,23 @@ that has been near full. So:
 - `build.sh` builds into the workspace, and the hunt deletes build trees once the
   installs exist.
 - The lab's existing reaper gains the orphaned workspace volumes of deleted runs.
+
+## Known gaps after the first implementation
+
+- **`launch_watch_diff` has no bench.** The watcher's silent-fix path goes
+  through `one_day_instruction` and so is covered, but its ordinary commit
+  review gets only a one-line note: no bench block and no `bench` skill. A
+  commit review on a library project therefore still has nothing to run.
+- **The proof file's run id is a placeholder.** `run_name` is minted inside
+  `_launch`, after the instruction text is built, so the instruction says
+  `/root/strix-proof-<run id>` literally. Agents can read their own run id, and
+  the skill says the same thing, so the two agree — but inlining it would mean
+  minting the name earlier.
+- **`guess`'s file-list signal is unused at scout time**, because the scout has
+  no checkout and would need a call per candidate to get one. It costs a few
+  more model questions than it needs to.
+- **None of this has been run against a real bench.** The operator will test it
+  on a host with room; this one has 3 GB free against a 20 GB floor.
 
 ## What is left to the builder
 
