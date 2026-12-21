@@ -177,3 +177,33 @@ def test_a_run_without_a_kept_workspace_deletes_quietly(monkeypatch: pytest.Monk
     monkeypatch.setattr(sandbox, "_run", no_volume)
     assert sandbox.remove_workspace("x") is False
     assert sandbox.remove_workspace("../etc") is False
+
+
+def test_a_resumed_scan_still_knows_its_run_id(tmp_path: Path) -> None:
+    """The whole point of the volume is the *second* container of a run.
+
+    A resume takes its run name from ``--resume=`` on the command line, so it
+    must not also set ``STRIX_RUN_NAME`` -- but the run id is a different
+    thing: it names the kept workspace volume and labels the container for the
+    Files and Terminal tabs. Tying the two together meant every resumed scan
+    came up with a fresh empty workspace and no way to reach its sandbox.
+    """
+    seen = tmp_path / "resumed.json"
+    script = tmp_path / "dump_env.py"
+    script.write_text(
+        "import json, os, sys\nopen(sys.argv[1], 'w').write(json.dumps(dict(os.environ)))\n",
+        encoding="utf-8",
+    )
+    jobs = JobManager(tmp_path / "data", strix_command=[sys.executable, str(script)])
+    # Exactly what JobManager.resume passes.
+    jobs._spawn("resumed-run", [str(seen)], run_name_env=None)
+    deadline = time.monotonic() + 20
+    while not seen.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    time.sleep(0.2)
+    env: dict[str, str] = json.loads(seen.read_text())
+
+    assert env["STRIX_RUN_ID"] == "resumed-run"
+    assert env[workspace_volume.KEEP_ENV] == "1"
+    # The engine still learns its run name from --resume, not from here.
+    assert "STRIX_RUN_NAME" not in env

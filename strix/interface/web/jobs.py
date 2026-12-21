@@ -656,9 +656,14 @@ class JobManager:
         env.update(extra_env or {})
         if run_name_env:
             env["STRIX_RUN_NAME"] = run_name_env
-            # Labels the scan's sandbox container, which is the only way the
-            # Files and Terminal tabs ever locate it (see ``sandbox``).
-            env["STRIX_RUN_ID"] = run_name_env
+        # The run's identity, as opposed to the name the engine starts under: a
+        # resume takes that from --resume and must not set STRIX_RUN_NAME at
+        # all. The id is always known and always needed -- it names the kept
+        # workspace volume and labels the sandbox container, which is the only
+        # way the Files and Terminal tabs ever locate it (see ``sandbox``).
+        # Tying it to run_name_env meant every resumed scan came up with an
+        # empty workspace and an unreachable sandbox.
+        env["STRIX_RUN_ID"] = name
         # Where the CVE tracker's local database lives, so the agents'
         # ``cve_search`` can answer from it instead of hitting NVD per scan.
         env["STRIX_WEB_DATA"] = str(self.data_dir)
