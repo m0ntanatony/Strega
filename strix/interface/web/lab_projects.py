@@ -139,6 +139,22 @@ def min_free_bytes() -> int:
     return int(max(gigabytes, 0) * 1024**3)
 
 
+def bench_min_free_bytes() -> int:
+    """What a bench hunt needs free before it may start.
+
+    A bench is two source trees, two toolchain installs and a consumer app, in
+    a workspace volume that lives until the run is deleted -- gigabytes, where
+    a service hunt only pulls an image. So it gets a floor of its own, four
+    times the ordinary one. :func:`min_free_bytes` stays the real minimum: a
+    lower setting here cannot take the lab under it.
+    """
+    try:
+        gigabytes = float(os.environ.get("STRIX_LAB_BENCH_MIN_FREE_GB", "20"))
+    except ValueError:
+        gigabytes = 20.0
+    return max(int(max(gigabytes, 0) * 1024**3), min_free_bytes())
+
+
 def disk_free(path: Path) -> int:
     return shutil.disk_usage(path).free
 
@@ -1477,6 +1493,7 @@ __all__ = [
     "TESTING_MODES",
     "LabError",
     "Projects",
+    "bench_min_free_bytes",
     "check_ref",
     "detect_compose",
     "disk_free",

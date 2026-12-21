@@ -26,13 +26,26 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from strix.interface.web import lab_advisory, lab_memory, lab_sast, research_sources
+from strix.interface.web import (
+    lab_advisory,
+    lab_memory,
+    lab_sast,
+    research_sources,
+    software_kind,
+)
 from strix.interface.web.jobs import LaunchError, LaunchRequest
 from strix.interface.web.lab_autodeploy import SetupAgent
 from strix.interface.web.lab_deploy import Deployer, network_name, run_command
 from strix.interface.web.lab_hosts import LabHosts
 from strix.interface.web.lab_oob import Oob
-from strix.interface.web.lab_projects import PRODUCT, LabError, Projects, same_repo
+from strix.interface.web.lab_projects import (
+    PRODUCT,
+    LabError,
+    Projects,
+    bench_min_free_bytes,
+    disk_free,
+    same_repo,
+)
 
 
 if TYPE_CHECKING:
@@ -45,10 +58,18 @@ logger = logging.getLogger(__name__)
 
 _MAX_INSTRUCTION = 19_000
 ONE_DAY_SKILLS = ["research/one_day"]
+#: Added to whichever list a launch was given, when the target is not a
+#: service. Appended per launch: the lists above are shared by every run.
+BENCH_SKILL = "bench"
 ZERO_DAY_SKILLS = ["research/zero_day", "custom/source_aware_sast"]
 #: Rounds a lab run's goals may take it back to work before it settles. The
 #: goals loop also stops by itself after three rounds that filed nothing new.
 LAB_GOAL_ROUNDS = 8
+#: How the instruction names a target that is not a service.
+_SOFTWARE_NOUN = {
+    software_kind.LIBRARY: "a library that other programs link or import",
+    software_kind.LOCAL: "a binary that runs on a host",
+}
 _HIGH_CRIT = (
     "server-side high or critical (path traversal to RCE, SSRF and SSRF to RCE, RCE, LFI "
     "and LFI to RCE, SQL injection)"
@@ -410,6 +431,9 @@ class Lab:
             "",
             PHASES["verify"],
         ]
+        bench = self.bench_verify_block(lab)
+        if bench:
+            lines += ["", bench]
         known = lab_memory.advisory_text(self.known_advisories(project))
         if known:
             lines += ["", _clip(known, 4000)]
@@ -486,6 +510,7 @@ class Lab:
         title: str,
         default_mode: str,
     ) -> str:
+        self._require_bench_room(lab)
         self._check_slots(project["id"], lab)
         targets: list[str] = []
         for slot, sha in lab["slots"].items():
@@ -496,6 +521,8 @@ class Lab:
             if isinstance(extra, str) and extra:
                 targets.append(extra)
         extra_skills = [s for s in body.get("skills") or [] if isinstance(s, str)]
+        if software_kind.clean(lab.get("software")) != software_kind.SERVICE:
+            skills = [*skills, BENCH_SKILL]
         payload = {
             "targets": targets,
             "scan_mode": body.get("scan_mode") or default_mode,
@@ -815,6 +842,11 @@ class Lab:
             "urls": urls,
             "deployed": deployed,
             "oob": self.oob.host(project["id"]) if deployed else "",
+            # Carried on the run so every instruction, and the verifier that
+            # reads the run back, know what is being attacked. Projects saved
+            # before this field existed have no key at all, so it is cleaned
+            # rather than read.
+            "software": software_kind.clean(project.get("software")),
         }
 
     def slot_users(self, project_id: str, slot: str, *, exclude: str | None = None) -> list[str]:
@@ -863,6 +895,23 @@ class Lab:
         self._advisories[repo] = (time.monotonic(), found)
         return found
 
+    def _require_bench_room(self, lab: dict[str, Any]) -> None:
+        """Refuse a bench hunt that has nowhere to build, before it fetches anything.
+
+        Checked at launch rather than in the sandbox: by the time ``build.sh``
+        runs out of room it has already pulled a toolchain and two source
+        trees, and the workspace volume holding them outlives the run.
+        """
+        if software_kind.clean(lab.get("software")) == software_kind.SERVICE:
+            return
+        free, needed = disk_free(self.data_dir), bench_min_free_bytes()
+        if free < needed:
+            raise LabError(
+                f"Not enough disk to build a bench: {free / 1024**3:.1f} GB free, a bench hunt "
+                f"keeps at least {needed / 1024**3:.0f} GB "
+                "(STRIX_LAB_BENCH_MIN_FREE_GB)."
+            )
+
     def _check_slots(self, project_id: str, lab: dict[str, Any]) -> None:
         """A slot in use by a running scan cannot switch to another version."""
         for slot, sha in lab["slots"].items():
@@ -881,6 +930,7 @@ class Lab:
         self, project: dict[str, Any], lab: dict[str, Any], labels: dict[str, str] | None = None
     ) -> str:
         product = project.get("kind") == PRODUCT
+        bench = software_kind.clean(lab.get("software")) != software_kind.SERVICE
         lines = ["Versions in this lab:"]
         for slot, sha in lab["slots"].items():
             label = (labels or {}).get(slot, slot.upper())
@@ -891,9 +941,10 @@ class Lab:
                 lines.append(f"- {label} is version {tag}, {running}")
                 continue
             tree = self.projects.tree_path(project["id"], slot, sha).name
+            idle = "to be built as part of the bench" if bench else "not deployed (source only)"
             lines.append(
                 f"- {label} at commit {sha[:12]}: source checkout '{tree}', "
-                f"{running if url else 'not deployed (source only)'}"
+                f"{running if url else idle}"
             )
         if product:
             lines.append(
@@ -917,12 +968,122 @@ class Lab:
                 "Test accounts and data the operator set up for you (use these rather than "
                 f"creating your own where they fit):\n{_clip(fixtures, 4000)}"
             )
-        if not lab["deployed"]:
+        if not lab["deployed"] and bench:
+            noun = _SOFTWARE_NOUN[software_kind.clean(lab.get("software"))]
+            lines.append(
+                f"Nothing is deployed and nothing will be: this target is {noun}, not a service. "
+                "What you attack is the bench you build yourself."
+            )
+        elif not lab["deployed"]:
             lines.append(
                 "No instance is deployed. Where a finding needs a running app, build and run the "
                 "relevant part inside your sandbox, or prove it with a harness against the code."
             )
         return "\n".join(lines)
+
+    @staticmethod
+    def bench_block(project: dict[str, Any], lab: dict[str, Any]) -> str:
+        """What a hunt on a non-service target is told to build, and what counts as proof.
+
+        A library or a local binary has nothing to deploy and nothing to point
+        a URL at, so without this the hunt degrades to agents reading code with
+        nothing to run. It names the two builds, the one thing that makes them
+        re-usable (``bench/build.sh``) and, for a local binary, the privilege
+        boundary without which a root claim from the sandbox means nothing.
+        The method is in the research/bench skill; this says which target it
+        is being applied to and what the run has to come back with.
+        """
+        software = software_kind.clean(lab.get("software") or project.get("software"))
+        if software == software_kind.SERVICE:
+            return ""
+        if len(lab.get("slots") or {}) > 1:
+            builds = (
+                "Build each version listed above into a prefix of its own, the vulnerable one "
+                "into /opt/bench/vuln and the patched one into /opt/bench/fixed, each pinned to "
+                "the exact release it is."
+            )
+        else:
+            builds = (
+                "Build the version above into /opt/bench/vuln, pinned to the exact release it "
+                "is. There is no fixed build to compare against until you have a bug; once you "
+                "do, build the release that closes it, or your own patch of it, into "
+                "/opt/bench/fixed the same way."
+            )
+        script = (
+            "Everything that makes the bench goes in bench/build.sh, and the bench is what that "
+            "script produces from nothing: state left in your sandbox cannot be verified, cannot "
+            "be re-run, and is worth nothing to the person who reads your report."
+        )
+        if software == software_kind.LIBRARY:
+            return (
+                "THE BENCH: this target is a library, so you build the thing you attack (the "
+                f"research/bench skill has the method). {builds} In front of each build put a "
+                "consumer app -- a small real program that reaches the library through its "
+                "ordinary public API, the way the library's own documentation shows -- built "
+                "against each of them and served on two ports, so the identical exploit can be "
+                f"fired at both. {script} A finding is an attack through the consumer app that "
+                "works against the vulnerable build and fails against the fixed one; a crash in "
+                "a harness you wrote to crash is a lead, not a finding."
+            )
+        return (
+            "THE BENCH: this target is a binary that runs on a host, so you build the thing you "
+            f"attack (the research/bench skill has the method). {builds} Install the binary "
+            "setuid root under its own prefix, exactly as the distribution ships it; the fixed "
+            f"build gets identical treatment or the comparison says nothing. {script}\n"
+            "Your own shell has passwordless sudo, so root obtained there proves nothing at all "
+            "and reporting it is worse than reporting nothing. build.sh creates an unprivileged "
+            "user, victim, with no sudo entry and no group but its own; the exploit runs only as "
+            "that user, through `su - victim` or setpriv, never from your own shell. The proof "
+            "is the file /root/strix-proof-<run id> holding this run's id, written by the "
+            "exploit itself: check it is absent before the run and read it back after. Then run "
+            "the identical exploit against /opt/bench/fixed, where it must fail."
+        )
+
+    @staticmethod
+    def bench_verify_block(lab: dict[str, Any]) -> str:
+        """The checks a verify run makes on a bench finding before it believes it.
+
+        A 1-day or 0-day on a local binary is the one place in the lab where
+        the agent and its target share a machine, and that machine gives
+        ``pentester`` passwordless sudo. So the exploit's own output is not
+        evidence: the verifier has to show the privilege boundary was real,
+        that the proof file was not already there, and that the fixed build
+        resists. Each is a step of its own because a step folded into prose is
+        a step that gets skipped.
+        """
+        software = software_kind.clean(lab.get("software"))
+        if software == software_kind.SERVICE:
+            return ""
+        rebuild = "Rebuild the bench from nothing by running bench/build.sh"
+        trust = "Do not verify against a sandbox somebody else left behind."
+        if software == software_kind.LIBRARY:
+            return (
+                "THE BENCH, BEFORE ANY FINDING IS ACCEPTED: this target is a library, and what "
+                "the exploit attacks is the consumer app in front of it. For every finding:\n"
+                f"1. {rebuild}, which stands the consumer app up against both builds. "
+                f"{trust}\n"
+                "2. Fire the exploit at the consumer app on both ports: it must work against the "
+                "build from /opt/bench/vuln and fail against the one from /opt/bench/fixed. "
+                "Working on both means the bug is in the consumer app and not in the library; "
+                "working on neither is not reproduced."
+            )
+        return (
+            "THE BENCH, BEFORE ANY FINDING IS ACCEPTED: this target is a binary that runs on a "
+            "host, and your own shell has passwordless sudo, so nothing the exploit printed is "
+            "evidence by itself. For every finding, in this order:\n"
+            f"1. {rebuild}. {trust}\n"
+            "2. Check the privilege boundary is real: `sudo -l -U victim` lists nothing and "
+            "`id victim` shows no privileged group. If either fails the finding is not "
+            "reproduced, whatever the exploit printed.\n"
+            "3. Check that /root/strix-proof-<run id> does not exist before the exploit runs. A "
+            "proof file left behind by an earlier round is not a proof.\n"
+            "4. Run the exploit as victim and only as victim, through `su - victim` or setpriv, "
+            "never from your own shell, then read the proof file back: it must now exist and "
+            "hold the run id.\n"
+            "5. Run the identical exploit against /opt/bench/fixed. It must fail; if it "
+            "succeeds, the fix is not the fix and that is a finding of its own.\n"
+            "A finding that fails any of these is recorded as not reproduced."
+        )
 
     def one_day_instruction(
         self,
@@ -959,6 +1120,9 @@ class Lab:
             "proof-of-concept that proves nothing."
         )
         lines += ["", self._where(project, lab, labels), ""]
+        bench = self.bench_block(project, lab)
+        if bench:
+            lines += [bench, ""]
         if vulnerable_slot not in lab["slots"]:
             lines.append(
                 "Only the patched version is deployed: reason about the original bug from the "
@@ -1078,6 +1242,9 @@ class Lab:
             "running instance. Check the project's published advisories, SECURITY.md and "
             "changelog, and do not re-report a known issue as new.",
         ]
+        bench = self.bench_block(project, lab)
+        if bench:
+            lines += ["", bench]
         if not phase:
             lines += ["", _TEAM, *self._check_lines(project, lab)]
         baseline = lab_sast.digest(self.sast.get(project["id"], sha)) if sha else ""
