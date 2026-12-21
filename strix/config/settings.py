@@ -28,7 +28,7 @@ _BASE_CONFIG = SettingsConfigDict(
 
 
 # What a model can be told about thinking, per model (``STRIX_MODEL_THINKING``).
-THINKING_LEVELS = ("off", "low", "medium", "high", "max")
+THINKING_LEVELS = ("off", "low", "medium", "high", "xhigh", "max")
 
 
 class LlmSettings(BaseSettings):

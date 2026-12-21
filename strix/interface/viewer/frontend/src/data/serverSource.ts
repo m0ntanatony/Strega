@@ -1638,7 +1638,7 @@ export interface ModelCard {
   api_type: "auto" | "chat_completions" | "responses";
   size: "small" | "medium" | "large";
   /** Sent with each request; "auto" leaves it to the model server. */
-  thinking: "auto" | "off" | "low" | "medium" | "high" | "max";
+  thinking: "auto" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
   uses: string[];
 }
 

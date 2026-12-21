@@ -84,6 +84,13 @@ def test_max_travels_as_a_raw_body_field() -> None:
     }
 
 
+def test_xhigh_goes_the_ordinary_way() -> None:
+    """Only "max" needs the body-field route; the step below it is a normal effort."""
+    lite = make_model_settings(None, model_name="ollama/qwen3:32b", thinking="xhigh")
+    assert lite.reasoning is not None and lite.reasoning.effort == "xhigh"
+    assert not lite.extra_body
+
+
 def test_auto_leaves_the_request_as_it_was() -> None:
     before = make_model_settings("high", model_name="openai/qwen3-235b")
     assert make_model_settings("high", model_name="openai/qwen3-235b", thinking=None) == before
@@ -122,6 +129,7 @@ def test_a_card_keeps_its_thinking_and_the_scan_gets_it() -> None:
         "low",
         "medium",
         "high",
+        "xhigh",
         "max",
     ]
 
@@ -142,7 +150,7 @@ def test_a_card_keeps_its_thinking_and_the_scan_gets_it() -> None:
 def test_a_card_says_what_thinking_can_be() -> None:
     reply = models_store.save([_card("big", "openai/qwen3", ["hunting"], "lots")])
     assert reply["ok"] is False
-    assert "thinking is auto, off, low, medium, high or max" in reply["error"]
+    assert "thinking is auto, off, low, medium, high, xhigh or max" in reply["error"]
 
 
 def test_a_card_can_think_as_hard_as_it_likes() -> None:
