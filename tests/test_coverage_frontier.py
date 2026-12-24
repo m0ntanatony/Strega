@@ -17,6 +17,7 @@ from strix.tools.finish.tool import _open_work, _refuse_open_work
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 
@@ -24,9 +25,16 @@ _GRAPH: dict[str, Any] = {"statuses": {}, "names": {}, "metadata": {}}
 
 
 @pytest.fixture(autouse=True)
-def _fresh(tmp_path: Path) -> None:
+def _fresh(tmp_path: Path) -> Iterator[None]:
     hydrate_coverage_from_disk(tmp_path)
     frontier.hydrate_frontier_from_disk(tmp_path)
+    yield
+    # What a test seeded must not outlive it. The frontier is module state that
+    # finish_scan reads, so cells left here were reported to every later file
+    # as open work of its own scans.
+    gone = tmp_path / "after"
+    hydrate_coverage_from_disk(gone)
+    frontier.hydrate_frontier_from_disk(gone)
 
 
 def _seed_one_host(actors: list[str] | None = None) -> int:
