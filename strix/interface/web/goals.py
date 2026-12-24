@@ -1194,9 +1194,17 @@ class GoalKeeper:
     # -- held finishes: the scan never stops while goals stand open -------------
 
     def _should_hold(self, run: str, state: dict[str, Any]) -> bool:
+        # A hold is a file in the run directory, and a job has none until the
+        # engine has named its run. A job counts as active from the moment it
+        # is reserved ("preparing"), so holding it then made the directory
+        # first -- and the engine, refusing a name whose directory exists,
+        # ran under one of its own while the job kept the requested name
+        # (``scan_setup._requested_run_name``). The scan is not held before it
+        # exists because it cannot finish before it exists.
         return (
             state.get("state") == "pursuing"
             and bool(open_goals(state))
+            and run_record_path(self.jobs.runs_dir / run).is_file()
             and self.jobs.is_active(run)
         )
 

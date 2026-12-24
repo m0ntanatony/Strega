@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from strix.config import Settings, codex, load_settings
-from strix.core.paths import run_dir_for
+from strix.core.paths import RUNTIME_STATE_DIR_NAME, run_dir_for
 from strix.interface.utils import (
     assign_workspace_subdirs,
     clone_repository,
@@ -262,8 +262,14 @@ def _resolve_api_spec(target: str, details: dict[str, Any]) -> None:
 def _requested_run_name() -> str | None:
     """A run name chosen by the launcher (``strix web``) via ``STRIX_RUN_NAME``.
 
-    Only a plain directory name is honored, and never one that already holds a
-    run, so the override cannot escape ``strix_runs`` or clobber a prior run.
+    Only a plain directory name is honored, and never one that already holds
+    something, so the override cannot escape ``strix_runs`` or clobber a prior
+    run. One thing a directory may hold and still be the new run's: the runtime
+    state directory and nothing else. The launcher keeps its own files there
+    (``interface/web/goals.py``) and may write one before this scan starts.
+    Taking that for a prior run left the scan running under a generated name
+    while its job -- log, goals, sandbox label -- stayed under the requested
+    one.
     """
     import os
     import re
@@ -271,8 +277,15 @@ def _requested_run_name() -> str | None:
     name = os.environ.get("STRIX_RUN_NAME", "").strip()
     if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
         return None
-    if run_dir_for(name).exists():
-        return None
+    run_dir = run_dir_for(name)
+    if run_dir.exists():
+        try:
+            if not run_dir.is_dir() or any(
+                child.name != RUNTIME_STATE_DIR_NAME for child in run_dir.iterdir()
+            ):
+                return None
+        except OSError:  # cannot say what it holds, so leave it alone
+            return None
     return name
 
 

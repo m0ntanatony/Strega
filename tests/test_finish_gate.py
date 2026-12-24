@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from strix.core import finish_gate
 from strix.interface.web.goals import GoalKeeper
+from strix.interface.web.jobs import LaunchRequest
 from tests.test_goals import _rounds, _scripted, _wait, jobs  # noqa: F401 - fixture
 
 
@@ -130,6 +131,33 @@ def test_a_scan_pursuing_goals_is_held_and_one_that_is_not_is_let_go(
     keeper.waive("held", "g1")
     keeper.check_finishes()
     assert finish_gate.held(run_dir) is None
+
+
+def test_a_scan_that_has_not_started_is_not_held(
+    jobs: JobManager,  # noqa: F811
+) -> None:
+    """The hold is a file in the run directory, and a job has none until it starts.
+
+    A job counts as active from the moment it is reserved -- "preparing", for
+    as long as a lab app takes to come up. Holding it then made the run
+    directory first. The engine only names its run when it starts, and refuses
+    a name whose directory exists, so it took another: the job kept the old
+    name, never got a run, and stayed in the list as a log-only row beside the
+    real scan (see ``test_launch_name``).
+    """
+    name = jobs.reserve(LaunchRequest(targets=["https://app.example"], goals=["Find an RCE"]))
+    keeper = GoalKeeper(jobs.runs_dir.parent, jobs, ask=_scripted([_OPEN]), review_seconds=0)
+    keeper.adopt(name)
+    assert (keeper.store.read(name) or {})["state"] == "pursuing"
+    assert jobs.is_active(name)
+
+    keeper.check_finishes()
+
+    assert not (jobs.runs_dir / name).exists()
+
+    _running(jobs, name)  # the engine has named its run
+    keeper.check_finishes()
+    assert finish_gate.held(jobs.runs_dir / name) is not None
 
 
 def test_open_goals_keep_the_scan_going_in_the_same_process(

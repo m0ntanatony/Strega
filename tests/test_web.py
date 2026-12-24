@@ -710,9 +710,15 @@ def test_scan_setup_honors_requested_run_name(
     for bad in ("../x", "a/b", "-flag", ""):
         monkeypatch.setenv("STRIX_RUN_NAME", bad)
         assert _requested_run_name() is None
-    (tmp_path / "strix_runs" / "taken").mkdir(parents=True)
+    taken = tmp_path / "strix_runs" / "taken"
+    taken.mkdir(parents=True)
+    (taken / "run.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("STRIX_RUN_NAME", "taken")
     assert _requested_run_name() is None, "an existing run must never be reused"
+    # A directory is not a run because it exists: the launcher makes one before
+    # the scan starts (tests/test_launch_name.py). What is in it decides.
+    (taken / "run.json").unlink()
+    assert _requested_run_name() == "taken"
 
 
 # -- scope import, MCP servers, skills ------------------------------------------
