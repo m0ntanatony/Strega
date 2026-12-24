@@ -65,8 +65,8 @@ _LOG_MARKERS: tuple[tuple[str, str, str], ...] = (
     (
         "ended without calling finish_scan",
         "The agents stopped without finishing",
-        "The root agent ended on a plain message instead of closing the scan, so "
-        "no executive report was written.",
+        "The root agent ended on a plain message instead of closing the scan. Its report is "
+        "what the scan recorded, not the agent's assessment.",
     ),
     (
         "Maximum turns",

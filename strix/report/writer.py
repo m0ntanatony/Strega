@@ -136,8 +136,15 @@ def write_run_record(run_dir: Path, run_record: dict[str, Any]) -> None:
     )
 
 
+EXECUTIVE_REPORT_FILENAME = "penetration_test_report.md"
+
+
+def executive_report_path(run_dir: Path) -> Path:
+    return run_dir / EXECUTIVE_REPORT_FILENAME
+
+
 def write_executive_report(run_dir: Path, final_scan_result: str) -> None:
-    path = run_dir / "penetration_test_report.md"
+    path = executive_report_path(run_dir)
     with path.open("w", encoding="utf-8") as f:
         f.write("# Security Penetration Test Report\n\n")
         f.write(f"**Generated:** {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}\n\n")

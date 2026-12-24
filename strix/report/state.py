@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 import re
@@ -16,7 +17,14 @@ from strix.core.paths import run_dir_for, runtime_state_dir
 from strix.report.coverage import write_coverage
 from strix.report.pricing import resolve_litellm_model
 from strix.report.sarif import write_sarif
+from strix.report.unfinished import (
+    AGENT_REPORT,
+    ASSEMBLED_REPORT,
+    REPORT_SOURCE,
+    unfinished_report,
+)
 from strix.report.writer import (
+    executive_report_path,
     read_run_record,
     write_executive_report,
     write_run_record,
@@ -241,6 +249,9 @@ class ReportState:
         }
         self._run_dir: Path | None = None
         self._saved_vuln_ids: set[str] = set()
+        # The coverage document of the last save, for the report of a scan that
+        # ends without the agent's.
+        self._last_coverage: dict[str, Any] | None = None
 
         self.caido_url: str | None = None
         self.vulnerability_found_callback: Callable[[dict[str, Any]], None] | None = None
@@ -746,6 +757,7 @@ class ReportState:
 
         self.final_scan_result = self._format_final_scan_result(self.scan_results)
         self.run_record["scan_results"] = self.scan_results
+        self.run_record[REPORT_SOURCE] = AGENT_REPORT
 
         logger.info("Updated scan final fields")
         self.save_run_data(mark_complete=True)
@@ -785,6 +797,11 @@ class ReportState:
         self.run_record["status"] = "running"
         self.run_record["end_time"] = None
         self.run_record.pop("scan_results", None)
+        if self.run_record.pop(REPORT_SOURCE, None) == ASSEMBLED_REPORT:
+            # The report on disk describes an earlier stop, and this scan is
+            # live again: read now, it would pass for the state of the work.
+            with contextlib.suppress(OSError):
+                executive_report_path(self.get_run_dir()).unlink(missing_ok=True)
         self.end_time = None
         self.scan_results = None
         self.final_scan_result = None
@@ -821,6 +838,57 @@ class ReportState:
 
     def cleanup(self, status: str = "stopped") -> None:
         self.save_run_data(status=status)
+        self._report_of_an_unfinished_scan()
+
+    def _report_of_an_unfinished_scan(self) -> None:
+        """A report for a scan that ends without the agent's (``report.unfinished``)."""
+        if self.final_scan_result:
+            return
+        run_dir = self.get_run_dir()
+        # Only a report this wrote is replaced. One of unknown origin may be the
+        # agent's, from a round finished before anyone wrote down which kind it was.
+        path = executive_report_path(run_dir)
+        if path.exists() and self.run_record.get(REPORT_SOURCE) != ASSEMBLED_REPORT:
+            return
+        record = self.run_record
+        text = unfinished_report(
+            status=str(record.get("status") or "stopped"),
+            exit_reason=self.scan_ended_exit_reason,
+            findings=self.vulnerability_reports,
+            coverage=self._last_coverage,
+            targets=[
+                str(target["original"])
+                for target in record.get("targets_info") or []
+                if isinstance(target, dict) and target.get("original")
+            ],
+            instruction=str(record.get("user_instruction") or record.get("instruction") or ""),
+            started_at=self.start_time,
+            ended_at=self.end_time,
+            untested=self._untested_frontier(),
+        )
+        try:
+            write_executive_report(run_dir, text)
+        except OSError:
+            logger.exception("Could not write the report of the unfinished scan")
+            return
+        record[REPORT_SOURCE] = ASSEMBLED_REPORT
+        self.save_run_data()
+
+    def _untested_frontier(self) -> dict[str, Any]:
+        """The part of the scan's own set-up that was never tested; empty if unknown."""
+        try:
+            from strix.tools.coverage import frontier
+
+            return {
+                "total": sum(
+                    1 for cell in frontier.cells() if cell.get("origin") == frontier.SEEDED
+                ),
+                "open": len(frontier.open_cells(origin=frontier.SEEDED)),
+                "actors": frontier.untested_actors(),
+            }
+        except Exception:  # a report is never lost to its least important section
+            logger.exception("Could not read the coverage frontier for the report")
+            return {}
 
     def _format_final_scan_result(self, scan_results: dict[str, Any]) -> str:
         return f"""# Executive Summary
@@ -876,6 +944,7 @@ class ReportState:
         run_dir.mkdir(parents=True, exist_ok=True)
 
         coverage = self._coverage_document()
+        self._last_coverage = coverage
         if coverage is not None:
             try:
                 write_coverage(run_dir, coverage)
