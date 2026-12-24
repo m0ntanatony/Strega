@@ -58,6 +58,23 @@ def lab(tmp_path: Path) -> _Lab:
     return _Lab(tmp_path)
 
 
+@pytest.fixture(autouse=True)
+def _room_to_spare(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test here depends on how full the machine running it is.
+
+    Two of them start from "there is room", and one of those goes on to fill
+    the disk itself. Reading the real free space made both fail on a nearly
+    full machine, and the usual way round that for this suite
+    (``STRIX_LAB_MIN_FREE_GB=0``) broke the one that fills it: nothing is
+    below a floor of zero.
+    """
+    floor = 5 * 1024**3
+    monkeypatch.setattr(lab_reaper, "min_free_bytes", lambda: floor)
+    monkeypatch.setattr(
+        lab_reaper, "disk_free", lambda _path: floor * lab_reaper.PRESSED_MARGIN + 1
+    )
+
+
 NOW = datetime(2026, 12, 15, 12, tzinfo=UTC)
 
 
