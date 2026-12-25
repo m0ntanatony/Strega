@@ -101,7 +101,12 @@ export default function LabView({
 
 export function formatBytes(bytes: number): string {
   const gb = bytes / 1024 ** 3;
-  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`;
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  const mb = bytes / 1024 ** 2;
+  if (mb >= 1) return `${Math.round(mb)} MB`;
+  // A vendor's whole delivery can be one installer script of a few hundred bytes.
+  const kb = bytes / 1024;
+  return kb >= 1 ? `${Math.round(kb)} KB` : `${Math.round(bytes)} B`;
 }
 
 export function DiskWarning({ disk }: { disk: LabDisk | null }) {

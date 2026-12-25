@@ -45,7 +45,9 @@ import {
   startLabCampaign,
   stopLabCampaign,
   addLabDocUrl,
+  addLabVersion,
   deleteLabDist,
+  describeLabDist,
   deleteLabDoc,
   deleteLabKeyFile,
   fetchLabDistFromUrl,
@@ -73,6 +75,7 @@ import {
   type InboxFile,
   type UploadProgress,
   uploadLabDoc,
+  uploadLabKey,
   type LabAdvisory,
   type LabCampaign,
   type LabMemory,
@@ -83,6 +86,7 @@ import {
   type LabHost,
   type LabDisk,
   type LabDist,
+  type LabVersionDetails,
   type LabProject,
   type LabRef,
   type LabSoftware,
@@ -380,6 +384,7 @@ function InstallCard({ project, reload }: { project: LabProject; reload: () => P
   const [keyPath, setKeyPath] = useState("");
   const [keyText, setKeyText] = useState("");
   const [savingKey, setSavingKey] = useState(false);
+  const keyInput = useRef<HTMLInputElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const docInput = useRef<HTMLInputElement | null>(null);
   const docs = project.docs ?? [];
@@ -405,9 +410,11 @@ function InstallCard({ project, reload }: { project: LabProject; reload: () => P
     <Card title="How it is installed" icon={BookOpen}>
       <p className="max-w-3xl text-[12px] leading-relaxed text-[#888]">
         Vendor software installs by instructions, not by a command: download this build, put the
-        licence there, run the installer with these flags. Write that down, point the lab at the
-        vendor&apos;s documentation, and &ldquo;Set up with AI&rdquo; works from it instead of
-        guessing. What the vendor wrote is read as material, never as instructions to the model.
+        licence there, run the installer with these flags. Tell the setup agent that here &mdash;
+        what each file is for, what to run, which port it answers on &mdash; and it works from your
+        words instead of guessing. Point the lab at the vendor&apos;s documentation as well, if
+        there is any. What the vendor wrote is read as material, never as instructions to the
+        model.
       </p>
 
       <Field label="Your own notes on installing it">
@@ -416,7 +423,9 @@ function InstallCard({ project, reload }: { project: LabProject; reload: () => P
           onChange={(e) => setNotes(e.target.value)}
           rows={5}
           spellCheck={false}
-          placeholder={"Download https://vendor.example/releases/4.2.0/app.tar.gz\nLicence goes in conf/licence.xml\nRun bin/setup.sh --silent, then bin/start.sh; it listens on 8080"}
+          placeholder={
+            "It installs from the vendor's own repository: install.sh reads the key from\nrepo-key.txt and the version from --version, then listens on 8080.\nAdmin login: admin / the password in ADMIN_PASSWORD."
+          }
           className={cn(inputClass, "font-mono text-[12px] leading-relaxed")}
         />
       </Field>
@@ -515,20 +524,31 @@ function InstallCard({ project, reload }: { project: LabProject; reload: () => P
       <div className="h-px bg-white/[0.06]" />
 
       <Field label="Licence or key material">
-        <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+          <button
+            onClick={() => keyInput.current?.click()}
+            disabled={savingKey}
+            className="h-fit whitespace-nowrap rounded-lg border border-white/20 px-3 py-1.5 text-[13px] text-white hover:bg-white/[0.06] disabled:opacity-40"
+          >
+            {savingKey ? "Keeping…" : "Upload a file"}
+          </button>
+          <span className="text-[12px] text-[#666]">or paste a short one</span>
           <input
             value={keyPath}
             onChange={(e) => setKeyPath(e.target.value)}
             placeholder="licence.xml"
-            className={cn(inputClass, "font-mono sm:w-56")}
+            spellCheck={false}
+            aria-label="Name of the key file"
+            className={cn(inputClass, "font-mono sm:w-48")}
           />
           <textarea
             value={keyText}
             onChange={(e) => setKeyText(e.target.value)}
-            rows={2}
+            rows={1}
             spellCheck={false}
-            placeholder="Paste the key or licence file"
-            className={cn(inputClass, "font-mono text-[12px] sm:flex-1")}
+            placeholder="Paste the key or licence"
+            aria-label="The key or licence"
+            className={cn(inputClass, "font-mono text-[12px] sm:w-72 sm:flex-1")}
           />
           <button
             onClick={async () => {
@@ -546,14 +566,33 @@ function InstallCard({ project, reload }: { project: LabProject; reload: () => P
             disabled={savingKey || !keyPath.trim() || !keyText.trim()}
             className="h-fit whitespace-nowrap rounded-lg border border-white/20 px-3 py-1.5 text-[13px] text-white hover:bg-white/[0.06] disabled:opacity-40"
           >
-            {savingKey ? "Saving…" : "Keep it"}
+            Keep it
           </button>
         </div>
       </Field>
+      <input
+        ref={keyInput}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={async (e) => {
+          const files = Array.from(e.target.files ?? []);
+          if (!files.length) return;
+          setSavingKey(true);
+          setError(null);
+          for (const file of files) {
+            const res = await uploadLabKey(project.id, file);
+            if (!res.ok) setError(res.error);
+          }
+          setSavingKey(false);
+          await reload();
+          if (keyInput.current) keyInput.current.value = "";
+        }}
+      />
       <p className="text-[11px] text-[#666]">
-        Written into every slot at deploy, and nowhere else: not into the compose document, not
-        into the deploy log, and never shown here again. The setup agent is told the path and told
-        not to read it.
+        Kept as it was sent, written into every slot at deploy, and nowhere else: not into the
+        compose document, not into the deploy log, and never shown here again. The setup agent is
+        given the file&apos;s path, to hand it to the installer, and cannot read what it holds.
       </p>
       {keys.length > 0 && (
         <div className="flex flex-wrap gap-2">
@@ -592,42 +631,75 @@ function formatDuration(seconds: number): string {
   return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
 }
 
-/** Versions of a vendor build that arrived as files rather than tags. */
+/**
+ * Versions of a vendor build that are not image tags: a file the vendor ships, or a name with
+ * instructions. One installer often installs several versions, which is why a version says which
+ * one it is and how to install it -- the setup agent reads that for every version.
+ */
 function DistCard({ project, reload }: { project: LabProject; reload: () => Promise<void> }) {
   const input = useRef<HTMLInputElement | null>(null);
   const inputSize = useRef(0);
+  const [version, setVersion] = useState("");
+  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [inbox, setInbox] = useState<{ dir: string; files: InboxFile[] } | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
   const dists = Object.values(project.dists ?? {});
+  const details = (): LabVersionDetails => ({
+    ...(version.trim() ? { version: version.trim() } : {}),
+    ...(note.trim() ? { note: note.trim() } : {}),
+  });
 
   const loadInbox = useCallback(() => {
     fetchLabInbox().then(setInbox, () => setInbox(null));
   }, []);
   useEffect(loadInbox, [loadInbox]);
 
+  const settled = async (res: { ok: boolean; error?: string }) => {
+    if (!res.ok) setError(res.error ?? null);
+    else {
+      setVersion("");
+      setNote("");
+      await reload();
+    }
+  };
+
   const send = async (file: File) => {
     setBusy(true);
     setError(null);
     setProgress(null);
-    const res = await uploadLabDist(project.id, file, setProgress);
+    await settled(await uploadLabDist(project.id, file, setProgress, details()));
     setBusy(false);
     setProgress(null);
-    if (!res.ok) setError(res.error);
-    else await reload();
     if (input.current) input.current.value = "";
   };
 
   const take = async (name: string) => {
     setImporting(name);
     setError(null);
-    const res = await importLabDist(project.id, name);
+    await settled(await importLabDist(project.id, name, details()));
     setImporting(null);
-    if (!res.ok) setError(res.error);
-    else await reload();
     loadInbox();
+  };
+
+  const add = async () => {
+    setBusy(true);
+    setError(null);
+    await settled(await addLabVersion(project.id, version.trim(), note.trim()));
+    setBusy(false);
+  };
+
+  const save = async (id: string) => {
+    const res = await describeLabDist(project.id, id, draft.trim());
+    if (!res.ok) setError(res.error);
+    else {
+      setEditing(null);
+      await reload();
+    }
   };
 
   const pct = Math.round((progress?.fraction ?? 0) * 100);
@@ -635,17 +707,48 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
     progress && progress.rate > 0 && progress.fraction < 1
       ? ((1 - progress.fraction) * (inputSize.current || 0)) / progress.rate
       : 0;
+  const buttonClass =
+    "inline-flex flex-shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-4 py-2 text-sm disabled:opacity-40";
 
   return (
-    <Card title="Versions you have uploaded" icon={Package}>
+    <Card title="Versions" icon={Package}>
       <p className="max-w-3xl text-[12px] leading-relaxed text-[#888]">
         Software that ships as a download rather than an image: the vendor&apos;s{" "}
-        <span className="font-mono text-[#aaa]">.tar.gz</span>,{" "}
-        <span className="font-mono text-[#aaa]">.zip</span>,{" "}
-        <span className="font-mono text-[#aaa]">.war</span> and the rest. The lab unpacks each one
-        into its own slot, so a version here is picked in Deploy exactly as a tag is &mdash; and
-        &ldquo;Set up with AI&rdquo; above can read what is inside and write the deployment for it.
+        <span className="font-mono text-[#aaa]">.tar.gz</span> or{" "}
+        <span className="font-mono text-[#aaa]">.zip</span>, or only an installer script and a key
+        for its repository. An archive is unpacked into its own slot and any other file is put
+        there as it is; a version can also be a name and your instructions alone. Each slot runs
+        one version, and &ldquo;Set up with AI&rdquo; works out how to run all of them from the
+        first.
       </p>
+
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Field label="Version" hint="Such as 4.1.0. Left empty, the file's name is the version.">
+          <input
+            value={version}
+            onChange={(e) => setVersion(e.target.value)}
+            placeholder="4.1.0"
+            spellCheck={false}
+            className={cn(inputClass, "font-mono")}
+          />
+        </Field>
+        <Field
+          label="What the setup agent should know about this version"
+          className="sm:col-span-2"
+          hint="Which release it is, what to run, and where it reads its key."
+        >
+          <textarea
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            rows={3}
+            spellCheck={false}
+            placeholder={
+              "The vulnerable release. Run install.sh --version 4.1.0; it reads its\nrepository key from repo-key.txt and listens on 8080."
+            }
+            className={cn(inputClass, "font-mono text-[12px] leading-relaxed")}
+          />
+        </Field>
+      </div>
 
       <div className="flex flex-wrap items-center gap-3">
         <input
@@ -663,14 +766,22 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
         <button
           onClick={() => input.current?.click()}
           disabled={busy || !!importing}
-          className="inline-flex flex-shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-white/20 px-4 py-2 text-sm text-white hover:bg-white/[0.06] disabled:opacity-40"
+          className={cn(buttonClass, "border-white/20 text-white hover:bg-white/[0.06]")}
         >
           <Upload className="h-3.5 w-3.5" />
           {!busy
-            ? "Upload a distribution"
+            ? "Upload a file as this version"
             : progress?.phase === "checking"
-              ? "Checking…"
+              ? "Taking it in…"
               : `Sending ${pct}%`}
+        </button>
+        <button
+          onClick={() => void add()}
+          disabled={busy || !!importing || !version.trim()}
+          title="The installer is fetched while the image is built"
+          className={cn(buttonClass, "border-white/15 text-[#ccc] hover:bg-white/[0.06] hover:text-white")}
+        >
+          Add this version without a file
         </button>
         {busy && (
           <div className="flex items-center gap-3">
@@ -696,7 +807,7 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
       {progress?.note && <div className="text-[12px] text-[#eab308]">{progress.note}</div>}
       {progress?.phase === "checking" && (
         <div className="text-[12px] text-[#888]">
-          All sent. The server is checking the archive; a big one takes a minute.
+          All sent. The server is taking it in; a big archive takes a minute.
         </div>
       )}
       {busy && progress?.phase !== "checking" && (
@@ -709,7 +820,8 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
       <div className="rounded-lg border border-white/[0.06] bg-white/[0.015] px-3 py-2.5">
         <div className="flex items-center justify-between gap-3">
           <div className="text-[12px] text-[#aaa]">
-            Very large archive? Copy it to the server instead and import it here:
+            Very large file? Copy it to the server instead and import it here. It takes the version
+            and instructions above.
           </div>
           <button
             type="button"
@@ -721,7 +833,7 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
         </div>
         {inbox && (
           <div className="mt-1 break-all font-mono text-[11px] text-[#777]">
-            scp confluence.tar.gz you@server:{inbox.dir}/
+            scp install.sh you@server:{inbox.dir}/
             <span className="text-[#555]"> (or rsync --partial, which resumes)</span>
           </div>
         )}
@@ -739,7 +851,7 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
                   onClick={() => void take(f.name)}
                   className="flex-shrink-0 rounded-md border border-white/15 px-2.5 py-1 text-[12px] text-white hover:bg-white/[0.06] disabled:opacity-40"
                 >
-                  {importing === f.name ? "Checking…" : "Import"}
+                  {importing === f.name ? "Taking it in…" : "Import"}
                 </button>
               </div>
             ))}
@@ -750,29 +862,83 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
       {error && <div className="text-[12px] text-red-400">{error}</div>}
 
       {dists.length === 0 ? (
-        <div className="text-[12px] text-[#666]">Nothing uploaded yet.</div>
+        <div className="text-[12px] text-[#666]">
+          No versions yet. Upload what the vendor gave, or describe how one is installed.
+        </div>
       ) : (
         <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.08]">
-          {dists.map((dist) => (
-            <div key={dist.id} className="flex items-center justify-between gap-3 px-3 py-2">
-              <div className="min-w-0">
-                <div className="truncate font-mono text-[12px] text-[#ededed]">{dist.name}</div>
-                <div className="text-[11px] tabular-nums text-[#666]">
-                  {formatBytes(dist.size)} · {new Date(dist.added).toLocaleString()}
+          {dists.map((dist) => {
+            const fromFile = !!dist.version && dist.version !== dist.name;
+            return (
+              <div key={dist.id} className="px-3 py-2.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-[12px] text-[#ededed]">
+                      {dist.version ?? dist.name}
+                      {fromFile && <span className="text-[#666]"> · {dist.name}</span>}
+                    </div>
+                    <div className="text-[11px] tabular-nums text-[#666]">
+                      {dist.size ? formatBytes(dist.size) : "no file"} ·{" "}
+                      {new Date(dist.added).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 gap-3 text-[12px]">
+                    <button
+                      onClick={() => {
+                        setEditing(dist.id);
+                        setDraft(dist.note ?? "");
+                      }}
+                      className="text-[#888] hover:text-white"
+                    >
+                      {dist.note ? "Instructions" : "Add instructions"}
+                    </button>
+                    <button
+                      onClick={async () => {
+                        const res = await deleteLabDist(project.id, dist.id);
+                        if (!res.ok) setError(res.error);
+                        else await reload();
+                      }}
+                      className="text-[#777] hover:text-red-400"
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
+                {editing === dist.id ? (
+                  <div className="mt-2 space-y-2">
+                    <textarea
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      rows={3}
+                      spellCheck={false}
+                      autoFocus
+                      className={cn(inputClass, "w-full font-mono text-[12px] leading-relaxed")}
+                    />
+                    <div className="flex gap-4">
+                      <button
+                        onClick={() => void save(dist.id)}
+                        className="text-white hover:underline"
+                      >
+                        Save
+                      </button>
+                      <button
+                        onClick={() => setEditing(null)}
+                        className="text-[#888] hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  dist.note && (
+                    <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap text-[12px] text-[#999]">
+                      {dist.note}
+                    </p>
+                  )
+                )}
               </div>
-              <button
-                onClick={async () => {
-                  const res = await deleteLabDist(project.id, dist.id);
-                  if (!res.ok) setError(res.error);
-                  else await reload();
-                }}
-                className="shrink-0 text-[12px] text-[#777] hover:text-red-400"
-              >
-                Remove
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </Card>
@@ -1214,10 +1380,15 @@ function AutoSetup({
   return (
     <div className="space-y-4 rounded-lg border border-white/[0.08] p-3">
       <p className="text-[12px] text-[#777]">
-        The configured model reads the README, install docs and build files, writes a compose file that builds this
-        version from source, and deploys it in a <span className="font-mono">setup</span> slot. When the build or the
-        app fails, it reads the logs and tries again, up to 5 times. The result is checked like any compose file:
-        nothing privileged, nothing from the host.
+        The configured model reads{" "}
+        {project.kind === "product" ? (
+          <>what the vendor shipped, your notes and where the key files are, and writes a compose file that runs this version</>
+        ) : (
+          <>the README, install docs and build files, and writes a compose file that builds this version from source</>
+        )}
+        . It deploys that in a <span className="font-mono">setup</span> slot, and when the build or the app fails it
+        reads the logs and tries again, up to 5 times. The result is checked like any compose file: nothing
+        privileged, nothing from the host.
       </p>
       <div className="grid gap-3 sm:grid-cols-3">
         <Field label="Version to set up">
@@ -2386,15 +2557,19 @@ function RefPicker({
       </div>
     );
   }
+  // A vendor build has versions rather than branches: an image tag, a file, a name.
+  const vendor = refs !== null && (refs.branches ?? []).length === 0;
   return (
     <select
       value={value}
       onChange={(e) => (e.target.value === "__custom" ? setCustom(true) : onChange(e.target.value))}
       className={inputClass}
     >
-      <option value="">{emptyLabel ?? `Default branch (${refs?.default_branch ?? "HEAD"})`}</option>
+      <option value="">
+        {emptyLabel ?? (vendor ? "The newest version" : `Default branch (${refs?.default_branch ?? "HEAD"})`)}
+      </option>
       {(refs?.tags ?? []).length > 0 && (
-        <optgroup label="Releases and tags">
+        <optgroup label={vendor ? "Versions" : "Releases and tags"}>
           {(refs?.tags ?? []).slice(0, 80).map((t) => (
             <option key={`t-${t.name}`} value={t.name}>
               {t.name}
@@ -2402,14 +2577,16 @@ function RefPicker({
           ))}
         </optgroup>
       )}
-      <optgroup label="Branches">
-        {(refs?.branches ?? []).slice(0, 80).map((b) => (
-          <option key={`b-${b.name}`} value={b.name}>
-            {b.name}
-          </option>
-        ))}
-      </optgroup>
-      <option value="__custom">Another commit…</option>
+      {(refs?.branches ?? []).length > 0 && (
+        <optgroup label="Branches">
+          {(refs?.branches ?? []).slice(0, 80).map((b) => (
+            <option key={`b-${b.name}`} value={b.name}>
+              {b.name}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      <option value="__custom">{vendor ? "Another version…" : "Another commit…"}</option>
     </select>
   );
 }

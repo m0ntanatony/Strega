@@ -1993,7 +1993,9 @@ function VendorPanel({
       )}
       {!runnable && !fromDownloads && !info.vulhub && info.ai_state !== "working" && info.product && (
         <p className="mt-3 text-[11px] text-[#777]">
-          No image to pull: create the project, then upload the vendor&rsquo;s archive or copy it into the server&rsquo;s inbox.
+          No image to pull: create the project, then add its versions in the lab &mdash; the
+          vendor&rsquo;s archive, its installer script with the key it needs, or a name and your
+          instructions for it.
         </p>
       )}
       {error && <p className="mt-2 text-[11px] text-rose-300">{error}</p>}

@@ -2151,13 +2151,49 @@ export async function saveLabKeyFile(id: string, path: string, content: string):
   return toResult(await postJson("/api/lab/install/key", { id, path, content }), "save_failed");
 }
 
+/** Key material exactly as the vendor gave it: a file, sent as it is. */
+export async function uploadLabKey(id: string, file: File): Promise<ActionResult> {
+  return uploadBinary("/api/lab/key/upload", id, file);
+}
+
 export async function deleteLabKeyFile(id: string, path: string): Promise<ActionResult> {
   return toResult(await postJson("/api/lab/install/key-delete", { id, path }), "delete_failed");
 }
 
-/** Have the server download the distribution the vendor publishes. */
-export async function fetchLabDistFromUrl(id: string, url: string): Promise<ActionResult> {
-  return toResult(await postJson("/api/lab/install/fetch-dist", { id, url }), "fetch_failed");
+/** What a version is called where its file's name does not say, and how it is installed. */
+export interface LabVersionDetails {
+  version?: string;
+  note?: string;
+}
+
+/** Have the server download a file the vendor publishes, as a version. */
+export async function fetchLabDistFromUrl(
+  id: string,
+  url: string,
+  details: LabVersionDetails = {}
+): Promise<ActionResult> {
+  return toResult(
+    await postJson("/api/lab/install/fetch-dist", { id, url, ...details }),
+    "fetch_failed"
+  );
+}
+
+/** A version that is a name and instructions and no file: the installer is fetched while building. */
+export async function addLabVersion(
+  id: string,
+  version: string,
+  note: string
+): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/dist/add", { id, version, note }), "save_failed");
+}
+
+/** Change what a version says about installing it; nothing else about it moves. */
+export async function describeLabDist(
+  id: string,
+  dist: string,
+  note: string
+): Promise<ActionResult> {
+  return toResult(await postJson("/api/lab/dist/describe", { id, dist, note }), "save_failed");
 }
 
 /** Send a document (manual, release note, PDF) for the setup agent to read. */
@@ -2165,10 +2201,15 @@ export async function uploadLabDoc(id: string, file: File): Promise<ActionResult
   return uploadBinary("/api/lab/doc/upload", id, file);
 }
 
-/** One version of a vendor build that arrived as a file rather than a tag. */
+/** One version of a vendor build that arrived as a file, or as a name, rather than a tag. */
 export interface LabDist {
   id: string;
+  /** The file's name; for a version with no file, the version's name. */
   name: string;
+  /** What the operator calls it, where the file's own name does not say. */
+  version?: string;
+  /** What the operator says about installing this version. */
+  note?: string;
   file: string;
   size: number;
   added: string;
@@ -2213,7 +2254,8 @@ function resumeKey(id: string, file: File): string {
 export async function uploadLabDist(
   id: string,
   file: File,
-  onProgress?: (progress: UploadProgress) => void
+  onProgress?: (progress: UploadProgress) => void,
+  details: LabVersionDetails = {}
 ): Promise<ActionResult> {
   const key = resumeKey(id, file);
   let status: UploadStatus | null = null;
@@ -2224,7 +2266,12 @@ export async function uploadLabDist(
     else localStorage.removeItem(key);
   }
   if (!status) {
-    const begin = await postJson("/api/lab/dist/begin", { id, name: file.name, size: file.size });
+    const begin = await postJson("/api/lab/dist/begin", {
+      id,
+      name: file.name,
+      size: file.size,
+      ...details,
+    });
     if (!begin.ok) {
       return { ok: false, error: String(begin.data.error ?? "The server refused the upload.") };
     }
@@ -2343,8 +2390,12 @@ export async function fetchLabInbox(): Promise<{ dir: string; files: InboxFile[]
 }
 
 /** Take a file from the inbox in as a version; resolves once the server has checked it. */
-export async function importLabDist(id: string, file: string): Promise<ActionResult> {
-  const reply = await postJson("/api/lab/dist/import", { id, file });
+export async function importLabDist(
+  id: string,
+  file: string,
+  details: LabVersionDetails = {}
+): Promise<ActionResult> {
+  const reply = await postJson("/api/lab/dist/import", { id, file, ...details });
   if (!reply.ok) return { ok: false, error: String(reply.data.error ?? "Could not import it.") };
   const token = String(reply.data.upload ?? "");
   for (let tries = 0; tries < 2400; tries++) {
