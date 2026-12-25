@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import tarfile
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1254,11 +1255,91 @@ class Projects:
         for tree in self.trees_dir.glob(f"{project_id}/*-{dist_id[:12]}"):
             shutil.rmtree(tree, ignore_errors=True)
         self.update(project_id, lambda p: (p.get("dists") or {}).pop(dist_id, None) and None)
-        kept = str(record.get("file") or "")
         others = (self.require(project_id).get("dists") or {}).values()
+        used = {str(d.get("file") or "") for d in others}
+        installer = record.get("installer") or {}
+        kept = {str(record.get("file") or ""), str(installer.get("file") or "")} - {""}
         # One installer named as several versions is one file on disk.
-        if kept and not any(str(d.get("file") or "") == kept for d in others):
-            (self.dists_dir(project_id) / kept).unlink(missing_ok=True)
+        for name in kept - used:
+            (self.dists_dir(project_id) / name).unlink(missing_ok=True)
+
+    def keep_fetched(
+        self, project_id: str, sha: str, tree: Path, placed: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Keep what an installer downloaded, with the version.
+
+        The installer ran in one slot's copy of the version. Packed into the
+        version's stored file, what it downloaded is what every slot unpacks
+        from then on: without it, the other slot of a 1-day would hold the
+        installer and not the product.
+
+        What the lab adds to a slot itself is left out -- its copies of the key
+        files, and the note naming the version. ``placed`` says where the
+        installer needed a key file; it is remembered so that every slot gets
+        one there too. What the installer wrote is kept as it wrote it, a key
+        in an env file included: the software needs it, and the agent is never
+        shown a file that holds one.
+        """
+        project = self.require(project_id)
+        record = (project.get("dists") or {}).get(sha)
+        if not record:
+            raise LabError("No such distribution.")
+        root = tree.resolve()
+        placed = {str(key): str(folder) for key, folder in (placed or {}).items()}
+        left_out = {
+            Path(str(k.get("path") or "")).name for k in project.get("key_files") or []
+        } | {VERSION_FILE, ".unpacked"}
+        for name, where in placed.items():
+            left_out.add(f"{where.strip('/')}/{name}" if where.strip("/") else name)
+        require_disk(self.data_dir, "keep what the installer fetched")
+        folder = self.dists_dir(project_id)
+        archive = folder / f"{sha}-fetched-{secrets.token_hex(3)}.tar.gz"
+        holding = folder / f".{archive.name}.tmp"
+        top = str(record.get("version") or record["name"])
+        kept = 0
+        try:
+            with tarfile.open(holding, "w:gz") as tar:
+                for path in sorted(root.rglob("*")):
+                    if not (path.is_symlink() or path.is_file() or path.is_dir()):
+                        continue
+                    relative = path.relative_to(root).as_posix()
+                    if relative in left_out or (path.parent == root and path.name in left_out):
+                        continue
+                    info = tar.gettarinfo(str(path), arcname=f"{top}/{relative}")
+                    if info.type not in (tarfile.REGTYPE, tarfile.SYMTYPE, tarfile.DIRTYPE):
+                        continue
+                    # What the lab unpacks is refused if it carries setuid bits, so none are kept.
+                    info.mode &= 0o777
+                    if info.type == tarfile.REGTYPE:
+                        with path.open("rb") as handle:
+                            tar.addfile(info, handle)
+                        kept += info.size
+                    else:
+                        tar.addfile(info)
+            holding.replace(archive)
+        except OSError as exc:
+            holding.unlink(missing_ok=True)
+            archive.unlink(missing_ok=True)
+            raise LabError(f"Could not keep what the installer fetched: {exc}") from exc
+        installer = record.get("installer") or {
+            "name": record["name"],
+            "file": str(record.get("file") or ""),
+        }
+        updated = {
+            **record,
+            "file": archive.name,
+            "size": archive.stat().st_size,
+            "fetched": now_iso(),
+            "installer": installer,
+            **({"placed": placed} if placed else {}),
+        }
+        self.update(project_id, lambda p: p.setdefault("dists", {}).update({sha: updated}))
+        previous = str(record.get("file") or "")
+        kept_now = (self.require(project_id).get("dists") or {}).values()
+        in_use = {str(d.get("file") or "") for d in kept_now}
+        if previous and previous not in in_use and previous != str(installer.get("file") or ""):
+            (folder / previous).unlink(missing_ok=True)
+        return {**updated, "unpacked": kept}
 
     # -- installation material -------------------------------------------------
 
@@ -1354,18 +1435,31 @@ class Projects:
         path.chmod(0o700)
         return path
 
-    def place_key_files(self, project: dict[str, Any], tree: Path) -> list[str]:
-        """Copy the licence into a slot's tree, where the app can read it."""
+    def place_key_files(
+        self, project: dict[str, Any], tree: Path, record: dict[str, Any] | None = None
+    ) -> list[str]:
+        """Copy the key material into a slot's tree, where the software can read it.
+
+        At the top of the tree, and -- where an installer said it needed a key
+        somewhere else (``placed``) -- there too.
+        """
         placed = []
-        for record in project.get("key_files") or []:
-            name = Path(str(record.get("path") or "")).name
+        where: dict[str, str] = {}
+        for item in project.get("key_files") or []:
+            name = Path(str(item.get("path") or "")).name
+            if name:
+                where[name] = ""
+        for name, folder in ((record or {}).get("placed") or {}).items():
+            where[str(name)] = str(folder).strip("/")
+        for name, folder in where.items():
             source = self.keys_dir(project["id"]) / name
-            if not name or not source.is_file():
+            if not source.is_file():
                 continue
-            target = tree / name
+            target = tree / folder / name if folder else tree / name
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(source.read_bytes())
             target.chmod(0o600)
-            placed.append(name)
+            placed.append(f"{folder}/{name}" if folder else name)
         return placed
 
     def dist_file(self, project: dict[str, Any], sha: str) -> Path | None:
@@ -1411,7 +1505,7 @@ class Projects:
                     if not target.exists():
                         shutil.copyfile(archive, target)
                         target.chmod(0o755 if _is_script(archive) else 0o644)
-            self.place_key_files(project, path)
+            self.place_key_files(project, path, record)
             (path / VERSION_FILE).write_text(_version_text(project, record), encoding="utf-8")
             return path
         tag = str((project.get("tags") or {}).get(sha) or "")

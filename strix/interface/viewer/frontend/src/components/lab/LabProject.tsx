@@ -1389,7 +1389,11 @@ function AutoSetup({
       <p className="text-[12px] text-[#777]">
         The configured model reads{" "}
         {project.kind === "product" ? (
-          <>what the vendor shipped, your notes and where the key files are, and writes a compose file that runs this version</>
+          <>
+            what the vendor shipped, your notes and where the key files are. When the vendor gives
+            only an installer and a key, it has the lab run that installer in a throwaway container
+            to fetch the product, then deploys the vendor&apos;s own compose file or writes one
+          </>
         ) : (
           <>the README, install docs and build files, and writes a compose file that builds this version from source</>
         )}

@@ -50,8 +50,11 @@ there between visits.
   licence or repository key it needs is uploaded as a file. Uploads resume, run in parallel
   pieces, and accept multi-GB archives (there's also an inbox you can `rsync` into).
 - **Deployments:** an AI setup agent deploys any version on a private network, working from
-  your notes, the vendor's documentation and what it shipped. Two versions run side by side
-  for a 1-day, and idle deployments are torn down automatically.
+  your notes, the vendor's documentation and what it shipped. When a vendor gives only an
+  installer and a key, the agent has the lab run that installer in a throwaway container (no
+  Docker inside it, keys mounted read-only, nothing started) to fetch the product, and deploys
+  the vendor's own compose file. Two versions run side by side for a 1-day, and idle deployments
+  are torn down automatically.
 - **Hunts:** 0-day hunts against a version, 1-day hunts against a fix, and verification runs
   that re-check every exploit.
 - **PoC register:** our own 0-days get `HHV-YYYY-NNNN` ids; 1-days keep their CVE. Every
