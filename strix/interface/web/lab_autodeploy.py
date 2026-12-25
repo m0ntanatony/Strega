@@ -61,6 +61,9 @@ _CONVERSATION_CHARS = 150_000
 _LEAVING = 10.0
 #: What a run says when the server process it ran in went away under it.
 _LOST = "The setup agent stopped (the server restarted)."
+#: How much of the agent's reason for giving up is kept. It is the one thing
+#: the operator has to act on, and it was cut off a thousand characters in.
+_GIVE_UP_CHARS = 4000
 _LOG_TAIL = 6_000
 _LISTING_ENTRIES = 300
 _SKIP_DIRS = {
@@ -166,6 +169,11 @@ def _tail(text: str, limit: int) -> str:
         if len(text) <= limit
         else f"[... {len(text) - limit} earlier characters]\n" + text[-limit:]
     )
+
+
+def _kept(text: str, limit: int) -> str:
+    """The start of ``text``, with an ellipsis where it was too long to keep whole."""
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 def _inside(tree: Path, relative: str) -> Path | None:
@@ -677,9 +685,8 @@ class SetupAgent:
                 self._log(project_id, f"-> search {pattern!r}")
                 messages.append({"role": "user", "content": search(tree, pattern, private=private)})
             elif kind == "give_up":
-                return "failed", "The setup agent gave up: " + str(
-                    action.get("reason") or "no reason given"
-                )[:1000]
+                reason = " ".join(str(action.get("reason") or "no reason given").split())
+                return "failed", "The setup agent gave up: " + _kept(reason, _GIVE_UP_CHARS)
             elif kind == "deploy":
                 compose = str(action.get("compose") or "")
                 try:

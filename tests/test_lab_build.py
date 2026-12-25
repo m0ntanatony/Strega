@@ -10,6 +10,7 @@ directory``, which is what the agent saw trying to install a vendor product.
 
 from __future__ import annotations
 
+import json
 import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, Any
@@ -225,3 +226,23 @@ def test_the_agent_is_told_what_a_host_installer_is() -> None:
     assert "written for a host" in SYSTEM_PROMPT
     assert "Do not run it" in SYSTEM_PROMPT
     assert "compose bundle" in SYSTEM_PROMPT
+
+
+# -- why the agent gave up -------------------------------------------------------------
+
+
+def test_the_reason_for_giving_up_is_given_whole(lab_web: _LabWeb, tmp_path: Path) -> None:
+    """It is the one message the operator has to act on. It was cut at a thousand characters."""
+    _, state, _ = lab_web
+    lab = state.lab
+    pid = _product(lab)["id"]
+    record = _version(lab, pid, tmp_path)
+    reason = "Fetch the vendor's compose bundle. " * 60 + "And then the last step, which matters."
+    lab.setup._ask = lambda _system, _messages: json.dumps({"action": "give_up", "reason": reason})
+
+    lab.setup.start(pid, {"ref": record["id"]})
+    lab.setup.wait(pid, 30)
+
+    error = lab.setup.status(pid)["error"] or ""
+    assert error.startswith("The setup agent gave up: ")
+    assert "And then the last step, which matters." in error
