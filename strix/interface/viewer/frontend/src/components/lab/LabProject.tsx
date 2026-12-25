@@ -590,9 +590,11 @@ function InstallCard({ project, reload }: { project: LabProject; reload: () => P
         }}
       />
       <p className="text-[11px] text-[#666]">
-        Kept as it was sent, written into every slot at deploy, and nowhere else: not into the
-        compose document, not into the deploy log, and never shown here again. The setup agent is
-        given the file&apos;s path, to hand it to the installer, and cannot read what it holds.
+        For a licence or a repository key. Kept as it was sent, written into every slot at
+        deploy, and nowhere else: not into the compose document, not into the deploy log, and
+        never shown here again. The setup agent is given the file&apos;s path, to hand it to the
+        installer, and cannot read what it holds &mdash; so the installer itself does not belong
+        here. Put it under Versions, or upload it as a document.
       </p>
       {keys.length > 0 && (
         <div className="flex flex-wrap gap-2">
@@ -1338,13 +1340,16 @@ function AutoSetup({
 }) {
   const recipe = project.deploy.recipe ?? null;
   const setupState = project.setup?.state;
-  const running = setupState === "running";
   const [ref, setRef] = useState("");
   const [hint, setHint] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<LabSetupStatus | null>(null);
   const [showLog, setShowLog] = useState(false);
+  // The record can be behind what is running: a server restart loses the agent's thread
+  // and leaves the record saying "running". The server's own answer about the run wins,
+  // once the page has one.
+  const running = (status?.state ?? setupState) === "running";
 
   useEffect(() => {
     if (!running && !showLog && !setupState) return;
@@ -1364,6 +1369,7 @@ function AutoSetup({
   const start = async (repair: boolean) => {
     setBusy(true);
     setError(null);
+    setStatus(null); // what the last run ended as says nothing about this one
     // The agent deploys with the saved host and environment: save edits first.
     if (!(await saveFirst())) {
       setBusy(false);
@@ -1411,6 +1417,7 @@ function AutoSetup({
             busy={busy}
             onClick={async () => {
               setBusy(true);
+              setStatus(null);
               await stopLabSetup(project.id);
               setBusy(false);
               void reload();
