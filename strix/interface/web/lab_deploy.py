@@ -726,8 +726,20 @@ class Deployer:
 
     # -- deployment lifecycle -----------------------------------------------------
 
-    def deploy(self, project_id: str, slot: str, sha: str, *, wait: bool = False) -> dict[str, Any]:
-        """Bring ``sha`` up in ``slot``. Reuses a deployment of the same commit."""
+    def deploy(
+        self,
+        project_id: str,
+        slot: str,
+        sha: str,
+        *,
+        wait: bool = False,
+        cancel: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Bring ``sha`` up in ``slot``. Reuses a deployment of the same commit.
+
+        With ``cancel``, the deployment is the caller's to end: setting it stops
+        the build, and a build that has not started by then never starts.
+        """
         if not valid_slot(slot):
             raise LabError("Invalid slot.")
         project = self.projects.require(project_id)
@@ -767,7 +779,7 @@ class Deployer:
         log.write_text(f"=== {now_iso()} deploying {slot} at {sha[:12]}\n", encoding="utf-8")
         worker = threading.Thread(
             target=self._deploy_worker,
-            args=(project_id, slot, sha, tree, previous_tree, current),
+            args=(project_id, slot, sha, tree, previous_tree, current, cancel),
             name=f"lab-deploy-{project_id}-{slot}",
             daemon=True,
         )
@@ -784,13 +796,18 @@ class Deployer:
         tree: Path,
         previous_tree: str | None,
         previous: dict[str, Any],
+        cancel: threading.Event | None = None,
     ) -> None:
         log = self.log_path(project_id, slot)
         logger.info("lab: deploying %s/%s at %s", project_id, slot, sha[:12])
-        cancel = threading.Event()
+        cancel = cancel or threading.Event()
         with self._lock:
             self._cancels[(project_id, slot)] = cancel
         try:
+            if cancel.is_set():
+                # Asked to stop before this worker existed, while the version's
+                # files were being got ready: nothing is started.
+                raise LabError("Stopped before the deployment started.")
             project = self.projects.require(project_id)
             mode = (project.get("deploy") or {}).get("mode") or "none"
             # A different commit in this slot replaces the old deployment.

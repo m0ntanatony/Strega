@@ -57,6 +57,10 @@ _READ_CHARS = 12_000
 _SURVEY_FILE_CHARS = 6_000
 _SURVEY_CHARS = 45_000
 _CONVERSATION_CHARS = 150_000
+#: How long a new run waits for the last one, asked to stop, to be gone.
+_LEAVING = 10.0
+#: What a run says when the server process it ran in went away under it.
+_LOST = "The setup agent stopped (the server restarted)."
 _LOG_TAIL = 6_000
 _LISTING_ENTRIES = 300
 _SKIP_DIRS = {
@@ -377,6 +381,7 @@ class SetupAgent:
         self._threads: dict[str, threading.Thread] = {}
         self.dir = projects.data_dir / ".web" / "lab" / "setup"
         self.dir.mkdir(parents=True, exist_ok=True)
+        self._recover()
 
     def log_path(self, project_id: str) -> Path:
         return self.dir / f"{project_id}.log"
@@ -391,6 +396,18 @@ class SetupAgent:
             project["setup"] = {**(project.get("setup") or {}), **changes}
 
         self.projects.update(project_id, mutate)
+
+    def _recover(self) -> None:
+        """Say of a run the last server process left working that it is not working.
+
+        Its thread died with that process. The record kept saying running, the
+        page kept offering Stop for it, and Stop had nothing to stop.
+        """
+        for project in self.projects.all():
+            if (project.get("setup") or {}).get("state") != "running":
+                continue
+            self._log(project["id"], f"== failed: {_LOST}")
+            self._state(project["id"], state="failed", error=_LOST, finished_at=now_iso())
 
     def running(self, project_id: str) -> bool:
         thread = self._threads.get(project_id)
@@ -417,8 +434,16 @@ class SetupAgent:
         if project.get("state") != "ready":
             raise LabError("The repository is not ready yet.")
         with self._lock:
-            if self.running(project_id):
-                raise LabError("The setup agent is already working on this project.")
+            thread = self._threads.get(project_id)
+            if thread is not None and thread.is_alive():
+                asked = self._stop.get(project_id)
+                if asked is None or not asked.is_set():
+                    raise LabError("The setup agent is already working on this project.")
+                # On its way out. Wait for it, so it cannot write its last state
+                # over the run that starts here.
+                thread.join(_LEAVING)
+                if thread.is_alive():
+                    raise LabError("The setup agent is still stopping; try again in a moment.")
             ref = str(body.get("ref") or project.get("default_branch") or "HEAD")
             sha = self.projects.resolve(project_id, ref)
             hint = " ".join(str(body.get("hint") or "").split())[:2000]
@@ -443,19 +468,29 @@ class SetupAgent:
     def stop(self, project_id: str) -> None:
         """Stop the setup agent, now rather than at the end of what it is doing.
 
-        The agent spends its time in two places: waiting for a model to answer
-        and waiting for docker to build. The build is ended here; the model
-        call cannot be interrupted, so the state is written straight away and
-        the loop exits as soon as the answer lands. Either way, nothing more
-        is started and the page stops saying "running" while nothing happens.
+        The agent spends its time in three places: waiting for a model to
+        answer, getting a version's files ready, and waiting for docker to
+        build. The build is ended here, a build not yet started is never
+        started, and the model call is left to finish on its own: the loop
+        stops waiting for it. The state is written straight away, so the page
+        stops saying "running" at once and the next run is not refused.
+
+        Nothing running under the record counts too. A server restart loses
+        the thread and leaves the record as it was; Stop then only has the
+        record to change, and must change it, or the page offers Stop for
+        good and no way to start again.
         """
         event = self._stop.get(project_id)
         if event is not None:
             event.set()
         self.deployer.cancel(project_id, SLOT)
-        if not self.running(project_id):
-            return
-        self._log(project_id, "== stopping at your request")
+        setup = self.projects.require(project_id).get("setup") or {}
+        if self.running(project_id):
+            self._log(project_id, "== stopping at your request")
+        elif setup.get("state") == "running":
+            self._log(project_id, "== stopped")
+        else:
+            return  # nothing running, and the record never said otherwise
         self._state(project_id, state="stopped", error=None, finished_at=now_iso())
 
     def wait(self, project_id: str, timeout: float | None = None) -> None:
@@ -465,7 +500,33 @@ class SetupAgent:
 
     # -- the loop --------------------------------------------------------------------
 
-    def _ask_model(self, messages: list[dict[str, str]]) -> str:
+    def _ask_model(self, messages: list[dict[str, str]], stop: threading.Event) -> str | None:
+        """The model's reply, or None at once when asked to stop before it came.
+
+        A model can take minutes to answer and nothing here makes it faster. So
+        the call runs beside the loop and the loop stops waiting when it is told
+        to: the answer, if it ever comes, is dropped.
+        """
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def ask() -> None:
+            try:
+                box["reply"] = self._call_model(messages)
+            except BaseException as exc:  # noqa: BLE001 - handed back to the loop
+                box["failure"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=ask, name="lab-setup-model", daemon=True).start()
+        while not done.wait(0.25):
+            if stop.is_set():
+                return None
+        if "failure" in box:
+            raise box["failure"]
+        return str(box["reply"])
+
+    def _call_model(self, messages: list[dict[str, str]]) -> str:
         if self._ask is not None:
             return self._ask(SYSTEM_PROMPT, messages)
         from strix.interface.web import llm  # noqa: PLC0415 - imports the agent SDK
@@ -483,10 +544,12 @@ class SetupAgent:
             logger.exception("lab setup agent for %s crashed", project_id)
             outcome = ("failed", f"Unexpected error: {exc}")
         state, error = outcome
-        if self._stop.get(project_id, threading.Event()).is_set():
+        if stop.is_set():
             # Stopped: that is the outcome, whatever the work was in the
             # middle of when it noticed.
             state, error = "stopped", None
+        if self._stop.get(project_id) is not stop:
+            return  # stopped and replaced: the run that replaced it owns the record
         self._log(project_id, f"== {state}" + (f": {error}" if error else ""))
         self._state(project_id, state=state, error=error, finished_at=now_iso())
 
@@ -550,7 +613,9 @@ class SetupAgent:
                 return "stopped", None
             self._compact(messages)
             started = time.monotonic()
-            reply = self._ask_model(messages)
+            reply = self._ask_model(messages, stop)
+            if reply is None:
+                return "stopped", None
             messages.append({"role": "assistant", "content": reply})
             try:
                 action = parse_reply(reply)
@@ -625,7 +690,7 @@ class SetupAgent:
                 if existing and existing.get("state") == "up":
                     # Up already (an earlier recipe): take it down so this one is what runs.
                     self.deployer.teardown(project_id, SLOT, keep_tree=existing.get("sha") == sha)
-                self.deployer.deploy(project_id, SLOT, sha, wait=True)
+                self.deployer.deploy(project_id, SLOT, sha, wait=True, cancel=stop)
                 deployment = (self.projects.require(project_id).get("deployments") or {}).get(
                     SLOT
                 ) or {}
