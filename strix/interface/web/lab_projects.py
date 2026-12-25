@@ -1276,6 +1276,14 @@ class Projects:
         data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
         if not data.strip():
             raise LabError("Paste the licence or key.")
+        if data.startswith(b"#!"):
+            # The one thing the setup agent must be able to read is the installer,
+            # and the one thing it may never read is what is kept here.
+            raise LabError(
+                "That file is a script, not key material: the setup agent may not read key "
+                "material, and an installer is the one thing it has to read. Add it under "
+                "Versions, or as a document."
+            )
         too_big = key_size_problem(len(data))
         if too_big:
             raise LabError(too_big)
@@ -1291,6 +1299,15 @@ class Projects:
             ),
         )
         return record
+
+    def stored_scripts(self, project: dict[str, Any]) -> list[str]:
+        """Key material that is a script: an installer kept where it cannot be read."""
+        found = []
+        for record in project.get("key_files") or []:
+            name = Path(str(record.get("path") or "")).name
+            if name and _is_script(self.keys_dir(project["id"]) / name):
+                found.append(name)
+        return found
 
     def remove_key_file(self, project_id: str, name: str) -> None:
         self.require(project_id)

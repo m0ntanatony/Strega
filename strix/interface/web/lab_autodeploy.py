@@ -122,8 +122,15 @@ the product from the vendor's own repository -- plus key material, plus lab-vers
 installing it. One document serves every version of the product, so take the version from that \
 file (COPY it in, or read it when the container starts) rather than writing a version number \
 into the document.
-- Run the installer from a base image the vendor supports, normally while the image is built \
-(RUN), so the image holds the installed version. The build may download from the vendor.
+- Read the installer before you do anything with it. One that only fetches and unpacks the \
+product can be run from a base image the vendor supports, normally while the image is built \
+(RUN), so the image holds the installed version; the build may download from the vendor.
+- One written for a host cannot be run here at all: it starts the product itself with docker or \
+docker compose, asks for input, needs sudo or the Docker socket, or binds fixed ports. Do not run \
+it, not even to see what it does. Work out from reading it what it downloads and how the product \
+is started; and when what the lab needs is not in the tree -- usually the vendor's compose bundle \
+and a versioned archive of the product -- give_up at once, naming exactly what the operator has \
+to fetch and where it goes.
 - Key and licence files are listed under "Installation material" by path. COPY them to where \
 the installer expects them, or read one into a variable where it is used. Their contents never \
 go into the document, and no line of it may print them.
@@ -433,6 +440,15 @@ class SetupAgent:
         project = self.projects.require(project_id)
         if project.get("state") != "ready":
             raise LabError("The repository is not ready yet.")
+        scripts = self.projects.stored_scripts(project)
+        if scripts:
+            # Stored as a key before the lab refused scripts there. Starting would
+            # hand the agent a tree whose installer it is forbidden to read.
+            raise LabError(
+                f"{', '.join(scripts)} is a script stored as key material, which the setup agent "
+                "may not read -- and an installer is the one thing it has to read. Remove it from "
+                "key material and add it under Versions, or as a document, then start again."
+            )
         with self._lock:
             thread = self._threads.get(project_id)
             if thread is not None and thread.is_alive():
@@ -446,6 +462,20 @@ class SetupAgent:
                     raise LabError("The setup agent is still stopping; try again in a moment.")
             ref = str(body.get("ref") or project.get("default_branch") or "HEAD")
             sha = self.projects.resolve(project_id, ref)
+            versionless = (
+                project.get("kind") == PRODUCT
+                and sha not in (project.get("dists") or {})
+                and sha not in (project.get("tags") or {})
+                and not (project.get("deploy") or {}).get("image")
+            )
+            if versionless:
+                # Nothing was added, so "the newest version" is an empty folder the
+                # lab made up. The agent would read nothing and guess at everything.
+                raise LabError(
+                    "This vendor build has no version to set up: nothing has been added under "
+                    "Versions. Add what the vendor shipped, or a name and your instructions for "
+                    "it, then start again."
+                )
             hint = " ".join(str(body.get("hint") or "").split())[:2000]
             repair = bool(body.get("repair"))
             stop = threading.Event()

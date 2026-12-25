@@ -140,6 +140,40 @@ def _limits() -> tuple[str, float]:
     return memory, cpus
 
 
+#: Where a Dockerfile written inline is put, for the builder to find.
+INLINE_DOCKERFILE = "Dockerfile.strix-{}"
+
+
+def write_inline_dockerfiles(doc: dict[str, Any], tree: Path) -> None:
+    """Put each ``build.dockerfile_inline`` in a file, and point the build at it.
+
+    Strega's own container ships the Docker CLI and the compose plugin, and no
+    buildx. So what the lab builds goes through Docker's classic builder, which
+    ignores an inline Dockerfile and looks for one called ``Dockerfile`` in the
+    context -- every build the setup agent wrote without one failed at once.
+    BuildKit reads the file just as well, so one way serves both. The file goes
+    in the build context, which is the version's folder: that is what travels
+    to a lab host with the rest of it.
+    """
+    root = tree.resolve()
+    services = doc.get("services") if isinstance(doc, dict) else None
+    for name, raw in (services or {}).items():
+        build = raw.get("build") if isinstance(raw, dict) else None
+        if not isinstance(build, dict) or "dockerfile_inline" not in build:
+            continue
+        context = Path(str(build.get("context") or "."))
+        folder = (context if context.is_absolute() else tree / context).resolve()
+        if not _within(str(folder), root):
+            continue  # the sanitizer refuses to build from there; nothing is written
+        target = folder / INLINE_DOCKERFILE.format(name)
+        try:
+            target.write_text(str(build.get("dockerfile_inline") or ""), encoding="utf-8")
+        except OSError as exc:
+            raise LabError(f"Could not write the Dockerfile of '{name}': {exc}") from exc
+        build["dockerfile"] = INLINE_DOCKERFILE.format(name)
+        del build["dockerfile_inline"]
+
+
 def sanitize_compose(  # noqa: PLR0915
     doc: dict[str, Any],
     *,
@@ -305,12 +339,31 @@ def _version_blind(project: dict[str, Any], sha: str, rendered: dict[str, Any]) 
     shipped = str(record.get("file") or "")
     if shipped and is_archive(shipped):
         return None  # the version is its own files
-    if VERSION_FILE in json.dumps(rendered):
+    if VERSION_FILE in _document_text(rendered):
         return None
     return (
         f"this version differs from the others only by {VERSION_FILE}, which the deployment "
         "never reads: every version will run as the one the document was written for"
     )
+
+
+def _document_text(rendered: dict[str, Any]) -> str:
+    """Everything a deployment says: its document, and the Dockerfiles it builds from.
+
+    A Dockerfile written inline is put in a file before the build (see
+    ``write_inline_dockerfiles``), so the document alone no longer holds it.
+    """
+    text = json.dumps(rendered)
+    services = rendered.get("services") if isinstance(rendered, dict) else None
+    for raw in (services or {}).values():
+        build = raw.get("build") if isinstance(raw, dict) else None
+        if not isinstance(build, dict) or not build.get("dockerfile"):
+            continue
+        context = Path(str(build.get("context") or "."))
+        dockerfile = context / str(build["dockerfile"])
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            text += dockerfile.read_text(encoding="utf-8", errors="replace")
+    return text
 
 
 def _as_mapping(value: Any) -> dict[str, Any]:
@@ -1058,6 +1111,7 @@ class Deployer:
                     f"docker compose config returned unreadable output: {output.strip()[:300]}"
                 ) from exc
             entry = str(deploy.get("entry_service") or "") or None
+            write_inline_dockerfiles(doc, tree)
         return sanitize_compose(
             doc,
             tree=tree,
