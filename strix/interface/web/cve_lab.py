@@ -136,8 +136,9 @@ def vendor_plan(tracker: CveTracker, cve: str) -> dict[str, Any]:
         )
         msg = (
             f"{info.get('cve') or cve} has no public fixing commit, {why}, and no download of "
-            "it the lab knows how to find. Create the lab project from the vendor panel and "
-            "add the two versions by hand (an image tag or the vendor's download)."
+            "it the lab knows how to find. Create the lab project from the vendor panel and add "
+            "its versions by hand: an image tag, the vendor's download, its installer script "
+            "with the key it needs, or a name and your instructions for it."
         )
         raise NotFoundError(msg)
     else:

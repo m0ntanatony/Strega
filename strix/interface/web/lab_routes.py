@@ -110,16 +110,19 @@ def _install(
 def _fetch_dist(
     lab: Lab, project_id: str, body: dict[str, Any]
 ) -> tuple[HTTPStatus, dict[str, Any]]:
-    """Download the distribution the vendor publishes, onto the server."""
+    """Download what the vendor publishes for a version, onto the server."""
     url = str(body.get("url") or "")
     folder = lab.projects.dists_dir(project_id)
     incoming = folder / f".incoming-{secrets.token_hex(8)}"
     try:
+        what = lab.projects.described(
+            str(body.get("version") or ""), str(body.get("note") or "")
+        )
         name = lab_docs.download(url, incoming, max_bytes=MAX_DIST_BYTES)
-    except (lab_docs.DocError, OSError, ValueError) as exc:
+    except (lab_docs.DocError, OSError, ValueError, LabError) as exc:
         incoming.unlink(missing_ok=True)
         return HTTPStatus.CONFLICT, {"error": f"Could not download it: {exc}"}
-    record = lab.projects.adopt_dist(project_id, str(body.get("name") or name), incoming)
+    record = lab.projects.adopt_dist(project_id, str(body.get("name") or name), incoming, **what)
     return HTTPStatus.OK, {"ok": True, "dist": record}
 
 
@@ -348,6 +351,17 @@ def handle_post(
         if path == "/api/lab/dist/delete":
             lab.projects.remove_dist(project_id, str(body.get("dist") or ""))
             return HTTPStatus.OK, {"ok": True}
+        if path == "/api/lab/dist/add":
+            # A version that is a name and the operator's instructions.
+            record = lab.projects.add_version(
+                project_id, str(body.get("version") or ""), str(body.get("note") or "")
+            )
+            return HTTPStatus.OK, {"ok": True, "dist": record}
+        if path == "/api/lab/dist/describe":
+            record = lab.projects.describe_dist(
+                project_id, str(body.get("dist") or ""), str(body.get("note") or "")
+            )
+            return HTTPStatus.OK, {"ok": True, "dist": record}
         if path.startswith("/api/lab/install/"):
             return _install(lab, path, project_id, body)
         if path == "/api/lab/launch":

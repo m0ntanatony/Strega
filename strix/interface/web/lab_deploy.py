@@ -32,8 +32,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from strix.interface.web.lab_dists import is_archive
 from strix.interface.web.lab_projects import (
     PRODUCT,
+    VERSION_FILE,
     LabError,
     min_free_bytes,
     now_iso,
@@ -287,6 +289,28 @@ def sanitize_compose(  # noqa: PLR0915
         if doc.get(key):
             clean[key] = doc[key]
     return clean, notes
+
+
+def _version_blind(project: dict[str, Any], sha: str, rendered: dict[str, Any]) -> str | None:
+    """A note where every version would run as the one the document was written for.
+
+    One document serves every version of a vendor build. A version that is an
+    installer, or only a name, differs from the others by nothing but what
+    ``lab-version.txt`` says -- so a document that never reads that file gives
+    the same installation in every slot, and a "patched" slot is not patched.
+    """
+    record = (project.get("dists") or {}).get(sha)
+    if record is None:
+        return None  # an image tag: the document names it per slot
+    shipped = str(record.get("file") or "")
+    if shipped and is_archive(shipped):
+        return None  # the version is its own files
+    if VERSION_FILE in json.dumps(rendered):
+        return None
+    return (
+        f"this version differs from the others only by {VERSION_FILE}, which the deployment "
+        "never reads: every version will run as the one the document was written for"
+    )
 
 
 def _as_mapping(value: Any) -> dict[str, Any]:
@@ -782,6 +806,8 @@ class Deployer:
             if host:
                 self.ensure_network(project_id, host)
             clean, notes = self.render(project, slot, tree, host, sha)
+            if blind := _version_blind(project, sha, clean):
+                notes = [*notes, blind]
             path = self.compose_path(project_id, slot)
             path.write_text(json.dumps(clean, indent=2), encoding="utf-8")
             self._update(project_id, slot, notes=notes)
@@ -960,13 +986,13 @@ class Deployer:
         env = {str(k): str(v) for k, v in (deploy.get("env") or {}).items()}
         product = project.get("kind") == PRODUCT
         if deploy.get("mode") == "image":
-            if product and sha and self.projects.dist_file(project, sha) is not None:
-                # This version arrived as an archive, not as a tag. Its files
-                # are unpacked in the tree, so it runs the way source does --
-                # but only if the mode says so.
+            if product and sha and sha in (project.get("dists") or {}):
+                # This version is not an image tag. It arrived as a file, whose
+                # contents are in the tree, or as a name and instructions, so it
+                # runs the way source does -- but only if the mode says so.
                 raise LabError(
-                    "This version is an uploaded distribution, so there is no image to run. "
-                    "In Setup, choose the compose file inside it, or Set up with AI."
+                    "This version is not an image tag, so there is no image to run. "
+                    "In Setup, pick a compose file among its files, or Set up with AI."
                 )
             if not deploy.get("image"):
                 raise LabError("Set the image to deploy.")

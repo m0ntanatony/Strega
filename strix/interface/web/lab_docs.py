@@ -8,7 +8,8 @@ lab can read it the setup agent is guessing.
 So a vendor build carries three things besides its versions: notes the
 operator writes, documents fetched from the vendor's own docs or uploaded by
 hand, and key material the agent is told the location of but never the
-contents of.
+contents of -- which it may still hand to the software as a file, since an
+installer that pulls from the vendor's repository needs the key for it.
 
 Everything here is untrusted text. A vendor page is written by somebody else,
 and it is handed to a model that writes a deployment, so it is labelled as
@@ -183,8 +184,9 @@ def brief(docs: Docs, project: dict[str, Any]) -> str:
         out += [
             "",
             "Licence and key material is already in the tree at: " + ", ".join(keys) + ".",
-            "Use those paths. Never print, copy or echo what is inside them, and do not put "
-            "their contents in the compose document.",
+            "Use those paths. COPY a file to where the software expects to read it, or read one "
+            "into a variable where it is used; never write out what is inside them, never put "
+            "their contents in the compose document, and write no line that would print them.",
         ]
     if entries:
         out += [

@@ -3,9 +3,11 @@
 A vendor build does not always come as an image. Far more often it is a file
 on a download page -- a ``.tar.gz`` of an application server, a ``.zip`` with
 an installer and a WAR inside, the thing you are licensed to run and not to
-read. This module takes that file and turns it into a lab version: unpacked
-into the slot's directory, where the deploy machinery and the AI setup both
-already know how to work.
+read -- or only an installer script and a key for the vendor's own repository.
+This module takes the archives among them and turns one into a lab version:
+unpacked into the slot's directory, where the deploy machinery and the AI setup
+both already know how to work. Any other file is put into the slot as it is
+(:meth:`strix.interface.web.lab_projects.Projects._product_tree`).
 
 Archives here are untrusted input. They are vendor files, but a vendor file
 is still a file: unpacking one carelessly writes wherever the archive says,
@@ -54,14 +56,18 @@ MAX_MEMBERS = 400_000
 _CHUNK = 1024 * 1024
 
 
+def is_archive(name: str) -> bool:
+    """Whether this file unpacks into a tree, as opposed to being one file of it."""
+    return name.lower().endswith(SUFFIXES)
+
+
 def archive_kind(name: str) -> str:
     """``zip`` or ``tar`` for a name the lab can unpack; raises otherwise."""
-    lowered = name.lower()
-    if not lowered.endswith(SUFFIXES):
+    if not is_archive(name):
         raise DistError(
             "The lab unpacks .zip, .jar, .war, .tar and .tar.gz/.bz2/.xz archives."
         )
-    return "zip" if lowered.endswith((".zip", ".jar", ".war")) else "tar"
+    return "zip" if name.lower().endswith((".zip", ".jar", ".war")) else "tar"
 
 
 def safe_name(raw: str) -> str:

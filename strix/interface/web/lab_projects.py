@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 
 from strix.interface.web import software_kind
-from strix.interface.web.lab_dists import DistError, archive_kind, digest, safe_name, unpack
+from strix.interface.web.lab_dists import DistError, digest, is_archive, safe_name, unpack
 from strix.interface.web.lab_docs import MAX_NOTES_CHARS, Docs
 
 
@@ -119,6 +119,82 @@ def product_sha(tag: str) -> str:
     same version is always the same id.
     """
     return hashlib.sha1(f"tag:{tag}".encode(), usedforsecurity=False).hexdigest()
+
+
+def version_name(raw: Any) -> str:
+    """What the operator calls a version, where the file's own name does not."""
+    text = str(raw or "").strip()
+    return check_image_tag(text) if text else ""
+
+
+def version_label(project: dict[str, Any], sha: str) -> str:
+    """What to call one of a vendor build's versions: as a person would.
+
+    Its image tag, the name the operator gave it, the file it arrived as, and
+    only then its id -- which is what agents and the page are shown.
+    """
+    tag = (project.get("tags") or {}).get(sha)
+    if tag:
+        return str(tag)
+    record = (project.get("dists") or {}).get(sha) or {}
+    return str(record.get("version") or record.get("name") or sha[:12])
+
+
+def key_size_problem(size: int) -> str | None:
+    """Why key material of this size is not taken, or None when it may be."""
+    if size <= MAX_KEY_BYTES:
+        return None
+    limit = MAX_KEY_BYTES // 2**20
+    return f"That file is larger than the {limit} MB the lab keeps for key material."
+
+
+def _note(raw: Any) -> str:
+    return str(raw or "").strip()[:MAX_VERSION_NOTES]
+
+
+def _dist_id(sha: str, label: str) -> str:
+    """A file is a version by what it holds and, once named, by what it is called.
+
+    Unnamed, the id is the file's digest, as it always was. One installer that
+    installs several versions is sent once per name, and each name is its own
+    version of the same file.
+    """
+    if not label:
+        return sha
+    return hashlib.sha256(f"{sha}\n{label}".encode(), usedforsecurity=False).hexdigest()[:40]
+
+
+def _named_id(label: str) -> str:
+    """The id of a version that is a name and instructions and nothing else."""
+    return hashlib.sha256(f"named:{label}".encode(), usedforsecurity=False).hexdigest()[:40]
+
+
+def _version_text(project: dict[str, Any], record: dict[str, Any]) -> str:
+    """What a slot says about its version, where the recipe can read it."""
+    label = str(record.get("version") or record.get("name") or "")
+    lines = [f"{project['name']}, version {label}"]
+    note = str(record.get("note") or "").strip()
+    if note:
+        lines += ["", "How the operator says to install this version:", note]
+    return "\n".join(lines) + "\n"
+
+
+def _is_script(path: Path) -> bool:
+    """Whether a file starts the way a script does, so it has to be runnable."""
+    with contextlib.suppress(OSError), path.open("rb") as handle:
+        return handle.read(2) == b"#!"
+    return False
+
+
+#: What a slot's tree says about the version it holds: the version's name, then
+#: what the operator said about installing it. One deployment serves every
+#: version of a vendor build, so this is where a recipe finds out which one is
+#: running -- the way an image tag does for a product published as an image.
+VERSION_FILE = "lab-version.txt"
+#: What the operator may say about installing one version.
+MAX_VERSION_NOTES = 4000
+#: Key material is a licence or a repository key. More than this is not one.
+MAX_KEY_BYTES = 4 * 1024 * 1024
 _COMPOSE_NAMES = re.compile(r"^(docker-)?compose(\.[\w-]+)*\.ya?ml$", re.IGNORECASE)
 _COMPOSE_SKIP_DIRS = {".git", "node_modules", "vendor", "third_party", ".venv", "dist", "build"}
 
@@ -606,7 +682,8 @@ class Projects:
             named = str(ref or "").strip()
             dists = project.get("dists") or {}
             for dist_id, record in dists.items():
-                if named in {dist_id, str(record.get("name") or "")}:
+                called = version_name(record.get("version"))
+                if named in {dist_id, str(record.get("name") or ""), called}:
                     return str(dist_id)
             if named == "HEAD":
                 # No version picked: a vendor build has no HEAD. The newest
@@ -639,11 +716,12 @@ class Projects:
             # project has already run, so a pair is easy to set up again.
             known = sorted({str(t) for t in (project.get("tags") or {}).values()}, reverse=True)
             versions = [{"name": tag, "sha": product_sha(tag), "date": ""} for tag in known]
-            # An uploaded distribution is a version like any other, and the
-            # one most likely to be picked, so it comes first.
+            # A version that arrived as a file, or as a name, is a version like
+            # any other, and the one most likely to be picked, so it comes
+            # first. It goes by the name the operator gave it, where there is one.
             versions = [
                 {
-                    "name": str(d.get("name") or i),
+                    "name": str(d.get("version") or d.get("name") or i),
                     "sha": str(i),
                     "date": str(d.get("added") or ""),
                 }
@@ -1005,7 +1083,11 @@ class Projects:
         return path
 
     def check_dist(self, project_id: str, name: str, size: int | None = None) -> str:
-        """The archive's clean name, if this project can take it; else why not.
+        """The file's clean name, if this project can take it; else why not.
+
+        Any file is a version: an archive, an installer, a licence. What the
+        lab does with it depends on what it is (see ``_product_tree``), and an
+        archive that cannot be unpacked is refused then, with the reason.
 
         Run before an upload starts, so a file that would be refused is
         refused before a gigabyte of it has been sent. With ``size``, the disk
@@ -1016,7 +1098,6 @@ class Projects:
             raise LabError("Only a vendor build takes distributions; a repository has commits.")
         try:
             clean = safe_name(name)
-            archive_kind(clean)
         except DistError as exc:
             raise LabError(str(exc)) from exc
         if size is not None:
@@ -1031,12 +1112,24 @@ class Projects:
                 )
         return clean
 
-    def adopt_dist(self, project_id: str, name: str, incoming: Path) -> dict[str, Any]:
-        """Take a downloaded or uploaded archive in as a version of this product.
+    def adopt_dist(
+        self,
+        project_id: str,
+        name: str,
+        incoming: Path,
+        *,
+        version: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Take a downloaded or uploaded file in as a version of this product.
 
-        The file is checked before it is kept: an archive the lab cannot
-        unpack is not a version, and finding that out at deploy time would
-        mean finding it out an hour later.
+        The file is kept by what it holds: the same file sent twice is the
+        same version, and a file swapped under the same name is another one.
+
+        ``version`` is what to call it where the file's own name does not say
+        -- one installer installs several versions -- and ``note`` is what the
+        operator says about installing it. The same file under the same name
+        stays one version, so sending it again changes only what it says.
         """
         try:
             clean = self.check_dist(project_id, name)
@@ -1049,14 +1142,77 @@ class Projects:
             incoming.unlink(missing_ok=True)
         else:
             incoming.replace(kept)
+        label = version_name(version)
+        identifier = _dist_id(sha, label)
+        earlier = (self.require(project_id).get("dists") or {}).get(identifier) or {}
         record = {
-            "id": sha,
+            "id": identifier,
             "name": clean,
             "file": kept.name,
             "size": kept.stat().st_size,
-            "added": now_iso(),
+            "added": earlier.get("added") or now_iso(),
+            **({"version": label} if label else {}),
+            "note": _note(note),
         }
-        self.update(project_id, lambda p: p.setdefault("dists", {}).update({sha: record}))
+
+        def mutate(project: dict[str, Any]) -> None:
+            project.setdefault("dists", {})[identifier] = record
+
+        self.update(project_id, mutate)
+        return record
+
+    def add_version(self, project_id: str, version: str, note: str = "") -> dict[str, Any]:
+        """A version that is a name and the operator's instructions, and no file.
+
+        Some vendors ship nothing to upload: their installer is fetched while
+        the image is built, and what differs between two versions is the
+        version it is asked for. The instructions say how, the name says which.
+        The same name is the same version, so adding it again changes only
+        what it says.
+        """
+        project = self.require(project_id)
+        if project.get("kind") != PRODUCT:
+            raise LabError(
+                "Only a vendor build has versions without files; a repository has commits."
+            )
+        label = check_image_tag(str(version or "").strip())
+        identifier = _named_id(label)
+        earlier = (project.get("dists") or {}).get(identifier) or {}
+        record = {
+            "id": identifier,
+            "name": label,
+            "file": "",
+            "size": 0,
+            "added": earlier.get("added") or now_iso(),
+            "version": label,
+            "note": _note(note),
+        }
+        self.update(
+            project_id, lambda p: p.setdefault("dists", {}).update({identifier: record})
+        )
+        return record
+
+    def described(self, version: str, note: str) -> dict[str, Any]:
+        """What an upload says about the version it is: checked, and shaped for its record.
+
+        Called before an upload starts, so a version name the lab cannot use is
+        refused before a byte of the file has been sent.
+        """
+        label = version_name(version)
+        return {**({"version": label} if label else {}), "note": _note(note)}
+
+    def describe_dist(self, project_id: str, dist_id: str, note: str) -> dict[str, Any]:
+        """Change what a version says about installing it; nothing else about it moves."""
+        project = self.require(project_id)
+        record = (project.get("dists") or {}).get(dist_id)
+        if not record:
+            raise LabError("No such distribution.")
+        record = {**record, "note": _note(note)}
+
+        def mutate(current: dict[str, Any]) -> None:
+            current.setdefault("dists", {})[dist_id] = record
+
+        self.update(project_id, mutate)
         return record
 
     def remove_dist(self, project_id: str, dist_id: str) -> None:
@@ -1067,10 +1223,14 @@ class Projects:
         for slot, deployment in (project.get("deployments") or {}).items():
             if deployment.get("sha") == dist_id and deployment.get("state") not in {"", "down"}:
                 raise LabError(f"The {slot} slot is running this version; take it down first.")
-        (self.dists_dir(project_id) / str(record["file"])).unlink(missing_ok=True)
         for tree in self.trees_dir.glob(f"{project_id}/*-{dist_id[:12]}"):
             shutil.rmtree(tree, ignore_errors=True)
         self.update(project_id, lambda p: (p.get("dists") or {}).pop(dist_id, None) and None)
+        kept = str(record.get("file") or "")
+        others = (self.require(project_id).get("dists") or {}).values()
+        # One installer named as several versions is one file on disk.
+        if kept and not any(str(d.get("file") or "") == kept for d in others):
+            (self.dists_dir(project_id) / kept).unlink(missing_ok=True)
 
     # -- installation material -------------------------------------------------
 
@@ -1098,12 +1258,14 @@ class Projects:
             ),
         )
 
-    def add_key_file(self, project_id: str, name: str, content: str) -> dict[str, Any]:
+    def add_key_file(self, project_id: str, name: str, content: str | bytes) -> dict[str, Any]:
         """Licence or key material, written into every slot but never shown.
 
         The setup agent is told the path and told not to read it. Keeping it
         out of the compose document keeps it out of the deploy log, the
         project record and anything the agents are handed.
+
+        Taken as bytes, so a key that is not text arrives as it was.
         """
         project = self.require(project_id)
         if project.get("kind") != PRODUCT:
@@ -1111,10 +1273,14 @@ class Projects:
         clean = safe_name(name) if name else ""
         if not clean:
             raise LabError("Name the file, such as licence.xml.")
-        if not str(content or "").strip():
+        data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        if not data.strip():
             raise LabError("Paste the licence or key.")
+        too_big = key_size_problem(len(data))
+        if too_big:
+            raise LabError(too_big)
         path = self.keys_dir(project_id) / clean
-        path.write_text(str(content), encoding="utf-8")
+        path.write_bytes(data)
         path.chmod(0o600)
         record = {"path": clean, "added": now_iso(), "bytes": path.stat().st_size}
         self.update(
@@ -1158,30 +1324,50 @@ class Projects:
         return placed
 
     def dist_file(self, project: dict[str, Any], sha: str) -> Path | None:
+        """The file a version arrived as; None for an image tag, or a version that is words."""
         record = (project.get("dists") or {}).get(sha)
-        if not record:
+        if not record or not record.get("file"):
             return None
         return self.dists_dir(project["id"]) / str(record["file"])
 
     def _product_tree(self, project: dict[str, Any], slot: str, sha: str) -> Path:
         """A stand-in for the worktree: there is no source, only a version.
 
-        Everything downstream expects a directory per slot, so it gets one --
-        holding the one fact there is to hold, which image is running there.
+        Everything downstream expects a directory per slot, so it gets one.
+        For a version that arrived as a file it holds that file -- unpacked
+        where it is an archive, as it is where it is an installer -- beside the
+        project's key material and :data:`VERSION_FILE`, which says which
+        version this is. For a version that is only a name it holds the last
+        two. For an image tag, which image and tag that is.
         """
         path = self.tree_path(project["id"], slot, sha)
-        archive = self.dist_file(project, sha)
-        if archive is not None:
-            # The distribution's own files are the slot's tree, so the compose
-            # modes and the AI setup work on it exactly as on a checkout.
-            if not (path / ".unpacked").exists():
-                require_disk(self.data_dir, "unpack a distribution")
-                try:
-                    unpack(archive, path)
-                except DistError as exc:
-                    raise LabError(str(exc)) from exc
-                (path / ".unpacked").write_text(f"{archive.name}\n", encoding="utf-8")
+        record = (project.get("dists") or {}).get(sha)
+        if record is not None:
+            archive = self.dist_file(project, sha)
+            if archive is not None and is_archive(archive.name):
+                # An archive's own files are the slot's tree, so the compose
+                # modes and the AI setup work on it exactly as on a checkout.
+                if not (path / ".unpacked").exists():
+                    require_disk(self.data_dir, "unpack a distribution")
+                    try:
+                        unpack(archive, path)
+                    except DistError as exc:
+                        raise LabError(str(exc)) from exc
+                    (path / ".unpacked").write_text(f"{archive.name}\n", encoding="utf-8")
+            else:
+                path.mkdir(parents=True, exist_ok=True)
+                if archive is not None:
+                    # Not an archive: the file is put there as the vendor
+                    # shipped it, and the setup agent works out how to run it.
+                    # A file of the lab's own note's name keeps its contents
+                    # under a name of its own.
+                    shipped = str(record["name"])
+                    target = path / (f"vendor-{shipped}" if shipped == VERSION_FILE else shipped)
+                    if not target.exists():
+                        shutil.copyfile(archive, target)
+                        target.chmod(0o755 if _is_script(archive) else 0o644)
             self.place_key_files(project, path)
+            (path / VERSION_FILE).write_text(_version_text(project, record), encoding="utf-8")
             return path
         tag = str((project.get("tags") or {}).get(sha) or "")
         if not tag:

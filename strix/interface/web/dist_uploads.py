@@ -124,7 +124,9 @@ class Uploads:
 
     # -- the browser's upload ------------------------------------------------------
 
-    def begin(self, project_id: str, name: str, size: Any) -> dict[str, Any]:
+    def begin(
+        self, project_id: str, name: str, size: Any, *, version: str = "", note: str = ""
+    ) -> dict[str, Any]:
         cap = max_bytes()
         if not isinstance(size, int) or size <= 0 or size > cap:
             raise UploadError(
@@ -136,6 +138,11 @@ class Uploads:
             clean = self.projects.check_dist(project_id, name, size)
         except LabError as exc:
             raise UploadError(str(exc)) from exc
+        try:
+            what = self.projects.described(version, note)
+        except LabError as exc:
+            # Refused before a byte is sent, as a request to fix rather than a conflict.
+            raise UploadError(str(exc), 400) from exc
         folder = self.projects.dists_dir(project_id)
         self.sweep(folder)
         token = secrets.token_hex(8)
@@ -151,6 +158,7 @@ class Uploads:
             "state": "receiving",
             "error": "",
             "started": time.time(),
+            **what,
         }
         self._write(record_path, record)
         return {"ok": True, "upload": token, **_public(record)}
@@ -196,7 +204,13 @@ class Uploads:
         def finish() -> None:
             record = self._read(record_path)
             try:
-                dist = self.projects.adopt_dist(project_id, str(record["name"]), incoming)
+                dist = self.projects.adopt_dist(
+                    project_id,
+                    str(record["name"]),
+                    incoming,
+                    version=str(record.get("version") or ""),
+                    note=str(record.get("note") or ""),
+                )
             except Exception as exc:  # noqa: BLE001 - the browser is waiting to hear
                 logger.warning("lab: upload %s could not be taken in: %s", token, exc)
                 record.update(state="failed", error=str(exc)[:400])
@@ -220,7 +234,9 @@ class Uploads:
                                   "modified": stat.st_mtime})  # fmt: skip
         return {"dir": str(self.inbox_dir), "files": files}
 
-    def import_file(self, project_id: str, file_name: str) -> dict[str, Any]:
+    def import_file(
+        self, project_id: str, file_name: str, *, version: str = "", note: str = ""
+    ) -> dict[str, Any]:
         """Take a file from the inbox in as a version; checked in the background."""
         if not _INBOX_NAME.match(file_name) or file_name.startswith("."):
             raise UploadError("Pick a file from the inbox.", 400)
@@ -229,8 +245,9 @@ class Uploads:
             raise UploadError(f"{file_name} is not in {self.inbox_dir} any more.", 404)
         try:
             clean = self.projects.check_dist(project_id, file_name)
+            what = self.projects.described(version, note)
         except LabError as exc:
-            raise UploadError(str(exc)) from exc
+            raise UploadError(str(exc), 400) from exc
         folder = self.projects.dists_dir(project_id)
         self.sweep(folder)
         token = secrets.token_hex(8)
@@ -255,6 +272,7 @@ class Uploads:
             "state": "checking",
             "error": "",
             "started": time.time(),
+            **what,
         }
         self._write(record_path, record)
         self._finish_later(project_id, token, incoming, record_path)
@@ -262,7 +280,7 @@ class Uploads:
 
 
 def _public(record: dict[str, Any]) -> dict[str, Any]:
-    keys = ("name", "size", "piece", "pieces", "have", "state", "error", "dist")
+    keys = ("name", "size", "piece", "pieces", "have", "state", "error", "dist", "version", "note")
     return {key: record[key] for key in keys if key in record}
 
 

@@ -142,7 +142,10 @@ def test_the_licence_is_named_and_not_shown(tmp_path: Path) -> None:
     text = brief(docs, _project(key_files=[{"path": "licence.xml"}]))
 
     assert "licence.xml" in text
-    assert "Never print, copy or echo what is inside them" in text
+    assert "never write out what is inside them" in text
+    assert "COPY a file to where the software expects to read it" in text, (
+        "an installer that needs a repository key must be able to be given the file"
+    )
 
 
 def test_one_huge_document_cannot_crowd_out_the_rest(

@@ -44,11 +44,14 @@ there between visits.
   that don't.
 
 **A research lab**
-- **Projects:** clone a repository, or add a vendor product from a Docker image or an
-  uploaded installer. Uploads resume, run in parallel pieces, and accept multi-GB archives
-  (there's also an inbox you can `rsync` into).
-- **Deployments:** an AI setup agent deploys any version on a private network. Two versions
-  run side by side for a 1-day, and idle deployments are torn down automatically.
+- **Projects:** clone a repository, or add a vendor product. A vendor's version is whatever it
+  ships: a Docker image tag, an archive, only an installer script, or a name and your
+  instructions for it. Each version says which release it is and how it is installed, and the
+  licence or repository key it needs is uploaded as a file. Uploads resume, run in parallel
+  pieces, and accept multi-GB archives (there's also an inbox you can `rsync` into).
+- **Deployments:** an AI setup agent deploys any version on a private network, working from
+  your notes, the vendor's documentation and what it shipped. Two versions run side by side
+  for a 1-day, and idle deployments are torn down automatically.
 - **Hunts:** 0-day hunts against a version, 1-day hunts against a fix, and verification runs
   that re-check every exploit.
 - **PoC register:** our own 0-days get `HHV-YYYY-NNNN` ids; 1-days keep their CVE. Every

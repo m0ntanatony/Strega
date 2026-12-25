@@ -9,6 +9,12 @@ the logs, reads more if it needs to, and tries again. Once the app answers,
 the document is kept as the project's ``auto`` deployment and used for every
 version from then on.
 
+For a vendor build it does the same from what the vendor ships instead of a
+source tree: the software unpacked, an installer that pulls it from the
+vendor's own repository, key material, and whatever the operator wrote about
+installing it. One document then serves every version, which is why each
+version's tree says which version it is.
+
 The model never runs anything itself. It can only read files of the checkout
 and propose a compose document, and that document goes through the same
 sanitizer as a compose file from the repository: no privileged containers, no
@@ -68,9 +74,12 @@ _KEY_FILES = re.compile(
 )
 _DOC_DIRS = re.compile(r"^(docs?|documentation|deploy|deployment|docker|install|contrib)$", re.I)
 _DOC_NAMES = re.compile(r"install|deploy|docker|setup|getting|quick|config", re.I)
+#: What a vendor's installer and the lab's own note on the version arrive as.
+_INSTALLER = re.compile(r"\.(sh|bash|zsh|ps1|bat|cmd|py|rb|pl|run|txt)$", re.I)
 
 SYSTEM_PROMPT = """You are the setup agent of a security research lab. Your job: get one \
-version of an open-source application running in Docker, so security researchers can test it.
+version of an application running in Docker -- an open-source project from its source, or a \
+vendor's software from what the vendor ships -- so security researchers can test it.
 
 You work in turns. Each turn, reply with ONE JSON object and nothing else:
   {"thought": "<one or two sentences>", "action": "read", "paths": ["README.md", "docs/install.md"]}
@@ -101,6 +110,20 @@ setup over a dev server, but a dev server is fine when it is the only documented
 mounts outside the repository, the Docker socket. Named volumes are fine.
 - Keep it as small as works. Do not include monitoring, mail, or optional services unless the \
 app will not start without them.
+
+A vendor build (the task says it is one) has no source to build. Its tree holds what the vendor \
+gave for one version: the software unpacked, or an installer -- often a script that downloads \
+the product from the vendor's own repository -- plus key material, plus lab-version.txt.
+- lab-version.txt names this version on its first line and quotes what the operator said about \
+installing it. One document serves every version of the product, so take the version from that \
+file (COPY it in, or read it when the container starts) rather than writing a version number \
+into the document.
+- Run the installer from a base image the vendor supports, normally while the image is built \
+(RUN), so the image holds the installed version. The build may download from the vendor.
+- Key and licence files are listed under "Installation material" by path. COPY them to where \
+the installer expects them, or read one into a variable where it is used. Their contents never \
+go into the document, and no line of it may print them.
+- What each file is for comes from the operator's notes and from this version's instructions.
 
 After a failed deploy you get the error and the build/app logs. Fix the cause (read more files \
 if needed) and deploy again. You have a limited number of deploy attempts.
@@ -179,12 +202,21 @@ def listing(tree: Path, base: str = "", depth: int = 3) -> str:
     return "\n".join(lines)
 
 
-def survey(tree: Path) -> str:
-    """What the model sees first: the layout, then the docs and build files."""
+def survey(tree: Path, *, installers: bool = False, private: frozenset[str] = frozenset()) -> str:
+    """What the model sees first: the layout, then the docs and build files.
+
+    With ``installers`` -- a vendor build -- what the vendor put at the top is
+    read as well: an installer, a start script, the lab's note on the version.
+    ``private`` names key material, which is listed and never read.
+    """
     root = tree.resolve()
-    chosen: list[Path] = [
-        p for p in sorted(root.iterdir()) if p.is_file() and _KEY_FILES.match(p.name)
-    ]
+
+    def wanted(name: str) -> bool:
+        return name not in private and bool(
+            _KEY_FILES.match(name) or (installers and _INSTALLER.search(name))
+        )
+
+    chosen: list[Path] = [p for p in sorted(root.iterdir()) if p.is_file() and wanted(p.name)]
     for folder in sorted(root.iterdir()):
         if folder.is_dir() and _DOC_DIRS.match(folder.name):
             docs = [
@@ -216,7 +248,9 @@ def survey(tree: Path) -> str:
     return "\n".join(parts)
 
 
-def search(tree: Path, pattern: str, limit: int = 40) -> str:
+def search(
+    tree: Path, pattern: str, limit: int = 40, *, private: frozenset[str] = frozenset()
+) -> str:
     needle = pattern.strip()
     if not needle:
         return "Empty search pattern."
@@ -226,6 +260,8 @@ def search(tree: Path, pattern: str, limit: int = 40) -> str:
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
         for name in files:
             path = Path(directory) / name
+            if name in private and path.parent == root:
+                continue  # key material is searched by nothing
             try:
                 if path.stat().st_size > 1_000_000:
                     continue
@@ -238,6 +274,47 @@ def search(tree: Path, pattern: str, limit: int = 40) -> str:
                     if len(hits) >= limit:
                         return "\n".join(hits) + "\n[... more matches]"
     return "\n".join(hits) or f"No matches for {needle!r}."
+
+
+#: What the model is told when it asks for key material itself.
+KEY_MATERIAL = (
+    "(key material: it is there for the software to read, not for you. Use its path -- COPY it "
+    "to where the installer expects it, or read it into a variable there -- and never write out "
+    "what it holds)"
+)
+
+
+def private_names(project: dict[str, Any]) -> frozenset[str]:
+    """Key material by name, as the lab places it: at the top of a vendor build's tree."""
+    return frozenset(
+        Path(str(record.get("path") or "")).name for record in project.get("key_files") or []
+    )
+
+
+#: What key material is replaced with wherever the lab would hand it back.
+_REDACTED = "[key material]"
+
+
+def secrets_of(projects: Projects, project: dict[str, Any]) -> list[str]:
+    """What a project's key material holds, as text, to keep it out of what the model reads.
+
+    An installer that echoes the key it was given puts it in the build log, and
+    a failed build's log is exactly what the model is shown before it tries again.
+    """
+    found: list[str] = []
+    for record in project.get("key_files") or []:
+        path = projects.keys_dir(project["id"]) / Path(str(record.get("path") or "")).name
+        with contextlib.suppress(OSError):
+            text = path.read_bytes().decode("utf-8", "replace").strip()
+            if len(text) >= 4:  # shorter than this and it is matched inside ordinary words
+                found.append(text)
+    return found
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    for secret in secrets:
+        text = text.replace(secret, _REDACTED)
+    return text
 
 
 _ASK_AGAIN = "Reply with ONE JSON object as described (and the yaml block for deploy)."
@@ -420,20 +497,29 @@ class SetupAgent:
         tree = self.projects.checkout(project_id, SLOT, sha)
         self._log(project_id, f"== reading {project['name']} at {sha[:12]}")
         product = project.get("kind") == PRODUCT
+        # Key material sits in the tree for the software. The model is told where
+        # and never shown what it holds, by anything the agent answers it with.
+        private = private_names(project)
+        secrets = secrets_of(self.projects, project)
         where = project.get("repo_url") or (project.get("deploy") or {}).get("image") or "no source"
         task = [
             f"Project: {project['name']} ({where}), version {sha[:12]}.",
             "",
-            survey(tree),
+            survey(tree, installers=product, private=private),
         ]
         if product:
             task += [
                 "",
-                "This is a vendor build, not a repository. There is no source to build from: "
-                "what is in the tree is the software as the vendor ships it, already unpacked. "
-                "Run it as it is meant to be run -- its own start script or installer under a "
-                "suitable base image, or its published image where there is one.",
+                "This is a vendor build: there is no source to build from. The tree holds what "
+                "the vendor gave for this version -- see the rules for vendor builds.",
             ]
+            record = (project.get("dists") or {}).get(sha) or {}
+            label = str(record.get("version") or record.get("name") or "")
+            if label:
+                task.append(f"This version is {label}.")
+            note = str(record.get("note") or "").strip()
+            if note:
+                task += ["", "What the operator says about installing this version:", note]
         material = lab_docs.brief(self.projects.docs, project)
         if material:
             task.append(material)
@@ -486,7 +572,7 @@ class SetupAgent:
             if kind == "read":
                 paths = [str(p) for p in (action.get("paths") or [])][:5]
                 self._log(project_id, f"-> read {', '.join(paths) or '(nothing)'}")
-                messages.append({"role": "user", "content": self._read(tree, paths)})
+                messages.append({"role": "user", "content": self._read(tree, paths, private)})
             elif kind == "list":
                 path = str(action.get("path") or "")
                 self._log(project_id, f"-> list {path or '.'}")
@@ -494,7 +580,7 @@ class SetupAgent:
             elif kind == "search":
                 pattern = str(action.get("pattern") or "")[:200]
                 self._log(project_id, f"-> search {pattern!r}")
-                messages.append({"role": "user", "content": search(tree, pattern)})
+                messages.append({"role": "user", "content": search(tree, pattern, private=private)})
             elif kind == "give_up":
                 return "failed", "The setup agent gave up: " + str(
                     action.get("reason") or "no reason given"
@@ -549,7 +635,7 @@ class SetupAgent:
                     )
                     self._log(project_id, f"== the app answers at {deployment.get('url')}")
                     return "done", None
-                error = str(deployment.get("error") or "the deployment failed")
+                error = redact(str(deployment.get("error") or "the deployment failed"), secrets)
                 self._log(project_id, f"!! {error}")
                 if attempts >= max_attempts:
                     return (
@@ -559,7 +645,9 @@ class SetupAgent:
                 messages.append(
                     {
                         "role": "user",
-                        "content": self._feedback(project_id, error, attempts, max_attempts),
+                        "content": self._feedback(
+                            project_id, error, attempts, max_attempts, secrets
+                        ),
                     }
                 )
             else:
@@ -574,12 +662,17 @@ class SetupAgent:
             f"The setup agent used all {_MAX_TURNS} turns without a working deployment.",
         )
 
-    def _read(self, tree: Path, paths: list[str]) -> str:
+    def _read(self, tree: Path, paths: list[str], private: frozenset[str] = frozenset()) -> str:
         out = []
+        root = tree.resolve()
         for relative in paths:
             path = _inside(tree, relative)
             if path is None:
                 out.append(f"--- {relative} ---\n(outside the repository)")
+            elif path.parent == root and path.name in private:
+                # Asked for by name, in the one place the lab puts it. Key
+                # material is for the software; the model gets its path, never it.
+                out.append(f"--- {relative} ---\n{KEY_MATERIAL}")
             elif path.is_dir():
                 out.append(f"--- {relative}/ (a directory) ---\n{listing(tree, relative, depth=1)}")
             elif not path.is_file():
@@ -589,7 +682,10 @@ class SetupAgent:
                 out.append(f"--- {relative} ---\n{text if text is not None else '(binary file)'}")
         return "\n\n".join(out) or "No paths given."
 
-    def _feedback(self, project_id: str, error: str, attempts: int, max_attempts: int) -> str:
+    def _feedback(
+        self, project_id: str, error: str, attempts: int, max_attempts: int, secrets: list[str]
+    ) -> str:
+        """Why a deploy failed, as the model needs to see it: with key material left out."""
         deploy_log = self.deployer.read_log(project_id, SLOT)
         try:
             app_log = self.deployer.app_logs(project_id, SLOT, 80)
@@ -600,10 +696,10 @@ class SetupAgent:
                 f"Deploy attempt {attempts} of {max_attempts} failed: {error}",
                 "",
                 "Deploy log (end):",
-                _tail(deploy_log, _LOG_TAIL),
+                redact(_tail(deploy_log, _LOG_TAIL), secrets),
                 "",
                 "App container logs (end):",
-                _tail(app_log or "(none)", _LOG_TAIL // 2),
+                redact(_tail(app_log or "(none)", _LOG_TAIL // 2), secrets),
                 "",
                 "Find the cause, then deploy a fixed document (read files first if you need to).",
             ]

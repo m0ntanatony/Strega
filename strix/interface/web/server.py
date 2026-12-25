@@ -58,6 +58,7 @@ from strix.interface.web import (
     goals,
     issues,
     lab_docs,
+    lab_projects,
     lab_routes,
     models_store,
     sandbox,
@@ -144,6 +145,12 @@ def _after(stamp: Any, cutoff: datetime) -> bool:
     return when >= cutoff
 #: A vendor distribution: an application server, an installer, a VM-sized zip.
 _UPLOAD_CHUNK = 1024 * 1024
+#: Requests whose body is a file rather than JSON, and what each one brings.
+_BINARY_UPLOADS = {
+    "/api/lab/dist/upload": "dist",
+    "/api/lab/doc/upload": "document",
+    "/api/lab/key/upload": "key",
+}
 _STEER_MESSAGE_MAX = 4000
 
 _DOWNLOADS: dict[str, tuple[str, str]] = {
@@ -1100,18 +1107,18 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
 
         def _post_api(self, path: str) -> None:  # noqa: PLR0911, PLR0912, PLR0915
             if not self._same_origin(
-                binary=path in {"/api/lab/dist/upload", "/api/lab/doc/upload"}
+                binary=path in _BINARY_UPLOADS
             ):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross_origin"})
                 return
             # A vendor distribution is a file, often a large one. It is read
             # off the socket rather than parsed as JSON: a gigabyte of base64
             # in memory would be a poor way to receive a tarball.
-            if path in {"/api/lab/dist/upload", "/api/lab/doc/upload"}:
+            if path in _BINARY_UPLOADS:
                 if not self._authenticated():
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                     return
-                self._binary_upload(document=path.endswith("/doc/upload"))
+                self._binary_upload(_BINARY_UPLOADS[path])
                 return
             body = self._read_body(
                 _MAX_UPLOAD_BYTES if path == "/api/issues/screenshot-upload" else _MAX_BODY_BYTES
@@ -1293,13 +1300,16 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
         def _upload_post(self, path: str, body: dict[str, Any]) -> None:
             """Agree an upload, or import a file from the inbox."""
             project_id = str(body.get("id") or "")
+            what = {"version": str(body.get("version") or ""), "note": str(body.get("note") or "")}
             try:
                 if path.endswith("/begin"):
                     payload = state.uploads.begin(
-                        project_id, str(body.get("name") or ""), body.get("size")
+                        project_id, str(body.get("name") or ""), body.get("size"), **what
                     )
                 else:
-                    payload = state.uploads.import_file(project_id, str(body.get("file") or ""))
+                    payload = state.uploads.import_file(
+                        project_id, str(body.get("file") or ""), **what
+                    )
             except (UploadError, LabError) as exc:
                 code = exc.status if isinstance(exc, UploadError) else 409
                 self._send_json(HTTPStatus(code), {"error": str(exc)})
@@ -1329,62 +1339,100 @@ def _make_handler(state: WebState) -> type[BaseHTTPRequestHandler]:
                 return
             self._send_json(HTTPStatus.OK, payload)
 
-        def _binary_upload(self, *, document: bool) -> None:
-            """Receive a distribution or an install document, straight to disk."""
+        def _binary_upload(self, kind: str) -> None:
+            """Receive a distribution, an install document or key material, straight to disk."""
+            document, key = kind == "document", kind == "key"
             query = parse_qs(urlsplit(self.path).query)
             project_id = (query.get("id") or [""])[0]
             name = (query.get("name") or [""])[0]
-            if not document and query.get("upload"):
+            if kind == "dist" and query.get("upload"):
                 self._upload_piece(query)
                 return
             length = int(self.headers.get("Content-Length") or 0)
-            limit = lab_docs.MAX_DOC_BYTES if document else max_bytes()
-            if not project_id or not name:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "id and name are required"})
+            if refused := self._binary_refusal(kind, project_id, name, length, query):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": refused})
                 return
-            if length <= 0 or length > limit:
-                readable = (
-                    f"{limit // 2**20} MB" if document else f"{limit // 2**30} GB"
-                )
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": f"The file must be between 1 byte and {readable}."},
-                )
+            projects = state.lab.projects
+            if key:
+                # Key material never sits anywhere less protected than its own folder.
+                folder = projects.keys_dir(project_id)
+            elif document:
+                folder = projects.docs.dir(project_id)
+            else:
+                folder = projects.dists_dir(project_id)
+            incoming = folder / f".incoming-{secrets.token_hex(8)}"
+            if not self._spool(incoming, length):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "the upload was cut short"})
                 return
+            what: dict[str, str] = {}
+            if kind == "dist":
+                what = projects.described(
+                    (query.get("version") or [""])[0], (query.get("note") or [""])[0]
+                )
             try:
-                folder = (
-                    state.lab.projects.docs.dir(project_id)
-                    if document
-                    else state.lab.projects.dists_dir(project_id)
-                )
-                incoming = folder / f".incoming-{secrets.token_hex(8)}"
-                remaining = length
-                with incoming.open("wb") as handle:
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(_UPLOAD_CHUNK, remaining))
-                        if not chunk:
-                            break
-                        handle.write(chunk)
-                        remaining -= len(chunk)
-                if remaining:
-                    incoming.unlink(missing_ok=True)
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "the upload was cut short"})
-                    return
-                if document:
-                    try:
-                        text = lab_docs.read_document(incoming, name)
-                    finally:
-                        incoming.unlink(missing_ok=True)
-                    record = state.lab.projects.add_doc(
-                        project_id, title=name, text=text, origin=f"uploaded: {name}"
-                    )
-                    self._send_json(HTTPStatus.OK, {"ok": True, "doc": record})
-                    return
-                record = state.lab.projects.adopt_dist(project_id, name, incoming)
+                if key:
+                    field, record = "key", self._take_key(project_id, name, incoming)
+                elif document:
+                    field, record = "doc", self._take_document(project_id, name, incoming)
+                else:
+                    field = "dist"
+                    record = projects.adopt_dist(project_id, name, incoming, **what)
             except (LabError, lab_docs.DocError, OSError) as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
-            self._send_json(HTTPStatus.OK, {"ok": True, "dist": record})
+            self._send_json(HTTPStatus.OK, {"ok": True, field: record})
+
+        def _binary_refusal(
+            self, kind: str, project_id: str, name: str, length: int, query: dict[str, list[str]]
+        ) -> str | None:
+            """Why this upload is not read, or None. Asked before a byte of it is taken."""
+            if not project_id or not name:
+                return "id and name are required"
+            if kind == "key":
+                return lab_projects.key_size_problem(length)
+            limit = lab_docs.MAX_DOC_BYTES if kind == "document" else max_bytes()
+            if length <= 0 or length > limit:
+                readable = f"{limit // 2**20} MB" if kind == "document" else f"{limit // 2**30} GB"
+                return f"The file must be between 1 byte and {readable}."
+            if kind == "dist":
+                try:
+                    state.lab.projects.described(
+                        (query.get("version") or [""])[0], (query.get("note") or [""])[0]
+                    )
+                except LabError as exc:
+                    return str(exc)
+            return None
+
+        def _spool(self, incoming: Path, length: int) -> bool:
+            """Read ``length`` bytes of the request body into ``incoming``; False if cut short."""
+            remaining = length
+            with incoming.open("wb") as handle:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(_UPLOAD_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    remaining -= len(chunk)
+            if not remaining:
+                return True
+            incoming.unlink(missing_ok=True)
+            return False
+
+        def _take_key(self, project_id: str, name: str, incoming: Path) -> dict[str, Any]:
+            """Keep an uploaded key as it was sent, and leave no copy of it lying about."""
+            try:
+                return state.lab.projects.add_key_file(project_id, name, incoming.read_bytes())
+            finally:
+                incoming.unlink(missing_ok=True)
+
+        def _take_document(self, project_id: str, name: str, incoming: Path) -> dict[str, Any]:
+            try:
+                text = lab_docs.read_document(incoming, name)
+            finally:
+                incoming.unlink(missing_ok=True)
+            return state.lab.projects.add_doc(
+                project_id, title=name, text=text, origin=f"uploaded: {name}"
+            )
 
         def _skill_action(self, path: str, body: dict[str, Any]) -> None:
             try:

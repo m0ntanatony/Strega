@@ -45,6 +45,7 @@ from strix.interface.web.lab_projects import (
     bench_min_free_bytes,
     disk_free,
     same_repo,
+    version_label,
 )
 
 
@@ -384,8 +385,7 @@ class Lab:
         instruction = self.vendor_one_day_instruction(
             project, lab, advisory, str(body.get("instruction") or "")
         )
-        tags = project.get("tags") or {}
-        shown = " → ".join(str(tags.get(sha) or sha[:10]) for sha in slots.values())
+        shown = " → ".join(version_label(project, sha) for sha in slots.values())
         title = f"1-day · {project['name']} · {lab['advisory_id'] or shown}"
         return self._launch(project, lab, instruction, body, ONE_DAY_SKILLS, title, "standard")
 
@@ -937,8 +937,7 @@ class Lab:
             url = lab["urls"].get(slot)
             running = f"running at {url}" if url else "not deployed"
             if product:
-                tag = (project.get("tags") or {}).get(sha) or sha[:12]
-                lines.append(f"- {label} is version {tag}, {running}")
+                lines.append(f"- {label} is version {version_label(project, sha)}, {running}")
                 continue
             tree = self.projects.tree_path(project["id"], slot, sha).name
             idle = "to be built as part of the bench" if bench else "not deployed (source only)"
