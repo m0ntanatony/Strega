@@ -38,7 +38,13 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from strix.interface.web import lab_docs
-from strix.interface.web.lab_projects import PRODUCT, LabError, clean_recipe, now_iso
+from strix.interface.web.lab_projects import (
+    PRODUCT,
+    LabError,
+    clean_recipe,
+    looks_like_key,
+    now_iso,
+)
 
 
 if TYPE_CHECKING:
@@ -297,17 +303,25 @@ def search(
 
 #: What the model is told when it asks for key material itself.
 KEY_MATERIAL = (
-    "(key material: it is there for the software to read, not for you. Use its path -- COPY it "
-    "to where the installer expects it, or read it into a variable there -- and never write out "
-    "what it holds)"
+    "(not shown: this file is key material, or is named like a key. It is there for the software "
+    "to read, not for you. Use its path -- COPY it to where the installer expects it, or read it "
+    "into a variable there -- and never write out what it holds)"
 )
 
 
 def private_names(project: dict[str, Any]) -> frozenset[str]:
-    """Key material by name, as the lab places it: at the top of a vendor build's tree."""
-    return frozenset(
-        Path(str(record.get("path") or "")).name for record in project.get("key_files") or []
-    )
+    """What the agent is never shown the contents of, by name.
+
+    Key material, as the lab places it at the top of a vendor build's tree --
+    and a key stored as a version's own file, from before the lab refused that.
+    """
+    names = {Path(str(record.get("path") or "")).name for record in project.get("key_files") or []}
+    names |= {
+        str(record.get("name") or "")
+        for record in (project.get("dists") or {}).values()
+        if looks_like_key(str(record.get("name") or ""))
+    }
+    return frozenset(name for name in names if name)
 
 
 #: What key material is replaced with wherever the lab would hand it back.
@@ -470,6 +484,16 @@ class SetupAgent:
                     raise LabError("The setup agent is still stopping; try again in a moment.")
             ref = str(body.get("ref") or project.get("default_branch") or "HEAD")
             sha = self.projects.resolve(project_id, ref)
+            version_file = str(((project.get("dists") or {}).get(sha) or {}).get("name") or "")
+            if version_file and looks_like_key(version_file):
+                # Stored as a version before the lab refused that. The agent is
+                # shown a version's files, and a key does not belong among them.
+                raise LabError(
+                    f"The file of this version is {version_file}, which is named like a key: the "
+                    "setup agent is shown a version's files, and a key does not belong among them. "
+                    "Remove this version and keep the key under 'Licence or key material', then "
+                    "start again."
+                )
             versionless = (
                 project.get("kind") == PRODUCT
                 and sha not in (project.get("dists") or {})

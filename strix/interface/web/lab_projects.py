@@ -140,6 +140,25 @@ def version_label(project: dict[str, Any], sha: str) -> str:
     return str(record.get("version") or record.get("name") or sha[:12])
 
 
+#: What a key is called, where software is not.
+_KEY_NAME = re.compile(
+    r"(^|[._-])(api[_-]?keys?|access[_-]?keys?|private[_-]?keys?|keys?|tokens?|secrets?|"
+    r"passwords?|passwd|credentials?|licen[cs]es?|id_rsa|id_ed25519|id_ecdsa)([._-]|$)"
+    r"|\.(pem|key|keys|p12|pfx|ppk|jks|kbdx)$",
+    re.IGNORECASE,
+)
+
+
+def looks_like_key(name: str) -> bool:
+    """Whether a file is called like a key rather than like software.
+
+    A version's files are shown to the setup agent. A vendor's API key,
+    uploaded as the version itself, was read into the agent's first message,
+    and so sent to whoever answers for the model.
+    """
+    return bool(_KEY_NAME.search(name))
+
+
 def key_size_problem(size: int) -> str | None:
     """Why key material of this size is not taken, or None when it may be."""
     if size <= MAX_KEY_BYTES:
@@ -1100,6 +1119,15 @@ class Projects:
             clean = safe_name(name)
         except DistError as exc:
             raise LabError(str(exc)) from exc
+        if not is_archive(clean) and looks_like_key(clean):
+            # An archive is software whatever it is called: its name says
+            # nothing about what is in it, and its files are not all read.
+            raise LabError(
+                "That file is named like a key, not like software, and a version's files are "
+                "shown to the setup agent. Keep keys under 'Licence or key material', where they "
+                "are not. If it really is the software, send it packed in an archive with the "
+                "rest of what it needs to run."
+            )
         if size is not None:
             folder = self.dists_dir(project_id)
             free, keep = disk_free(folder), min_free_bytes()

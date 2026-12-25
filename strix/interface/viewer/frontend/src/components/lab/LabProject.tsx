@@ -721,7 +721,8 @@ function DistCard({ project, reload }: { project: LabProject; reload: () => Prom
         for its repository. An archive is unpacked into its own slot and any other file is put
         there as it is; a version can also be a name and your instructions alone. Each slot runs
         one version, and &ldquo;Set up with AI&rdquo; works out how to run all of them from the
-        first.
+        first. A key or licence is not a version: the agent is shown a version&rsquo;s files, so
+        keep those under &ldquo;How it is installed&rdquo;.
       </p>
 
       <div className="grid gap-3 sm:grid-cols-3">

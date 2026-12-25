@@ -10,14 +10,22 @@ directory``, which is what the agent saw trying to install a vendor product.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import tarfile
 import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from strix.interface.web.lab_autodeploy import SYSTEM_PROMPT
+from strix.interface.web.lab_autodeploy import (
+    SYSTEM_PROMPT,
+    private_names,
+    search,
+    survey,
+)
 from strix.interface.web.lab_deploy import DeployRefusedError
 from strix.interface.web.lab_projects import LabError
 from tests import test_lab
@@ -226,6 +234,103 @@ def test_the_agent_is_told_what_a_host_installer_is() -> None:
     assert "written for a host" in SYSTEM_PROMPT
     assert "Do not run it" in SYSTEM_PROMPT
     assert "compose bundle" in SYSTEM_PROMPT
+
+
+# -- a key is never the version -------------------------------------------------------
+
+#: In the shape the vendor's installer accepts; not a real key.
+FAKE_KEY = "0000aaaa-1111-2222-3333-444455556666"
+
+
+def _stored_key(lab: Any, pid: str, tmp_path: Path) -> dict[str, Any]:
+    """A key stored as the version's own file, the way the lab allowed before it refused that."""
+    held = tmp_path / "apikey.txt"
+    held.write_text(FAKE_KEY + "\n")
+    sha = hashlib.sha256(held.read_bytes()).hexdigest()[:40]
+    kept = lab.projects.dists_dir(pid) / f"{sha}-apikey.txt"
+    kept.write_bytes(held.read_bytes())
+    record = {"id": sha, "name": "apikey.txt", "file": kept.name, "size": kept.stat().st_size}
+    lab.projects.update(pid, lambda p: p.setdefault("dists", {}).update({sha: record}))
+    return record
+
+
+def test_a_file_called_like_a_key_is_not_taken_as_the_version(
+    lab_web: _LabWeb, tmp_path: Path
+) -> None:
+    """A version's files are shown to the setup agent. A key must never be one of them."""
+    client, state, _ = lab_web
+    lab = state.lab
+    pid = _product(lab)["id"]
+    held = tmp_path / "apikey.txt"
+    held.write_text(FAKE_KEY + "\n")
+
+    with pytest.raises(LabError, match="named like a key"):
+        lab.projects.adopt_dist(pid, "apikey.txt", held)
+    assert lab.projects.require(pid)["dists"] == {}
+    # The page's upload is refused before a byte of it is sent.
+    status, payload = client.post(
+        "/api/lab/dist/begin", {"id": pid, "name": "apikey.txt", "size": len(FAKE_KEY)}
+    )
+    assert status == 409 and "named like a key" in payload["error"]
+    assert "key material" in payload["error"], "and it says where a key goes"
+    assert client.post("/api/lab/dist/add", {"id": pid, "version": "4.1.0"})[0] == 200
+
+
+def test_software_is_still_software_whatever_it_is_called(lab_web: _LabWeb, tmp_path: Path) -> None:
+    """An archive holds whatever it holds; its name says nothing about what the agent is shown."""
+    _, state, _ = lab_web
+    lab = state.lab
+    pid = _product(lab)["id"]
+    archive = tmp_path / "acme-keys-4.0.0.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        data = b"#!/bin/sh\n"
+        info = tarfile.TarInfo("bin/start.sh")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+    record = lab.projects.adopt_dist(pid, archive.name, archive)
+
+    assert record["name"] == archive.name
+
+
+def test_the_agent_is_never_shown_a_file_called_like_a_key(
+    lab_web: _LabWeb, tmp_path: Path
+) -> None:
+    """It happened: a vendor's API key, stored as the version's file, was read into the agent's
+    first message and so sent to whoever answers for the model."""
+    _, state, _ = lab_web
+    lab = state.lab
+    pid = _product(lab)["id"]
+    record = _stored_key(lab, pid, tmp_path)
+    tree = lab.projects.checkout(pid, "setup", record["id"])
+    assert (tree / "apikey.txt").is_file(), "the version's folder holds the key"
+    private = private_names(lab.projects.require(pid))
+
+    first = survey(tree, installers=True, private=private)
+    asked = lab.setup._read(tree, ["apikey.txt", "./apikey.txt"], private)
+    found = search(tree, FAKE_KEY, private=private)
+
+    for shown in (first, asked):
+        assert FAKE_KEY not in shown
+    assert "named like a key" in asked
+    # The answer is the words it searched for, echoed, and nothing else.
+    assert found == f"No matches for {FAKE_KEY!r}."
+
+
+def test_the_setup_refuses_to_start_on_a_version_whose_file_is_a_key(
+    lab_web: _LabWeb, tmp_path: Path
+) -> None:
+    client, state, _ = lab_web
+    lab = state.lab
+    pid = _product(lab)["id"]
+    record = _stored_key(lab, pid, tmp_path)
+    lab.setup._ask = lambda _system, _messages: '{"action": "give_up", "reason": "test"}'
+
+    status, payload = client.post("/api/lab/setup/start", {"id": pid, "ref": record["id"]})
+
+    assert status == 400, payload
+    assert "apikey.txt" in payload["error"] and "key material" in payload["error"]
+    assert lab.setup.running(pid) is False
 
 
 # -- why the agent gave up -------------------------------------------------------------
