@@ -16,7 +16,12 @@
 FROM node:22-bookworm-slim AS ui
 WORKDIR /ui
 COPY strix/interface/viewer/frontend/package.json strix/interface/viewer/frontend/package-lock.json strix/interface/viewer/frontend/.npmrc ./frontend/
-RUN cd frontend && npm ci --no-audit --no-fund
+# npm installs the build's native parts as optional dependencies and says
+# nothing when the download of one of them fails. The check loads them in the
+# step that installed them, so such an install fails here, names what is
+# missing, and is never cached.
+COPY deploy/web/check-ui-tools.mjs ./frontend/
+RUN cd frontend && npm ci --no-audit --no-fund && node check-ui-tools.mjs
 COPY strix/interface/viewer/frontend ./frontend
 RUN mkdir -p static && cd frontend && npm run build -- --outDir /ui/static --emptyOutDir
 

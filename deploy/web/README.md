@@ -110,6 +110,11 @@ rebuilds.
   repository is private, save a GitHub token on that page first.
 - **By hand:** run `git pull`, then `bash deploy/web/install.sh`.
 
+A failed build keeps the running container and shows its log on the same page.
+When that log ends with "The UI build's native parts did not all install", a
+download failed while the image was being built. Nothing half-done is kept, so
+**Update now** again.
+
 ## Goals: keeping a scan going until it is actually done
 
 A scan normally ends when its lead agent decides it is finished. **Goals**
